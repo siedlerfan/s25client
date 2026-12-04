@@ -21,7 +21,7 @@ public:
     SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::Level level);
 
     void runGF(unsigned gf, bool gfisnwf) override;
-    void onChatMessage(unsigned sendPlayerId, ChatDestination, const std::string& msg) override {}
+    void onChatMessage(unsigned, ChatDestination, const std::string&) override {}
 
 private:
     struct EconomyState
