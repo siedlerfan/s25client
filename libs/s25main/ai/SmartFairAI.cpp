@@ -16,36 +16,17 @@
 #include <queue>
 #include <unordered_set>
 
-namespace {
-unsigned calcHexDistance(const GameWorldBase& world, MapPoint a, MapPoint b)
-{
-    return world.CalcDistance(a, b);
-}
-
-std::vector<MapPoint> getPointsInRadius(const GameWorldBase& world, MapPoint center, unsigned radius)
-{
-    return world.GetPointsInRadius(center, radius);
-}
-} // namespace
-
 // ============================================================================
-// 1. KONSTRUKTOR, KOMMANDO-ANBINDUNG & HAUPTSCHLEIFE
+// 1. KONSTRUKTOR & HAUPTSCHLEIFE
 // ============================================================================
 
-SmartFairAI::SmartFairAI(unsigned playerId, const GameWorldBase& world, AI::Level level)
-    : AIPlayer(playerId, world, level)
+SmartFairAI::SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::Level level)
+    : AIPlayer(playerId, gwb, level)
 {}
 
-bool SmartFairAI::AddGC(gc::GameCommandPtr gc)
+void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 {
-    gcs.push_back(std::move(gc));
-    return true;
-}
-
-void SmartFairAI::runGF(unsigned gf, bool isFirstGF)
-{
-    // Entzerrung über Modulo-Ticks, um CPU-Last gering zu halten
-    if(isFirstGF || gf % 20 == 0)
+    if(gfisnwf || gf % 20 == 0)
     {
         EconomyState eco = analyzeEconomy();
         planNextBuilding(eco);
@@ -68,26 +49,36 @@ void SmartFairAI::runGF(unsigned gf, bool isFirstGF)
 SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
 {
     EconomyState eco;
-    const GamePlayer& me = world.GetPlayer(playerId);
-    const Inventory& inv = me.GetInventory();
-    const BuildingCount& bCounts = me.GetBuildingRegister().GetBuildingNums();
+    const Inventory& inv = aii.getInventory();
 
     eco.boards = inv.goods[GoodType::Boards];
     eco.stones = inv.goods[GoodType::Stones];
-    eco.woodcutters = bCounts.buildings[BuildingType::Woodcutter];
-    eco.sawmills = bCounts.buildings[BuildingType::Sawmill];
-    eco.foresters = bCounts.buildings[BuildingType::Forester];
-    eco.quarries = bCounts.buildings[BuildingType::Quarry];
-    eco.farms = bCounts.buildings[BuildingType::Farm];
-    eco.activeConstructionSites = static_cast<unsigned>(me.GetBuildingRegister().GetBuildingSites().size());
+    eco.woodcutters = static_cast<unsigned>(aii.getBuildings(BuildingType::Woodcutter).size());
+    eco.sawmills = static_cast<unsigned>(aii.getBuildings(BuildingType::Sawmill).size());
+    eco.foresters = static_cast<unsigned>(aii.getBuildings(BuildingType::Forester).size());
+    eco.quarries = static_cast<unsigned>(aii.getBuildings(BuildingType::Quarry).size());
+    eco.farms = static_cast<unsigned>(aii.getBuildings(BuildingType::Farm).size());
+    eco.activeConstructionSites = static_cast<unsigned>(aii.getBuildingSites().size());
+
+    // Laufende Baustellen bei der Zählung mitberücksichtigen, damit nicht doppelt gebaut wird
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        switch(site->GetBuildingType())
+        {
+            case BuildingType::Woodcutter: ++eco.woodcutters; break;
+            case BuildingType::Sawmill: ++eco.sawmills; break;
+            case BuildingType::Forester: ++eco.foresters; break;
+            case BuildingType::Quarry: ++eco.quarries; break;
+            case BuildingType::Farm: ++eco.farms; break;
+            default: break;
+        }
+    }
 
     return eco;
 }
 
 void SmartFairAI::planNextBuilding(const EconomyState& eco)
 {
-    // Keine Baustellen-Inflation: Maximal 2 parallele Baustellen im frühen Spiel,
-    // damit Bretter und Steine nicht auf zu viele halbfertige Projekte verteilt werden.
     const unsigned maxParallelSites = (eco.boards > 15 && eco.stones > 12) ? 4u : 2u;
     if(eco.activeConstructionSites >= maxParallelSites)
         return;
@@ -109,12 +100,19 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         // 2. Territoriale Expansion zu Ressourcen (Eisen, Kohle, Granit)
         targetType = BuildingType::Barracks;
 
+    if(!aii.canBuildBuildingtype(targetType))
+        return;
+
     MapPoint bestPos = MapPoint::Invalid();
     double bestScore = 0.0;
 
     for(const MapPoint pt : getOwnedCandidatePoints())
     {
-        if(!world.CanBuildBuilding(pt, targetType, playerId))
+        const BuildingQuality bq = aii.getBuildingQuality(pt);
+        if(bq == BuildingQuality::Nothing || bq == BuildingQuality::Flag)
+            continue;
+
+        if(!BuildingProperties::CanBeBuiltOn(targetType, bq))
             continue;
 
         const double score = scoreBuildingSite(pt, targetType, eco);
@@ -127,7 +125,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
     if(bestPos.isValid())
     {
-        SetBuildingSite(bestPos, targetType);
+        aii.SetBuildingSite(bestPos, targetType);
         connectBuildingToRoadNetwork(bestPos);
     }
 }
@@ -138,13 +136,12 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
 void SmartFairAI::optimizeRoadFlags()
 {
-    const GamePlayer& me = world.GetPlayer(playerId);
     std::unordered_set<const RoadSegment*> visitedSegments;
 
     unsigned flagsPlacedThisTick = 0;
     constexpr unsigned maxFlagsPerTick = 3;
 
-    for(const noFlag* flag : me.GetBuildingRegister().GetFlags())
+    for(const noFlag* flag : player.getBuildingRegister().getFlags())
     {
         if(flagsPlacedThisTick >= maxFlagsPerTick)
             break;
@@ -171,12 +168,12 @@ void SmartFairAI::optimizeRoadFlags()
 
             for(size_t step = 0; step < targetStep; ++step)
             {
-                curPos = world.GetNeighbour(curPos, route[step]);
+                curPos = gwb.GetNeighbour(curPos, route[step]);
             }
 
             if(canSafelyPlaceSplitFlag(curPos))
             {
-                if(SetFlag(curPos))
+                if(aii.SetFlag(curPos))
                 {
                     ++flagsPlacedThisTick;
                     if(flagsPlacedThisTick >= maxFlagsPerTick)
@@ -189,21 +186,18 @@ void SmartFairAI::optimizeRoadFlags()
 
 bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
 {
-    if(!pos.isValid())
+    if(!pos.isValid() || !aii.isOwnTerritory(pos))
         return false;
 
-    if(world.GetNode(pos).owner != playerId + 1)
-        return false;
-
-    if(!world.IsFlagPossible(pos, playerId))
+    if(aii.getBuildingQuality(pos) == BuildingQuality::Nothing)
         return false;
 
     // Taktische Schutzregel: Eine Fahne direkt nordwestlich eines freien Großbauplatzes
     // (Castle/Harbor) würde diesen Bauplatz auf Medium/Hut degradieren.
-    const MapPoint nwNeighbour = world.GetNeighbour(pos, Direction::NorthWest);
+    const MapPoint nwNeighbour = gwb.GetNeighbour(pos, Direction::NorthWest);
     if(nwNeighbour.isValid())
     {
-        const BuildingQuality bq = world.GetBQ(nwNeighbour, playerId);
+        const BuildingQuality bq = aii.getBuildingQuality(nwNeighbour);
         if(bq == BuildingQuality::Castle || bq == BuildingQuality::Harbor)
             return false;
     }
@@ -213,14 +207,13 @@ bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
 
 void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
 {
-    // Die Gebäudefahne liegt in Siedler 2 immer südöstlich (Direction::SouthEast) des Gebäudes
-    const MapPoint flagPos = world.GetNeighbour(buildingPos, Direction::SouthEast);
+    const MapPoint flagPos = gwb.GetNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
         return;
 
-    if(world.GetNO(flagPos)->GetType() != NodalObjectType::Flag)
+    if(!aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
     {
-        if(!SetFlag(flagPos))
+        if(!aii.SetFlag(flagPos))
             return;
     }
 
@@ -228,19 +221,17 @@ void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
     if(!pathOpt.has_value() || pathOpt->route.empty())
         return;
 
-    BuildRoad(flagPos, false, pathOpt->route);
+    aii.BuildRoad(flagPos, false, pathOpt->route);
 
-    // Wenn die neu geplante Straße mindestens 4 Felder lang ist, sofort die
-    // Mittelpunktfahne mitbeauftragen
     if(pathOpt->route.size() >= 4)
     {
         MapPoint midPos = flagPos;
         const size_t half = pathOpt->route.size() / 2;
         for(size_t i = 0; i < half; ++i)
-            midPos = world.GetNeighbour(midPos, pathOpt->route[i]);
+            midPos = gwb.GetNeighbour(midPos, pathOpt->route[i]);
 
         if(canSafelyPlaceSplitFlag(midPos))
-            SetFlag(midPos);
+            aii.SetFlag(midPos);
     }
 }
 
@@ -256,7 +247,7 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
     std::queue<QueueNode> bfs;
     std::unordered_set<unsigned> visited;
 
-    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * world.GetWidth() + p.x; };
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * gwb.GetWidth() + p.x; };
 
     bfs.push({startFlagPos, {}});
     visited.insert(encode(startFlagPos));
@@ -271,13 +262,12 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
 
         for(const Direction dir : helpers::EnumRange<Direction>{})
         {
-            const MapPoint nextPos = world.GetNeighbour(current.pos, dir);
-            if(!nextPos.isValid())
+            const MapPoint nextPos = gwb.GetNeighbour(current.pos, dir);
+            if(!nextPos.isValid() || !aii.isOwnTerritory(nextPos))
                 continue;
 
             // Ziel erreicht: Eine andere bestehende eigene Fahne wurde getroffen
-            if(nextPos != startFlagPos && world.GetNO(nextPos)->GetType() == NodalObjectType::Flag &&
-               world.GetNode(nextPos).owner == playerId + 1)
+            if(nextPos != startFlagPos && aii.isObjectTypeOnNode(nextPos, NodalObjectType::Flag))
             {
                 std::vector<Direction> fullRoute = current.path;
                 fullRoute.push_back(dir);
@@ -288,7 +278,7 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
             if(visited.count(key))
                 continue;
 
-            if(world.IsRoadAvailable(false, nextPos) && world.GetNode(nextPos).owner == playerId + 1)
+            if(aii.isObjectTypeOnNode(nextPos, NodalObjectType::Nothing))
             {
                 visited.insert(key);
                 std::vector<Direction> nextPath = current.path;
@@ -352,18 +342,18 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos) const
     double treeScore = 0.0;
     unsigned treeCount = 0;
 
-    for(const MapPoint pt : getPointsInRadius(world, pos, 7))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 7))
     {
         if(pt == pos)
             continue;
 
-        const noBase* obj = world.GetNO(pt);
-        if(obj && obj->GetType() == NodalObjectType::Tree)
+        const noBase* obj = gwb.getNO(pt);
+        if(obj && obj->getType() == NodalObjectType::Tree)
         {
             const auto* tree = static_cast<const noTree*>(obj);
             if(tree->GetSize() >= 2)
             {
-                const unsigned dist = calcHexDistance(world, pos, pt);
+                const unsigned dist = gwb.CalcDistance(pos, pt);
                 treeScore += (tree->GetSize() == 3 ? 6.0 : 3.0) / (1.0 + 0.30 * dist);
                 ++treeCount;
             }
@@ -374,12 +364,11 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos) const
         return -1.0;
 
     double overlapPenalty = 0.0;
-    for(const MapPoint pt : getPointsInRadius(world, pos, 6))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 6))
     {
-        const BuildingType bt = world.GetBuildingTypeAt(pt);
-        if(bt == BuildingType::Woodcutter)
+        if(aii.isBuildingOnNode(pt, BuildingType::Woodcutter))
             overlapPenalty += 28.0;
-        else if(bt == BuildingType::Farm)
+        else if(aii.isBuildingOnNode(pt, BuildingType::Farm))
             overlapPenalty += 40.0;
     }
 
@@ -391,18 +380,18 @@ double SmartFairAI::evaluateForesterSite(MapPoint pos) const
     unsigned plantableTiles = 0;
     unsigned nearbyWoodcutters = 0;
 
-    for(const MapPoint pt : getPointsInRadius(world, pos, 6))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 6))
     {
         if(pt == pos)
             continue;
 
-        const BuildingType bt = world.GetBuildingTypeAt(pt);
-        if(bt == BuildingType::Woodcutter)
+        if(aii.isBuildingOnNode(pt, BuildingType::Woodcutter))
             ++nearbyWoodcutters;
-        else if(bt == BuildingType::Farm)
+        else if(aii.isBuildingOnNode(pt, BuildingType::Farm))
             return -1.0;
 
-        if(world.IsPlantable(pt))
+        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) &&
+           aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
             ++plantableTiles;
     }
 
@@ -417,14 +406,14 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
     double graniteScore = 0.0;
     unsigned totalStoneUnits = 0;
 
-    for(const MapPoint pt : getPointsInRadius(world, pos, 7))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 7))
     {
-        const noBase* obj = world.GetNO(pt);
-        if(obj && obj->GetType() == NodalObjectType::Granite)
+        const noBase* obj = gwb.getNO(pt);
+        if(obj && obj->getType() == NodalObjectType::Granite)
         {
             const auto* granite = static_cast<const noGranite*>(obj);
             const unsigned amount = granite->GetAmount();
-            const unsigned dist = calcHexDistance(world, pos, pt);
+            const unsigned dist = gwb.CalcDistance(pos, pt);
 
             totalStoneUnits += amount;
             graniteScore += (static_cast<double>(amount) * 4.5) / (1.0 + 0.25 * dist);
@@ -441,13 +430,13 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos) const
 {
     unsigned arableTiles = 0;
 
-    for(const MapPoint pt : getPointsInRadius(world, pos, 3))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 3))
     {
-        if(pt == pos || pt == world.GetNeighbour(pos, Direction::SouthEast))
+        if(pt == pos || pt == gwb.GetNeighbour(pos, Direction::SouthEast))
             continue;
 
-        if(world.GetNO(pt)->GetType() == NodalObjectType::Nothing &&
-           world.GetBQ(pt, playerId) != BuildingQuality::Nothing)
+        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) &&
+           aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
         {
             ++arableTiles;
         }
@@ -471,23 +460,22 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
 
     unsigned newlyClaimedLand = 0;
     unsigned visibleGraniteCount = 0;
-    unsigned mountainNodeCount = 0;
+    unsigned mineableNodeCount = 0;
     double exploredOreBonus = 0.0;
     double enemyPressureBonus = 0.0;
 
-    for(const MapPoint pt : getPointsInRadius(world, pos, captureRadius))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, captureRadius))
     {
-        const MapNode& node = world.GetNode(pt);
+        const MapNode& node = gwb.getNode(pt);
 
         if(node.owner == 0)
             ++newlyClaimedLand;
 
-        const noBase* obj = world.GetNO(pt);
-        if(obj && obj->GetType() == NodalObjectType::Granite)
+        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
             ++visibleGraniteCount;
 
-        if(world.IsMountain(pt))
-            ++mountainNodeCount;
+        if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine)
+            ++mineableNodeCount;
 
         // NUR bereits durch eigene Geologen erkundete Rohstoffschilder auswerten (kein Map-Hack!)
         ResourceType resType = ResourceType::Nothing;
@@ -504,10 +492,17 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
             enemyPressureBonus += 3.5;
     }
 
-    for(const MapPoint pt : getPointsInRadius(world, pos, 5))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 5))
     {
-        if(pt != pos && BuildingProperties::IsMilitary(world.GetBuildingTypeAt(pt)))
-            return -1.0;
+        if(pt == pos)
+            continue;
+        const noBase* obj = gwb.getNO(pt);
+        if(obj && (obj->getType() == NodalObjectType::Building || obj->getType() == NodalObjectType::Buildingsite))
+        {
+            const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
+            if(BuildingProperties::IsMilitary(bt))
+                return -1.0;
+        }
     }
 
     if(newlyClaimedLand < 6 && exploredOreBonus <= 0.0 && enemyPressureBonus <= 0.0)
@@ -515,7 +510,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
 
     return static_cast<double>(newlyClaimedLand) * 1.3 +
            static_cast<double>(visibleGraniteCount) * 2.5 +
-           static_cast<double>(mountainNodeCount) * 1.1 +
+           static_cast<double>(mineableNodeCount) * 1.5 +
            exploredOreBonus +
            enemyPressureBonus;
 }
@@ -526,10 +521,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
 
 void SmartFairAI::manageFrontlineCoins()
 {
-    const GamePlayer& me = world.GetPlayer(playerId);
-
-    // Goldmünzen strikt für das Hinterland sperren – nur Frontgebäude befördern Generäle
-    for(const nobMilitary* mil : me.GetBuildingRegister().GetMilitaryBuildings())
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil)
             continue;
@@ -537,7 +529,7 @@ void SmartFairAI::manageFrontlineCoins()
         const bool shouldReceiveCoins = isFrontlineBuilding(mil->GetPos());
         if(mil->IsGoldDisabled() == shouldReceiveCoins)
         {
-            SetCoinsAllowed(mil->GetPos(), shouldReceiveCoins);
+            aii.SetCoinsAllowed(mil, shouldReceiveCoins);
         }
     }
 }
@@ -550,13 +542,13 @@ void SmartFairAI::evaluateTacticalAttacks()
             continue;
 
         const MapPoint targetPos = enemyMil->GetPos();
-        const unsigned availableAttackers = world.GetNumSoldiersForAttack(targetPos, playerId);
+        const unsigned availableAttackers = gwb.GetNumSoldiersForAttack(targetPos, playerId);
         const unsigned estimatedDefenders = enemyMil->GetNumTroops();
 
         // Nur angreifen bei klarer lokaler Überlegenheit (mindestens 1,6-fache Übermacht)
         if(availableAttackers >= 4 && availableAttackers * 10 >= estimatedDefenders * 16)
         {
-            Attack(targetPos, availableAttackers, true);
+            aii.Attack(targetPos, availableAttackers, true);
             break;
         }
     }
@@ -564,11 +556,11 @@ void SmartFairAI::evaluateTacticalAttacks()
 
 double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
 {
-    const MapPoint flagPos = world.GetNeighbour(buildingPos, Direction::SouthEast);
+    const MapPoint flagPos = gwb.GetNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
         return 1000.0;
 
-    if(world.GetNO(flagPos)->GetType() == NodalObjectType::Flag)
+    if(aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
         return 0.0;
 
     const auto pathOpt = findShortestRoadToNetwork(flagPos, 18);
@@ -581,7 +573,7 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
 double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const
 {
     const BuildingSize neededSize = BuildingProperties::GetSize(type);
-    const BuildingQuality availableBQ = world.GetBQ(pos, playerId);
+    const BuildingQuality availableBQ = aii.getBuildingQuality(pos);
 
     if(neededSize == BuildingSize::Hut && availableBQ == BuildingQuality::Castle)
         return 22.0;
@@ -594,8 +586,8 @@ double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingTyp
 
 bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, ResourceType& outType, unsigned& outAmount) const
 {
-    const noBase* obj = world.GetNO(pos);
-    if(!obj || obj->GetType() != NodalObjectType::Sign)
+    const noBase* obj = gwb.getNO(pos);
+    if(!obj || obj->getType() != NodalObjectType::Sign)
         return false;
 
     const auto* sign = static_cast<const noSign*>(obj);
@@ -606,11 +598,9 @@ bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, ResourceType& outTyp
 
 bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
 {
-    // Ein Militärgebäude gilt als Frontgebäude, wenn im Radius 14 fremdes Land
-    // oder unerschlossenes Niemandsland an der Außengrenze liegt.
-    for(const MapPoint pt : getPointsInRadius(world, pos, 14))
+    for(const MapPoint pt : gwb.GetPointsInRadius(pos, 14))
     {
-        const unsigned owner = world.GetNode(pt).owner;
+        const unsigned owner = gwb.getNode(pt).owner;
         if(owner != 0 && owner != playerId + 1)
             return true;
     }
@@ -620,19 +610,16 @@ bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
 std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
 {
     std::vector<MapPoint> candidates;
-    const unsigned width = world.GetWidth();
-    const unsigned height = world.GetHeight();
-
-    // Suchfenster um eigene bestehende Gebäude herum aufspannen (performanter als Vollkartenscan)
-    const GamePlayer& me = world.GetPlayer(playerId);
+    const unsigned width = gwb.GetWidth();
+    const unsigned height = gwb.GetHeight();
     std::unordered_set<unsigned> visited;
 
-    for(const nobBaseMilitary* mil : me.GetBuildingRegister().GetMilitaryBuildings())
+    for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil)
             continue;
 
-        for(const MapPoint pt : getPointsInRadius(world, mil->GetPos(), 16))
+        for(const MapPoint pt : gwb.GetPointsInRadius(mil->GetPos(), 16))
         {
             if(pt.x >= width || pt.y >= height)
                 continue;
@@ -640,7 +627,7 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
             const unsigned key = static_cast<unsigned>(pt.y) * width + pt.x;
             if(visited.insert(key).second)
             {
-                if(world.GetNode(pt).owner == playerId + 1 && world.GetBQ(pt, playerId) != BuildingQuality::Nothing)
+                if(aii.isOwnTerritory(pt) && aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
                 {
                     candidates.push_back(pt);
                 }
@@ -654,30 +641,27 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
 std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings() const
 {
     std::vector<const nobMilitary*> targets;
-    const GamePlayer& me = world.GetPlayer(playerId);
     std::unordered_set<const nobMilitary*> seen;
 
-    // Alle Grenzbereiche um unsere eigenen Militärgebäude nach sichtbaren Feindbauten absuchen
-    for(const nobBaseMilitary* myMil : me.GetBuildingRegister().GetMilitaryBuildings())
+    for(const nobBaseMilitary* myMil : aii.getMilitaryBuildings())
     {
         if(!myMil)
             continue;
 
-        for(const MapPoint pt : getPointsInRadius(world, myMil->GetPos(), 18))
+        for(const MapPoint pt : gwb.GetPointsInRadius(myMil->GetPos(), 18))
         {
-            const unsigned nodeOwner = world.GetNode(pt).owner;
+            const unsigned nodeOwner = gwb.getNode(pt).owner;
             if(nodeOwner == 0 || nodeOwner == playerId + 1)
                 continue;
 
-            // Verbündete verschonen
-            const unsigned targetPlayerIdx = nodeOwner - 1;
-            if(me.IsAlly(targetPlayerIdx))
+            const unsigned char targetPlayerIdx = static_cast<unsigned char>(nodeOwner - 1);
+            if(!aii.isPlayerAttackable(targetPlayerIdx))
                 continue;
 
-            const noBase* obj = world.GetNO(pt);
-            if(obj && obj->GetType() == NodalObjectType::Building)
+            const noBase* obj = gwb.getNO(pt);
+            if(obj && obj->getType() == NodalObjectType::Building)
             {
-                const BuildingType bt = world.GetBuildingTypeAt(pt);
+                const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
                 if(BuildingProperties::IsMilitary(bt))
                 {
                     const auto* enemyMil = static_cast<const nobMilitary*>(obj);
