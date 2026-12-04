@@ -2,13 +2,6 @@
 #pragma once
 
 #include "AIPlayer.h"
-#include "gameTypes/BuildingQuality.h"
-#include "gameTypes/BuildingType.h"
-#include "gameTypes/Direction.h"
-#include "gameTypes/GoodType.h"
-#include "gameTypes/JobTypes.h"
-#include "gameTypes/MapCoordinates.h"
-#include "gameTypes/Resource.h"
 #include <map>
 #include <optional>
 #include <vector>
@@ -43,7 +36,6 @@ private:
         unsigned sawmills = 0;
         unsigned foresters = 0;
         unsigned quarries = 0;
-        unsigned storehouses = 0;
 
         // Nahrungskette
         unsigned fisheries = 0;
@@ -55,19 +47,20 @@ private:
         unsigned slaughterhouses = 0;
         unsigned breweries = 0;
 
-        // Bergbau, Münzprägung & Rüstungsindustrie
+        // Bergbau, Rüstung & Münzprägung
         unsigned coalMines = 0;
         unsigned ironMines = 0;
-        unsigned goldMines = 0;
         unsigned graniteMines = 0;
+        unsigned goldMines = 0;
         unsigned ironSmelters = 0;
         unsigned metalworks = 0;
         unsigned armories = 0;
         unsigned mints = 0;
 
-        // Militär, Belagerung & Baustellen
-        unsigned militaryBuildings = 0;
+        // Militär, Lager & Baustellen
         unsigned catapults = 0;
+        unsigned storehouses = 0;
+        unsigned militaryBuildings = 0;
         unsigned activeConstructionSites = 0;
     };
 
@@ -87,13 +80,11 @@ private:
     void optimizeRoadFlags();
     void manageFrontlineCoins();
     void evaluateTacticalAttacks();
-    void cleanupObsoleteHinterlandMilitary();
 
     // Entscheidungslogik für den nächsten Bauauftrag
-    BuildingType selectNextBuildingType(const EconomyState& eco) const;
-    bool hasDiscoveredResourceForMine(ResourceType resType) const;
-    bool needsLogisticsStorehouse() const;
-    bool shouldBuildFrontlineCatapult(const EconomyState& eco) const;
+    std::optional<BuildingType> selectNextBuildingType(const EconomyState& eco) const;
+    bool hasDiscoveredResourceForMine(BuildingType mineType) const;
+    bool needsForwardStorehouse() const;
 
     // Straßennetz & Fahnen-Splitting
     bool hasAdjacentFlag(MapPoint pos) const;
@@ -109,19 +100,19 @@ private:
     double evaluateFisherySite(MapPoint pos) const;
     double evaluateFarmSite(MapPoint pos) const;
     double evaluateFoodProcessingSite(MapPoint pos, BuildingType type) const;
-    double evaluateMineSite(MapPoint pos, ResourceType desiredResource, BuildingType mineType) const;
-    double evaluateIndustrySite(MapPoint pos) const;
-    double evaluateStorehouseSite(MapPoint pos) const;
+    double evaluateMineSite(MapPoint pos, BuildingType mineType) const;
+    double evaluateIndustrySite(MapPoint pos, BuildingType type) const;
     double evaluateCatapultSite(MapPoint pos) const;
+    double evaluateStorehouseSite(MapPoint pos) const;
     double evaluateMilitarySite(MapPoint pos, BuildingType type) const;
 
-    // Logistik-, Opportunitäts-, Erkundungs- und Angriffshilfen
-    unsigned getDistanceToNearestStorehouse(MapPoint pos) const;
+    // Logistik-, Opportunitäts- und Erkundungshilfen
     double computeRoadConnectionPenalty(MapPoint buildingPos) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
-    bool hasExploredSignWithResource(MapPoint pos, ResourceType& outType, unsigned& outAmount) const;
+    bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     bool isFrontlineBuilding(MapPoint pos) const;
-    double scoreAttackTarget(const nobMilitary* enemyMil, unsigned availableAttackers) const;
+    unsigned distanceToNearestStorehouse(MapPoint pos) const;
+    double scoreAttackTarget(const nobMilitary* enemyMil) const;
     std::vector<MapPoint> getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
 };
