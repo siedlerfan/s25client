@@ -2,7 +2,6 @@
 #pragma once
 
 #include "AIPlayer.h"
-#include "GameCommandFactory.h"
 #include "gameTypes/BuildingQuality.h"
 #include "gameTypes/BuildingType.h"
 #include "gameTypes/Direction.h"
@@ -16,15 +15,13 @@ class RoadSegment;
 class noFlag;
 class nobMilitary;
 
-class SmartFairAI : public AIPlayer, public GameCommandFactory
+class SmartFairAI : public AIPlayer
 {
 public:
-    SmartFairAI(unsigned playerId, const GameWorldBase& world, AI::Level level);
+    SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::Level level);
 
-    void runGF(unsigned gf, bool isFirstGF) override;
-
-protected:
-    bool AddGC(gc::GameCommandPtr gc) override;
+    void runGF(unsigned gf, bool gfisnwf) override;
+    void onChatMessage(unsigned sendPlayerId, ChatDestination, const std::string& msg) override {}
 
 private:
     struct EconomyState
