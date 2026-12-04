@@ -2,9 +2,11 @@
 #include "SmartFairAI.h"
 #include "GamePlayer.h"
 #include "buildings/nobBaseMilitary.h"
+#include "buildings/nobBaseWarehouse.h"
 #include "buildings/nobMilitary.h"
 #include "gameData/BuildingProperties.h"
 #include "helpers/EnumRange.h"
+#include "nodeObjs/noBuildingSite.h"
 #include "nodeObjs/noFlag.h"
 #include "nodeObjs/noGranite.h"
 #include "nodeObjs/noRoadNode.h"
@@ -614,12 +616,10 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
     const unsigned height = gwb.GetHeight();
     std::unordered_set<unsigned> visited;
 
-    for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
-    {
-        if(!mil)
-            continue;
-
-        for(const MapPoint pt : gwb.GetPointsInRadius(mil->GetPos(), 16))
+    const auto collectAround = [&](MapPoint center, unsigned radius) {
+        if(!center.isValid())
+            return;
+        for(const MapPoint pt : gwb.GetPointsInRadius(center, radius))
         {
             if(pt.x >= width || pt.y >= height)
                 continue;
@@ -633,6 +633,20 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
                 }
             }
         }
+    };
+
+    // Startgebiet rund um Hauptquartier und Lagerhäuser einbeziehen
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        if(wh)
+            collectAround(wh->GetPos(), 16);
+    }
+
+    // Alle Militärgebäude und deren Grenzbereich einbeziehen
+    for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(mil)
+            collectAround(mil->GetPos(), 16);
     }
 
     return candidates;
