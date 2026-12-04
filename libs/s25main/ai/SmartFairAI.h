@@ -70,3 +70,4 @@ private:
     std::vector<MapPoint> getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
 };
+
