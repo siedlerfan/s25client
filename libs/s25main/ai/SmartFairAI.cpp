@@ -3,7 +3,6 @@
 #include "GamePlayer.h"
 #include "buildings/nobBaseMilitary.h"
 #include "buildings/nobBaseWarehouse.h"
-#include "buildings/nobHarborBuilding.h"
 #include "buildings/nobMilitary.h"
 #include "buildings/nobUsual.h"
 #include "gameData/BuildingProperties.h"
@@ -15,230 +14,275 @@
 #include "world/GameWorldBase.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 #include <unordered_set>
 #include <utility>
 
 namespace {
-// SFINAE-Adapter für kompatible Zugriffe auf RTTR-Klassen unabhängig von camelCase/PascalCase
+// SFINAE-Adapter für maximale Kompatibilität mit allen s25client-Methodennamen
 template<typename T, typename = void>
-struct HasLowercaseGetPos : std::false_type
+struct HasLowerGetWidth : std::false_type
 {};
 template<typename T>
-struct HasLowercaseGetPos<T, std::void_t<decltype(std::declval<const T&>().getPos())>> : std::true_type
+struct HasLowerGetWidth<T, std::void_t<decltype(std::declval<const T&>().getWidth())>> : std::true_type
+{};
+
+template<typename T, typename = void>
+struct HasUpperGetWidth : std::false_type
+{};
+template<typename T>
+struct HasUpperGetWidth<T, std::void_t<decltype(std::declval<const T&>().GetWidth())>> : std::true_type
+{};
+
+template<typename T>
+unsigned worldWidth(const T& world)
+{
+    if constexpr(HasLowerGetWidth<T>::value)
+        return world.getWidth();
+    else if constexpr(HasUpperGetWidth<T>::value)
+        return world.GetWidth();
+    else
+        return world.GetSize().x;
+}
+
+template<typename T>
+unsigned worldHeight(const T& world)
+{
+    if constexpr(HasLowerGetWidth<T>::value)
+        return world.getHeight();
+    else if constexpr(HasUpperGetWidth<T>::value)
+        return world.GetHeight();
+    else
+        return world.GetSize().y;
+}
+
+template<typename T, typename = void>
+struct HasLowerGetNeighbour : std::false_type
+{};
+template<typename T>
+struct HasLowerGetNeighbour<T, std::void_t<decltype(std::declval<const T&>().getNeighbour(MapPoint{}, Direction{}))>>
+    : std::true_type
+{};
+
+template<typename T>
+MapPoint getNeighbour(const T& world, MapPoint pt, Direction dir)
+{
+    if constexpr(HasLowerGetNeighbour<T>::value)
+        return world.getNeighbour(pt, dir);
+    else
+        return world.GetNeighbour(pt, dir);
+}
+
+template<typename T, typename = void>
+struct HasLowerGetPointsInRadius : std::false_type
+{};
+template<typename T>
+struct HasLowerGetPointsInRadius<T, std::void_t<decltype(std::declval<const T&>().getPointsInRadius(MapPoint{}, 1u))>>
+    : std::true_type
+{};
+
+template<typename T>
+auto getPointsInRadius(const T& world, MapPoint pt, unsigned radius)
+{
+    if constexpr(HasLowerGetPointsInRadius<T>::value)
+        return world.getPointsInRadius(pt, radius);
+    else
+        return world.GetPointsInRadius(pt, radius);
+}
+
+template<typename T, typename = void>
+struct HasLowerCalcDistance : std::false_type
+{};
+template<typename T>
+struct HasLowerCalcDistance<T, std::void_t<decltype(std::declval<const T&>().calcDistance(MapPoint{}, MapPoint{}))>>
+    : std::true_type
+{};
+
+template<typename T>
+unsigned calcDistance(const T& world, MapPoint p1, MapPoint p2)
+{
+    if constexpr(HasLowerCalcDistance<T>::value)
+        return world.calcDistance(p1, p2);
+    else
+        return world.CalcDistance(p1, p2);
+}
+
+template<typename T, typename = void>
+struct HasLowerGetNumSoldiers : std::false_type
+{};
+template<typename T>
+struct HasLowerGetNumSoldiers<T,
+                             std::void_t<decltype(std::declval<const T&>().getNumSoldiersForAttack(MapPoint{}, 0u))>>
+    : std::true_type
+{};
+
+template<typename T>
+unsigned getNumSoldiersForAttack(const T& world, MapPoint pt, unsigned playerId)
+{
+    if constexpr(HasLowerGetNumSoldiers<T>::value)
+        return world.getNumSoldiersForAttack(pt, playerId);
+    else
+        return world.GetNumSoldiersForAttack(pt, playerId);
+}
+
+template<typename T, typename = void>
+struct HasLowerGetPos : std::false_type
+{};
+template<typename T>
+struct HasLowerGetPos<T, std::void_t<decltype(std::declval<const T&>().getPos())>> : std::true_type
 {};
 
 template<typename T>
 MapPoint getObjPos(const T* obj)
 {
-    if constexpr(HasLowercaseGetPos<T>::value)
+    if constexpr(HasLowerGetPos<T>::value)
         return obj->getPos();
     else
         return obj->GetPos();
 }
 
 template<typename T, typename = void>
-struct HasLowercaseGetWidth : std::false_type
+struct HasLowerGetBuildingType : std::false_type
 {};
 template<typename T>
-struct HasLowercaseGetWidth<T, std::void_t<decltype(std::declval<const T&>().getWidth())>> : std::true_type
+struct HasLowerGetBuildingType<T, std::void_t<decltype(std::declval<const T&>().getBuildingType())>> : std::true_type
 {};
 
-unsigned getMapWidth(const GameWorldBase& gwb)
+template<typename T>
+BuildingType getBldType(const T* obj)
 {
-    if constexpr(HasLowercaseGetWidth<GameWorldBase>::value)
-        return gwb.getWidth();
+    if constexpr(HasLowerGetBuildingType<T>::value)
+        return obj->getBuildingType();
     else
-        return gwb.GetWidth();
-}
-
-unsigned getMapHeight(const GameWorldBase& gwb)
-{
-    if constexpr(HasLowercaseGetWidth<GameWorldBase>::value)
-        return gwb.getHeight();
-    else
-        return gwb.GetHeight();
+        return obj->GetBuildingType();
 }
 
 template<typename T, typename = void>
-struct HasLowercasePointsInRadius : std::false_type
+struct HasLowerGetRouteDir : std::false_type
 {};
 template<typename T>
-struct HasLowercasePointsInRadius<
-  T, std::void_t<decltype(std::declval<const T&>().getPointsInRadius(std::declval<MapPoint>(), 1u))>> : std::true_type
+struct HasLowerGetRouteDir<T, std::void_t<decltype(std::declval<const T&>().getRoute(Direction{}))>> : std::true_type
 {};
 
-auto getPointsInRadius(const GameWorldBase& gwb, MapPoint center, unsigned radius)
-{
-    if constexpr(HasLowercasePointsInRadius<GameWorldBase>::value)
-        return gwb.getPointsInRadius(center, radius);
-    else
-        return gwb.GetPointsInRadius(center, radius);
-}
-
-template<typename T, typename = void>
-struct HasLowercaseCalcDistance : std::false_type
-{};
 template<typename T>
-struct HasLowercaseCalcDistance<
-  T, std::void_t<decltype(std::declval<const T&>().calcDistance(std::declval<MapPoint>(), std::declval<MapPoint>()))>>
-    : std::true_type
-{};
-
-unsigned calcDistance(const GameWorldBase& gwb, MapPoint a, MapPoint b)
+const RoadSegment* getFlagRoute(const T* flag, Direction dir)
 {
-    if constexpr(HasLowercaseCalcDistance<GameWorldBase>::value)
-        return gwb.calcDistance(a, b);
-    else
-        return gwb.CalcDistance(a, b);
-}
-
-template<typename T, typename = void>
-struct HasLowercaseGetNeighbour : std::false_type
-{};
-template<typename T>
-struct HasLowercaseGetNeighbour<
-  T, std::void_t<decltype(std::declval<const T&>().getNeighbour(std::declval<MapPoint>(), std::declval<Direction>()))>>
-    : std::true_type
-{};
-
-MapPoint getNeighbour(const GameWorldBase& gwb, MapPoint pt, Direction dir)
-{
-    if constexpr(HasLowercaseGetNeighbour<GameWorldBase>::value)
-        return gwb.getNeighbour(pt, dir);
-    else
-        return gwb.GetNeighbour(pt, dir);
-}
-
-template<typename T, typename = void>
-struct HasLowercaseSoldiersForAttack : std::false_type
-{};
-template<typename T>
-struct HasLowercaseSoldiersForAttack<
-  T, std::void_t<decltype(std::declval<const T&>().getNumSoldiersForAttack(std::declval<MapPoint>(), 0u))>>
-    : std::true_type
-{};
-
-unsigned getNumSoldiersForAttack(const GameWorldBase& gwb, MapPoint target, unsigned char playerId)
-{
-    if constexpr(HasLowercaseSoldiersForAttack<GameWorldBase>::value)
-        return gwb.getNumSoldiersForAttack(target, playerId);
-    else
-        return gwb.GetNumSoldiersForAttack(target, playerId);
-}
-
-template<typename T, typename = void>
-struct HasLowercaseIsGoldDisabled : std::false_type
-{};
-template<typename T>
-struct HasLowercaseIsGoldDisabled<T, std::void_t<decltype(std::declval<const T&>().isGoldDisabled())>> : std::true_type
-{};
-
-bool isMilitaryGoldDisabled(const nobMilitary* mil)
-{
-    if constexpr(HasLowercaseIsGoldDisabled<nobMilitary>::value)
-        return mil->isGoldDisabled();
-    else
-        return mil->IsGoldDisabled();
-}
-
-template<typename T, typename = void>
-struct HasLowercaseGetNumTroops : std::false_type
-{};
-template<typename T>
-struct HasLowercaseGetNumTroops<T, std::void_t<decltype(std::declval<const T&>().getNumTroops())>> : std::true_type
-{};
-
-unsigned getMilitaryNumTroops(const nobMilitary* mil)
-{
-    if constexpr(HasLowercaseGetNumTroops<nobMilitary>::value)
-        return mil->getNumTroops();
-    else
-        return mil->GetNumTroops();
-}
-
-template<typename T, typename = void>
-struct HasLowercaseGetBuildingType : std::false_type
-{};
-template<typename T>
-struct HasLowercaseGetBuildingType<T, std::void_t<decltype(std::declval<const T&>().getBuildingType())>> : std::true_type
-{};
-
-BuildingType getSiteBuildingType(const noBuildingSite* site)
-{
-    if constexpr(HasLowercaseGetBuildingType<noBuildingSite>::value)
-        return site->getBuildingType();
-    else
-        return site->GetBuildingType();
-}
-
-template<typename T, typename = void>
-struct HasLowercaseGetRoute : std::false_type
-{};
-template<typename T>
-struct HasLowercaseGetRoute<T, std::void_t<decltype(std::declval<const T&>().getRoute(std::declval<Direction>()))>>
-    : std::true_type
-{};
-
-const RoadSegment* getFlagRoute(const noFlag* flag, Direction dir)
-{
-    if constexpr(HasLowercaseGetRoute<noFlag>::value)
+    if constexpr(HasLowerGetRouteDir<T>::value)
         return flag->getRoute(dir);
     else
         return flag->GetRoute(dir);
 }
 
 template<typename T, typename = void>
-struct HasLowercaseSegRoute : std::false_type
+struct HasLowerGetRouteVec : std::false_type
 {};
 template<typename T>
-struct HasLowercaseSegRoute<T, std::void_t<decltype(std::declval<const T&>().getRoute())>> : std::true_type
+struct HasLowerGetRouteVec<T, std::void_t<decltype(std::declval<const T&>().getRoute())>> : std::true_type
 {};
 
-const std::vector<Direction>& getSegmentRoute(const RoadSegment* seg)
+template<typename T>
+const std::vector<Direction>& getSegRoute(const T* seg)
 {
-    if constexpr(HasLowercaseSegRoute<RoadSegment>::value)
+    if constexpr(HasLowerGetRouteVec<T>::value)
         return seg->getRoute();
     else
         return seg->GetRoute();
 }
 
 template<typename T, typename = void>
-struct HasLowercaseGetResource : std::false_type
+struct HasLowerIsGoldDisabled : std::false_type
 {};
 template<typename T>
-struct HasLowercaseGetResource<T, std::void_t<decltype(std::declval<const T&>().getResource())>> : std::true_type
+struct HasLowerIsGoldDisabled<T, std::void_t<decltype(std::declval<const T&>().isGoldDisabled())>> : std::true_type
+{};
+
+template<typename T>
+bool isGoldDisabled(const T* mil)
+{
+    if constexpr(HasLowerIsGoldDisabled<T>::value)
+        return mil->isGoldDisabled();
+    else
+        return mil->IsGoldDisabled();
+}
+
+template<typename T, typename = void>
+struct HasLowerGetNumTroops : std::false_type
+{};
+template<typename T>
+struct HasLowerGetNumTroops<T, std::void_t<decltype(std::declval<const T&>().getNumTroops())>> : std::true_type
+{};
+
+template<typename T>
+unsigned getNumTroops(const T* mil)
+{
+    if constexpr(HasLowerGetNumTroops<T>::value)
+        return mil->getNumTroops();
+    else
+        return mil->GetNumTroops();
+}
+
+template<typename T, typename = void>
+struct HasLowerGetResource : std::false_type
+{};
+template<typename T>
+struct HasLowerGetResource<T, std::void_t<decltype(std::declval<const T&>().getResource())>> : std::true_type
 {};
 
 template<typename T, typename = void>
-struct HasLowercaseGetType : std::false_type
+struct HasLowerResType : std::false_type
 {};
 template<typename T>
-struct HasLowercaseGetType<T, std::void_t<decltype(std::declval<const T&>().getType())>> : std::true_type
+struct HasLowerResType<T, std::void_t<decltype(std::declval<const T&>().getType())>> : std::true_type
 {};
 
-Resource readSignResource(const noSign* sign)
+auto readSignResource(const noSign* sign)
 {
-    if constexpr(HasLowercaseGetResource<noSign>::value)
+    if constexpr(HasLowerGetResource<noSign>::value)
         return sign->getResource();
     else
         return sign->GetResource();
 }
 
-ResourceType readResourceType(const Resource& res)
+template<typename ResT>
+auto readResourceType(const ResT& res)
 {
-    if constexpr(HasLowercaseGetType<Resource>::value)
+    if constexpr(HasLowerResType<ResT>::value)
         return res.getType();
     else
         return res.GetType();
 }
 
-unsigned readResourceAmount(const Resource& res)
+template<typename ResT>
+unsigned readResourceAmount(const ResT& res)
 {
-    if constexpr(HasLowercaseGetType<Resource>::value)
+    if constexpr(HasLowerResType<ResT>::value)
         return res.getAmount();
     else
         return res.GetAmount();
+}
+
+template<typename Props = BuildingProperties, typename = void>
+struct HasUpperBldSize : std::false_type
+{};
+template<typename Props>
+struct HasUpperBldSize<Props, std::void_t<decltype(Props::GetSize(BuildingType{}))>> : std::true_type
+{};
+
+BuildingSize getBuildingSize(BuildingType type)
+{
+    if constexpr(HasUpperBldSize<BuildingProperties>::value)
+        return BuildingProperties::GetSize(type);
+    else
+        return BuildingProperties::getSize(type);
+}
+
+bool isMilitaryBuilding(BuildingType type)
+{
+    if constexpr(HasUpperBldSize<BuildingProperties>::value)
+        return BuildingProperties::IsMilitary(type);
+    else
+        return BuildingProperties::isMilitary(type);
 }
 
 bool canFitBuildingOnBQ(BuildingType type, BuildingQuality bq)
@@ -246,7 +290,7 @@ bool canFitBuildingOnBQ(BuildingType type, BuildingQuality bq)
     if(bq == BuildingQuality::Nothing || bq == BuildingQuality::Flag)
         return false;
 
-    const BuildingSize size = BuildingProperties::GetSize(type);
+    const BuildingSize size = getBuildingSize(type);
     if(size == BuildingSize::Mine)
         return bq == BuildingQuality::Mine;
     if(size == BuildingSize::Harbor)
@@ -291,9 +335,6 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 
     if(gf % 85 == 0)
         dispatchGeologists(gf);
-
-    if(gf % 240 == 0 && gf > 600)
-        cleanupObsoleteHinterlandMilitary();
 }
 
 // ============================================================================
@@ -318,7 +359,6 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     eco.sawmills = static_cast<unsigned>(aii.getBuildings(BuildingType::Sawmill).size());
     eco.foresters = static_cast<unsigned>(aii.getBuildings(BuildingType::Forester).size());
     eco.quarries = static_cast<unsigned>(aii.getBuildings(BuildingType::Quarry).size());
-    eco.storehouses = static_cast<unsigned>(aii.getStorehouses().size());
 
     eco.fisheries = static_cast<unsigned>(aii.getBuildings(BuildingType::Fishery).size());
     eco.farms = static_cast<unsigned>(aii.getBuildings(BuildingType::Farm).size());
@@ -331,26 +371,27 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
 
     eco.coalMines = static_cast<unsigned>(aii.getBuildings(BuildingType::CoalMine).size());
     eco.ironMines = static_cast<unsigned>(aii.getBuildings(BuildingType::IronMine).size());
-    eco.goldMines = static_cast<unsigned>(aii.getBuildings(BuildingType::GoldMine).size());
     eco.graniteMines = static_cast<unsigned>(aii.getBuildings(BuildingType::GraniteMine).size());
+    eco.goldMines = static_cast<unsigned>(aii.getBuildings(BuildingType::GoldMine).size());
     eco.ironSmelters = static_cast<unsigned>(aii.getBuildings(BuildingType::IronSmelter).size());
     eco.metalworks = static_cast<unsigned>(aii.getBuildings(BuildingType::Metalworks).size());
     eco.armories = static_cast<unsigned>(aii.getBuildings(BuildingType::Armory).size());
     eco.mints = static_cast<unsigned>(aii.getBuildings(BuildingType::Mint).size());
 
-    eco.militaryBuildings = static_cast<unsigned>(aii.getMilitaryBuildings().size());
     eco.catapults = static_cast<unsigned>(aii.getBuildings(BuildingType::Catapult).size());
+    eco.storehouses = static_cast<unsigned>(aii.getStorehouses().size());
+    eco.militaryBuildings = static_cast<unsigned>(aii.getMilitaryBuildings().size());
     eco.activeConstructionSites = static_cast<unsigned>(aii.getBuildingSites().size());
 
     for(const noBuildingSite* site : aii.getBuildingSites())
     {
-        switch(getSiteBuildingType(site))
+        const BuildingType bt = getBldType(site);
+        switch(bt)
         {
             case BuildingType::Woodcutter: ++eco.woodcutters; break;
             case BuildingType::Sawmill: ++eco.sawmills; break;
             case BuildingType::Forester: ++eco.foresters; break;
             case BuildingType::Quarry: ++eco.quarries; break;
-            case BuildingType::Storehouse: ++eco.storehouses; break;
             case BuildingType::Fishery: ++eco.fisheries; break;
             case BuildingType::Farm: ++eco.farms; break;
             case BuildingType::Well: ++eco.wells; break;
@@ -361,13 +402,14 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
             case BuildingType::Brewery: ++eco.breweries; break;
             case BuildingType::CoalMine: ++eco.coalMines; break;
             case BuildingType::IronMine: ++eco.ironMines; break;
-            case BuildingType::GoldMine: ++eco.goldMines; break;
             case BuildingType::GraniteMine: ++eco.graniteMines; break;
+            case BuildingType::GoldMine: ++eco.goldMines; break;
             case BuildingType::IronSmelter: ++eco.ironSmelters; break;
             case BuildingType::Metalworks: ++eco.metalworks; break;
             case BuildingType::Armory: ++eco.armories; break;
             case BuildingType::Mint: ++eco.mints; break;
             case BuildingType::Catapult: ++eco.catapults; break;
+            case BuildingType::Storehouse: ++eco.storehouses; break;
             case BuildingType::Barracks:
             case BuildingType::Guardhouse:
             case BuildingType::Watchtower:
@@ -379,9 +421,13 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     return eco;
 }
 
-BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
+std::optional<BuildingType> SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
 {
     // Stufe 1: Autarke Grund-Bauwirtschaft (Holz & Stein)
+    if(eco.woodcutters < 1)
+        return BuildingType::Woodcutter;
+    if(eco.sawmills < 1 && eco.activeConstructionSites >= 1 && eco.woodcutters == 1)
+        return BuildingType::Sawmill;
     if(eco.woodcutters < 2)
         return BuildingType::Woodcutter;
     if(eco.sawmills < 1)
@@ -395,7 +441,7 @@ BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
     if(eco.militaryBuildings < 2)
         return BuildingType::Barracks;
 
-    // Holz- und Steinproduktion auf 4 Holzfäller + 2 Sägewerke + 2 Förster + 2 Steinbrüche skalieren
+    // Holzproduktion auf 4 Holzfäller + 2 Sägewerke + 2 Förster skalieren
     if(eco.woodcutters < 4)
         return BuildingType::Woodcutter;
     if(eco.sawmills < 2)
@@ -404,6 +450,10 @@ BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
         return BuildingType::Forester;
     if(eco.quarries < 2)
         return BuildingType::Quarry;
+
+    // Dezentrales Zwischenlager bei stark gestrecktem Reich (maximal 3 Lager insgesamt)
+    if(eco.boards >= 12 && eco.stones >= 10 && eco.storehouses < 3 && needsForwardStorehouse())
+        return BuildingType::Storehouse;
 
     // Stufe 2: Schnelle Nahrung (Fischer) + Brotkette (Bauernhof -> Brunnen -> Mühle -> Bäckerei)
     if(eco.fisheries < 1)
@@ -426,9 +476,9 @@ BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
     const bool hasFoodForMines = (eco.fisheries >= 1 || eco.bakeries >= 1 || eco.foodTotal >= 4);
     if(hasFoodForMines)
     {
-        if(eco.coalMines < 1 && hasDiscoveredResourceForMine(ResourceType::Coal))
+        if(eco.coalMines < 1 && hasDiscoveredResourceForMine(BuildingType::CoalMine))
             return BuildingType::CoalMine;
-        if(eco.ironMines < 1 && hasDiscoveredResourceForMine(ResourceType::Iron))
+        if(eco.ironMines < 1 && hasDiscoveredResourceForMine(BuildingType::IronMine))
             return BuildingType::IronMine;
     }
 
@@ -441,11 +491,7 @@ BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
             return BuildingType::Armory;
     }
 
-    // Dezentrales Zwischenlager, wenn die Transportwege von der Front/den Minen zu lang werden
-    if(eco.storehouses < 4 && eco.boards >= 10 && eco.stones >= 8 && needsLogisticsStorehouse())
-        return BuildingType::Storehouse;
-
-    // Zweiter Bauernhof-Komplex + ausreichende Wasserversorgung + Fleisch- und Bierproduktion
+    // Zweiter Bauernhof-Komplex + Fleisch-, Wasser- und Bierproduktion
     if(eco.farms < 2)
         return BuildingType::Farm;
     if(eco.wells < 2)
@@ -458,27 +504,26 @@ BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
         return BuildingType::Brewery;
     if(eco.pigFarms < 1 && eco.farms >= 2)
         return BuildingType::PigFarm;
-    // Dritter Brunnen deckt den Mehrbedarf von Brauerei & Schweinezucht
-    if(eco.wells < 3 && (eco.breweries >= 1 || eco.pigFarms >= 1))
-        return BuildingType::Well;
     if(eco.slaughterhouses < 1 && eco.pigFarms >= 1)
         return BuildingType::Slaughterhouse;
+    if(eco.wells < 3 && (eco.breweries >= 1 || eco.pigFarms >= 1))
+        return BuildingType::Well;
 
-    // Stufe 5: Goldabbau & Münzprägerei für Generäle an der Front
+    // Stufe 5: Goldabbau & Münzprägerei für Offiziere/Generäle
     if((eco.bakeries >= 2 || eco.slaughterhouses >= 1) && eco.coalMines >= 1)
     {
-        if(eco.goldMines < 1 && hasDiscoveredResourceForMine(ResourceType::Gold))
+        if(eco.goldMines < 1 && hasDiscoveredResourceForMine(BuildingType::GoldMine))
             return BuildingType::GoldMine;
         if(eco.mints < 1 && (eco.goldMines >= 1 || eco.gold >= 1))
             return BuildingType::Mint;
     }
 
-    // Zweite Minen- & Schmiedewelle für hohen Truppenausstoß
+    // Zweite Minen- & Schmiedewelle
     if(eco.bakeries >= 2 || eco.slaughterhouses >= 1)
     {
-        if(eco.coalMines < 2 && hasDiscoveredResourceForMine(ResourceType::Coal))
+        if(eco.coalMines < 2 && hasDiscoveredResourceForMine(BuildingType::CoalMine))
             return BuildingType::CoalMine;
-        if(eco.ironMines < 2 && hasDiscoveredResourceForMine(ResourceType::Iron))
+        if(eco.ironMines < 2 && hasDiscoveredResourceForMine(BuildingType::IronMine))
             return BuildingType::IronMine;
         if(eco.ironSmelters < 2 && eco.ironMines >= 2 && eco.coalMines >= 2)
             return BuildingType::IronSmelter;
@@ -486,20 +531,18 @@ BuildingType SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
             return BuildingType::Armory;
     }
 
-    // Taktisches Katapult an Front-Engpässen gegen feindliche Festungen/Wachtürme
-    if(shouldBuildFrontlineCatapult(eco))
+    // Stufe 6: Katapulte an stark umkämpften Fronten (nur bei ausreichend Stein)
+    if(eco.stones >= 16 && eco.catapults < 2 && aii.canBuildCatapult())
         return BuildingType::Catapult;
 
-    // Notfall-Granitmine, falls Oberflächensteine knapp werden
-    if(eco.stones < 6 && eco.graniteMines < 1 && hasDiscoveredResourceForMine(ResourceType::Granite))
+    // Notfall-Granitmine bei Steinknappheit
+    if(eco.stones < 6 && eco.graniteMines < 1 && hasDiscoveredResourceForMine(BuildingType::GraniteMine))
         return BuildingType::GraniteMine;
 
-    // Standard: Kontinuierliche territoriale Expansion (Wachturm/Wachstube/Baracke je nach Baustofflage)
-    if(eco.stones >= 12 && eco.boards >= 10 && eco.armories >= 1)
+    // Standard: Kontinuierliche territoriale Expansion
+    if(eco.stones >= 14 && eco.boards >= 14 && eco.militaryBuildings >= 6)
         return BuildingType::Watchtower;
-    if(eco.stones >= 6 && eco.boards >= 6)
-        return BuildingType::Guardhouse;
-    return BuildingType::Barracks;
+    return (eco.stones >= 6 && eco.boards >= 6) ? BuildingType::Guardhouse : BuildingType::Barracks;
 }
 
 void SmartFairAI::planNextBuilding(const EconomyState& eco)
@@ -508,8 +551,12 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(eco.activeConstructionSites >= maxParallelSites)
         return;
 
-    BuildingType targetType = selectNextBuildingType(eco);
-    if(targetType == BuildingType::Nothing || !aii.canBuildBuildingtype(targetType))
+    const std::optional<BuildingType> targetOpt = selectNextBuildingType(eco);
+    if(!targetOpt.has_value())
+        return;
+
+    BuildingType targetType = *targetOpt;
+    if(!aii.canBuildBuildingtype(targetType))
         return;
 
     const std::vector<MapPoint> candidates = getOwnedCandidatePoints();
@@ -536,20 +583,11 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
     auto [bestPos, bestScore] = findBestSpot(targetType);
 
-    // Bei waldarmem Start: Wenn schon 1 Holzfäller steht, aber kein zweiter Platz frei ist,
-    // trotzdem sofort das erste Sägewerk bauen, damit Bretter produziert werden.
-    if(!bestPos.isValid() && targetType == BuildingType::Woodcutter && eco.woodcutters == 1 && eco.sawmills == 0)
+    // Fallback: Falls für ein gewünschtes Spezialgebäude (z. B. Fischer oder Katapult)
+    // aktuell kein passender Bauplatz existiert, stattdessen Gebiet erweitern
+    if(!bestPos.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse)
     {
-        targetType = BuildingType::Sawmill;
-        if(aii.canBuildBuildingtype(targetType))
-            std::tie(bestPos, bestScore) = findBestSpot(targetType);
-    }
-
-    // Allgemeiner Fallback: Gebiet durch Militärgebäude erweitern, falls kein Bauplatz passt
-    if(!bestPos.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse &&
-       targetType != BuildingType::Watchtower)
-    {
-        targetType = (eco.stones >= 6 && eco.boards >= 6) ? BuildingType::Guardhouse : BuildingType::Barracks;
+        targetType = BuildingType::Barracks;
         if(aii.canBuildBuildingtype(targetType))
             std::tie(bestPos, bestScore) = findBestSpot(targetType);
     }
@@ -561,7 +599,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     }
 }
 
-bool SmartFairAI::hasDiscoveredResourceForMine(ResourceType resType) const
+bool SmartFairAI::hasDiscoveredResourceForMine(BuildingType mineType) const
 {
     for(const MapPoint pt : getOwnedCandidatePoints())
     {
@@ -570,36 +608,24 @@ bool SmartFairAI::hasDiscoveredResourceForMine(ResourceType resType) const
 
         for(const MapPoint nearPt : getPointsInRadius(gwb, pt, 3))
         {
-            ResourceType foundType = ResourceType::Nothing;
             unsigned foundAmount = 0;
-            if(hasExploredSignWithResource(nearPt, foundType, foundAmount) && foundType == resType && foundAmount > 0)
+            if(hasExploredSignWithResource(nearPt, mineType, foundAmount) && foundAmount > 0)
                 return true;
         }
     }
     return false;
 }
 
-bool SmartFairAI::needsLogisticsStorehouse() const
+bool SmartFairAI::needsForwardStorehouse() const
 {
-    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil)
             continue;
-        if(getDistanceToNearestStorehouse(getObjPos(mil)) > 24u)
+        if(distanceToNearestStorehouse(getObjPos(mil)) > 26)
             return true;
     }
     return false;
-}
-
-bool SmartFairAI::shouldBuildFrontlineCatapult(const EconomyState& eco) const
-{
-    if(!aii.canBuildCatapult() || !aii.canBuildBuildingtype(BuildingType::Catapult))
-        return false;
-    // Hohe Steinreserve (16+) verlangen, damit Katapult-Munition den Ausbau nicht bremst
-    if(eco.catapults >= 2 || eco.stones < 16 || eco.boards < 8)
-        return false;
-
-    return !findVisibleEnemyMilitaryBuildings().empty();
 }
 
 // ============================================================================
@@ -608,7 +634,7 @@ bool SmartFairAI::shouldBuildFrontlineCatapult(const EconomyState& eco) const
 
 void SmartFairAI::dispatchGeologists(unsigned currentGF)
 {
-    const unsigned width = getMapWidth(gwb);
+    const unsigned width = worldWidth(gwb);
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
 
     struct FlagCandidate
@@ -701,10 +727,9 @@ void SmartFairAI::optimizeRoadFlags()
 
             visitedSegments.insert(seg);
 
-            const std::vector<Direction>& route = getSegmentRoute(seg);
+            const std::vector<Direction>& route = getSegRoute(seg);
             const size_t length = route.size();
 
-            // Erst ab Länge 4 teilen: Dadurch entstehen zwei Segmente der Länge >= 2.
             if(length < 4)
                 continue;
 
@@ -746,12 +771,11 @@ bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
     if(aii.getBuildingQuality(pos) == BuildingQuality::Nothing)
         return false;
 
-    // Zwei Fahnen dürfen niemals direkt nebeneinander stehen (Mindestabstand 2 Wegfelder)
     if(hasAdjacentFlag(pos))
         return false;
 
     // Taktische Schutzregel: Eine Fahne direkt nordwestlich eines freien Großbauplatzes
-    // (Castle/Harbor) würde diesen Bauplatz auf Medium/Hut degradieren.
+    // (Castle/Harbor) würde diesen Bauplatz auf House/Hut degradieren.
     const MapPoint nwNeighbour = getNeighbour(gwb, pos, Direction::NorthWest);
     if(nwNeighbour.isValid())
     {
@@ -775,7 +799,7 @@ void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
             return;
     }
 
-    const auto pathOpt = findShortestRoadToNetwork(flagPos, 20);
+    const auto pathOpt = findShortestRoadToNetwork(flagPos, 22);
     if(!pathOpt.has_value() || pathOpt->route.empty())
         return;
 
@@ -796,10 +820,13 @@ void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
 std::optional<SmartFairAI::RoadPathResult>
 SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength) const
 {
-    // Eigene Fahnen im Umkreis sammeln und nach Luftlinie sortieren,
-    // dann den exakten RTTR-Straßen-Pathfinder (findFreePathForNewRoad) nutzen.
-    std::vector<std::pair<unsigned, MapPoint>> nearbyFlags;
+    struct FlagDist
+    {
+        MapPoint pos;
+        unsigned approxDist;
+    };
 
+    std::vector<FlagDist> candidateFlags;
     for(const noFlag* flag : player.getBuildingRegister().getFlags())
     {
         if(!flag)
@@ -808,32 +835,31 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
         if(fPos == startFlagPos)
             continue;
 
-        const unsigned dist = calcDistance(gwb, startFlagPos, fPos);
-        if(dist > 0 && dist <= maxLength)
-            nearbyFlags.emplace_back(dist, fPos);
+        const unsigned d = calcDistance(gwb, startFlagPos, fPos);
+        if(d <= maxLength)
+            candidateFlags.push_back({fPos, d});
     }
 
-    std::sort(nearbyFlags.begin(), nearbyFlags.end(),
-              [](const auto& a, const auto& b) { return a.first < b.first; });
+    std::sort(candidateFlags.begin(), candidateFlags.end(),
+              [](const FlagDist& a, const FlagDist& b) { return a.approxDist < b.approxDist; });
 
+    const size_t maxChecks = std::min<size_t>(candidateFlags.size(), 8);
     std::optional<RoadPathResult> bestResult;
     unsigned bestLen = maxLength + 1;
 
-    const size_t maxCandidatesToTest = std::min<size_t>(nearbyFlags.size(), 6);
-    for(size_t i = 0; i < maxCandidatesToTest; ++i)
+    for(size_t i = 0; i < maxChecks; ++i)
     {
-        const MapPoint targetFlag = nearbyFlags[i].second;
-        if(nearbyFlags[i].first >= bestLen)
+        if(candidateFlags[i].approxDist >= bestLen)
             break;
 
         std::vector<Direction> route;
-        unsigned routeLen = 0;
-        if(aii.findFreePathForNewRoad(startFlagPos, targetFlag, &route, &routeLen))
+        unsigned length = 0;
+        if(aii.findFreePathForNewRoad(startFlagPos, candidateFlags[i].pos, &route, &length))
         {
-            if(!route.empty() && routeLen < bestLen)
+            if(!route.empty() && length < bestLen)
             {
-                bestLen = routeLen;
-                bestResult = RoadPathResult{targetFlag, std::move(route)};
+                bestLen = length;
+                bestResult = RoadPathResult{candidateFlags[i].pos, std::move(route)};
             }
         }
     }
@@ -875,28 +901,22 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
             rawUtility = evaluateFoodProcessingSite(pos, type);
             break;
         case BuildingType::CoalMine:
-            rawUtility = evaluateMineSite(pos, ResourceType::Coal, BuildingType::CoalMine);
-            break;
         case BuildingType::IronMine:
-            rawUtility = evaluateMineSite(pos, ResourceType::Iron, BuildingType::IronMine);
-            break;
-        case BuildingType::GoldMine:
-            rawUtility = evaluateMineSite(pos, ResourceType::Gold, BuildingType::GoldMine);
-            break;
         case BuildingType::GraniteMine:
-            rawUtility = evaluateMineSite(pos, ResourceType::Granite, BuildingType::GraniteMine);
+        case BuildingType::GoldMine:
+            rawUtility = evaluateMineSite(pos, type);
             break;
         case BuildingType::IronSmelter:
         case BuildingType::Armory:
         case BuildingType::Metalworks:
         case BuildingType::Mint:
-            rawUtility = evaluateIndustrySite(pos);
-            break;
-        case BuildingType::Storehouse:
-            rawUtility = evaluateStorehouseSite(pos);
+            rawUtility = evaluateIndustrySite(pos, type);
             break;
         case BuildingType::Catapult:
             rawUtility = evaluateCatapultSite(pos);
+            break;
+        case BuildingType::Storehouse:
+            rawUtility = evaluateStorehouseSite(pos);
             break;
         case BuildingType::Barracks:
         case BuildingType::Guardhouse:
@@ -1066,17 +1086,15 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type) 
     return synergyScore;
 }
 
-double SmartFairAI::evaluateMineSite(MapPoint pos, ResourceType desiredResource, BuildingType mineType) const
+double SmartFairAI::evaluateMineSite(MapPoint pos, BuildingType mineType) const
 {
     double signScore = 0.0;
 
     // NUR bereits durch eigene Geologen erkundete Rohstoffschilder im Umkreis auswerten (kein Map-Hack!)
     for(const MapPoint pt : getPointsInRadius(gwb, pos, 3))
     {
-        ResourceType foundType = ResourceType::Nothing;
         unsigned foundAmount = 0;
-
-        if(hasExploredSignWithResource(pt, foundType, foundAmount) && foundType == desiredResource && foundAmount > 0)
+        if(hasExploredSignWithResource(pt, mineType, foundAmount) && foundAmount > 0)
         {
             const unsigned dist = calcDistance(gwb, pos, pt);
             signScore += (static_cast<double>(foundAmount) * 14.0) / (1.0 + 0.4 * dist);
@@ -1092,7 +1110,7 @@ double SmartFairAI::evaluateMineSite(MapPoint pos, ResourceType desiredResource,
     return signScore;
 }
 
-double SmartFairAI::evaluateIndustrySite(MapPoint pos) const
+double SmartFairAI::evaluateIndustrySite(MapPoint pos, BuildingType type) const
 {
     double logisticsScore = 35.0;
 
@@ -1104,77 +1122,61 @@ double SmartFairAI::evaluateIndustrySite(MapPoint pos) const
         const unsigned dist = calcDistance(gwb, pos, pt);
         const double bonus = 16.0 / (1.0 + 0.25 * dist);
 
-        if(aii.isBuildingOnNode(pt, BuildingType::CoalMine) || aii.isBuildingOnNode(pt, BuildingType::IronMine) ||
-           aii.isBuildingOnNode(pt, BuildingType::GoldMine))
-            logisticsScore += bonus * 1.4;
-        else if(aii.isBuildingOnNode(pt, BuildingType::IronSmelter))
-            logisticsScore += bonus * 1.3;
+        if(type == BuildingType::Mint)
+        {
+            if(aii.isBuildingOnNode(pt, BuildingType::GoldMine) || aii.isBuildingOnNode(pt, BuildingType::CoalMine))
+                logisticsScore += bonus * 1.5;
+        } else
+        {
+            if(aii.isBuildingOnNode(pt, BuildingType::CoalMine) || aii.isBuildingOnNode(pt, BuildingType::IronMine))
+                logisticsScore += bonus * 1.4;
+            else if(aii.isBuildingOnNode(pt, BuildingType::IronSmelter))
+                logisticsScore += bonus * 1.3;
+        }
     }
 
     return logisticsScore;
 }
 
-double SmartFairAI::evaluateStorehouseSite(MapPoint pos) const
-{
-    const unsigned distToClosestWh = getDistanceToNearestStorehouse(pos);
-    if(distToClosestWh < 18u || distToClosestWh > 45u)
-        return -1.0;
-
-    if(isFrontlineBuilding(pos))
-        return -1.0;
-
-    unsigned servedBuildings = 0;
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 12))
-    {
-        if(pt == pos)
-            continue;
-        const noBase* obj = gwb.getNO(pt);
-        if(obj && obj->getType() == NodalObjectType::Building)
-            ++servedBuildings;
-    }
-
-    if(servedBuildings < 3)
-        return -1.0;
-
-    return static_cast<double>(distToClosestWh) * 1.8 + static_cast<double>(servedBuildings) * 6.0;
-}
-
 double SmartFairAI::evaluateCatapultSite(MapPoint pos) const
 {
-    double bestTargetScore = 0.0;
+    if(aii.isBuildingNearby(BuildingType::Catapult, pos, 8))
+        return -1.0;
 
+    double targetScore = 0.0;
     for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
     {
         if(!enemyMil)
             continue;
-
-        const MapPoint enemyPos = getObjPos(enemyMil);
-        const unsigned dist = calcDistance(gwb, pos, enemyPos);
-
-        if(dist >= 6u && dist <= 15u)
-        {
-            const double targetWeight = 65.0 + static_cast<double>(getMilitaryNumTroops(enemyMil)) * 5.0;
-            bestTargetScore = std::max(bestTargetScore, targetWeight - static_cast<double>(dist));
-        }
+        const unsigned dist = calcDistance(gwb, pos, getObjPos(enemyMil));
+        if(dist <= 15)
+            targetScore += (20.0 - static_cast<double>(dist)) * 4.0;
     }
 
-    if(bestTargetScore <= 0.0)
+    if(targetScore <= 0.0)
         return -1.0;
 
-    bool hasFriendlyCover = false;
-    for(const nobMilitary* myMil : aii.getMilitaryBuildings())
+    return targetScore;
+}
+
+double SmartFairAI::evaluateStorehouseSite(MapPoint pos) const
+{
+    const unsigned distToExistingWH = distanceToNearestStorehouse(pos);
+    if(distToExistingWH < 20)
+        return -1.0;
+
+    unsigned nearbyActiveBuildings = 0;
+    for(const MapPoint pt : getPointsInRadius(gwb, pos, 10))
     {
-        if(myMil && calcDistance(gwb, pos, getObjPos(myMil)) <= 7u)
-        {
-            hasFriendlyCover = true;
-            break;
-        }
+        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Building) ||
+           aii.isObjectTypeOnNode(pt, NodalObjectType::Buildingsite))
+            ++nearbyActiveBuildings;
     }
 
-    if(!hasFriendlyCover)
+    if(nearbyActiveBuildings < 3)
         return -1.0;
 
-    return bestTargetScore;
+    return static_cast<double>(distToExistingWH) * 2.0 + static_cast<double>(nearbyActiveBuildings) * 6.0;
 }
 
 double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
@@ -1192,7 +1194,6 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
     unsigned mineableNodeCount = 0;
     double exploredOreBonus = 0.0;
     double enemyPressureBonus = 0.0;
-    const unsigned char myOwnerId = static_cast<unsigned char>(playerId + 1);
 
     for(const MapPoint pt : getPointsInRadius(gwb, pos, captureRadius))
     {
@@ -1208,17 +1209,14 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
             ++mineableNodeCount;
 
         // NUR bereits durch eigene Geologen erkundete Rohstoffschilder auswerten (kein Map-Hack!)
-        ResourceType resType = ResourceType::Nothing;
         unsigned resAmount = 0;
-        if(hasExploredSignWithResource(pt, resType, resAmount))
-        {
-            if(resType == ResourceType::Iron || resType == ResourceType::Coal)
-                exploredOreBonus += 14.0 * resAmount;
-            else if(resType == ResourceType::Gold)
-                exploredOreBonus += 18.0 * resAmount;
-        }
+        if(hasExploredSignWithResource(pt, BuildingType::IronMine, resAmount) ||
+           hasExploredSignWithResource(pt, BuildingType::CoalMine, resAmount))
+            exploredOreBonus += 14.0 * resAmount;
+        else if(hasExploredSignWithResource(pt, BuildingType::GoldMine, resAmount))
+            exploredOreBonus += 18.0 * resAmount;
 
-        if(node.owner != 0 && node.owner != myOwnerId)
+        if(node.owner != 0 && node.owner != playerId + 1)
             enemyPressureBonus += 3.5;
     }
 
@@ -1229,8 +1227,8 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
         const noBase* obj = gwb.getNO(pt);
         if(obj && (obj->getType() == NodalObjectType::Building || obj->getType() == NodalObjectType::Buildingsite))
         {
-            const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
-            if(BuildingProperties::IsMilitary(bt))
+            const BuildingType bt = getBldType(static_cast<const noBaseBuilding*>(obj));
+            if(isMilitaryBuilding(bt))
                 return -1.0;
         }
     }
@@ -1257,115 +1255,62 @@ void SmartFairAI::manageFrontlineCoins()
             continue;
 
         const bool shouldReceiveCoins = isFrontlineBuilding(getObjPos(mil));
-        if(isMilitaryGoldDisabled(mil) == shouldReceiveCoins)
+        if(isGoldDisabled(mil) == shouldReceiveCoins)
         {
             aii.SetCoinsAllowed(mil, shouldReceiveCoins);
         }
     }
 }
 
-double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, unsigned availableAttackers) const
-{
-    const unsigned estimatedDefenders = getMilitaryNumTroops(enemyMil);
-    const MapPoint targetPos = getObjPos(enemyMil);
-
-    // Sicherheitsschwelle: Mindestens 4 Angreifer und >= 1,6-fache lokale Übermacht
-    if(availableAttackers < 4 || availableAttackers * 10 < estimatedDefenders * 16)
-        return -1.0;
-
-    const double superiorityRatio = static_cast<double>(availableAttackers) / std::max(1u, estimatedDefenders);
-    double targetScore = superiorityRatio * 25.0 + static_cast<double>(availableAttackers) * 2.0;
-
-    // Bonus für schwächer ausgebaute Grenzposten (Baracke/Wachstube), die leicht fallen
-    const BuildingType bt = enemyMil->getBuildingType();
-    if(bt == BuildingType::Barracks || bt == BuildingType::Guardhouse)
-        targetScore += 15.0;
-
-    // Nähe zu unseren eigenen Militärgebäuden belohnen (kurze Marschwege)
-    unsigned minFriendlyDist = 999u;
-    for(const nobMilitary* myMil : aii.getMilitaryBuildings())
-    {
-        if(myMil)
-            minFriendlyDist = std::min(minFriendlyDist, calcDistance(gwb, targetPos, getObjPos(myMil)));
-    }
-    targetScore -= static_cast<double>(minFriendlyDist) * 1.2;
-
-    return targetScore;
-}
-
 void SmartFairAI::evaluateTacticalAttacks()
 {
     const nobMilitary* bestTarget = nullptr;
-    unsigned bestAttackers = 0;
-    double bestScore = 0.0;
+    double bestTargetScore = 0.0;
 
     for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
     {
         if(!enemyMil)
             continue;
 
-        const MapPoint targetPos = getObjPos(enemyMil);
-        const unsigned availableAttackers = getNumSoldiersForAttack(gwb, targetPos, playerId);
-        const double score = scoreAttackTarget(enemyMil, availableAttackers);
-
-        if(score > bestScore)
+        const double score = scoreAttackTarget(enemyMil);
+        if(score > bestTargetScore)
         {
-            bestScore = score;
+            bestTargetScore = score;
             bestTarget = enemyMil;
-            bestAttackers = availableAttackers;
         }
     }
 
-    if(bestTarget && bestAttackers >= 4)
+    if(bestTarget)
     {
-        aii.Attack(getObjPos(bestTarget), bestAttackers, true);
+        const MapPoint targetPos = getObjPos(bestTarget);
+        const unsigned availableAttackers = getNumSoldiersForAttack(gwb, targetPos, playerId);
+        if(availableAttackers >= 4)
+            aii.Attack(targetPos, availableAttackers, true);
     }
 }
 
-void SmartFairAI::cleanupObsoleteHinterlandMilitary()
+double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil) const
 {
-    if(aii.getMilitaryBuildings().size() <= 5)
-        return;
+    const MapPoint targetPos = getObjPos(enemyMil);
+    const unsigned availableAttackers = getNumSoldiersForAttack(gwb, targetPos, playerId);
+    const unsigned estimatedDefenders = getNumTroops(enemyMil);
 
-    const unsigned char myOwnerId = static_cast<unsigned char>(playerId + 1);
+    if(availableAttackers < 4 || availableAttackers * 10 < estimatedDefenders * 16)
+        return -1.0;
 
-    for(const nobMilitary* mil : aii.getMilitaryBuildings())
-    {
-        if(!mil || mil->getBuildingType() != BuildingType::Barracks)
-            continue;
+    const double superiorityRatio = static_cast<double>(availableAttackers) /
+                                    std::max(1.0, static_cast<double>(estimatedDefenders));
 
-        const MapPoint pos = getObjPos(mil);
-        if(isFrontlineBuilding(pos))
-            continue;
+    double strategicValue = 25.0;
+    const BuildingType bt = getBldType(enemyMil);
+    if(bt == BuildingType::Fortress)
+        strategicValue = 65.0;
+    else if(bt == BuildingType::Watchtower)
+        strategicValue = 45.0;
+    else if(bt == BuildingType::Guardhouse)
+        strategicValue = 32.0;
 
-        bool completelySurroundedByOwnLand = true;
-        for(const MapPoint pt : getPointsInRadius(gwb, pos, 16))
-        {
-            if(gwb.getNode(pt).owner != myOwnerId)
-            {
-                completelySurroundedByOwnLand = false;
-                break;
-            }
-        }
-
-        if(completelySurroundedByOwnLand)
-        {
-            aii.DestroyBuilding(mil);
-            break;
-        }
-    }
-}
-
-unsigned SmartFairAI::getDistanceToNearestStorehouse(MapPoint pos) const
-{
-    unsigned minDist = 9999u;
-    for(const nobBaseWarehouse* wh : aii.getStorehouses())
-    {
-        if(!wh)
-            continue;
-        minDist = std::min(minDist, calcDistance(gwb, pos, getObjPos(wh)));
-    }
-    return minDist;
+    return strategicValue * superiorityRatio;
 }
 
 double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
@@ -1377,7 +1322,7 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
     if(aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
         return 0.0;
 
-    const auto pathOpt = findShortestRoadToNetwork(flagPos, 20);
+    const auto pathOpt = findShortestRoadToNetwork(flagPos, 22);
     if(!pathOpt.has_value())
         return 1000.0;
 
@@ -1386,7 +1331,7 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
 
 double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const
 {
-    const BuildingSize neededSize = BuildingProperties::GetSize(type);
+    const BuildingSize neededSize = getBuildingSize(type);
     const BuildingQuality availableBQ = aii.getBuildingQuality(pos);
 
     if(neededSize == BuildingSize::Hut && availableBQ == BuildingQuality::Castle)
@@ -1398,36 +1343,65 @@ double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingTyp
     return 0.0;
 }
 
-bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, ResourceType& outType, unsigned& outAmount) const
+bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const
 {
     const noBase* obj = gwb.getNO(pos);
     if(!obj || obj->getType() != NodalObjectType::Sign)
         return false;
 
     const auto* sign = static_cast<const noSign*>(obj);
-    const Resource res = readSignResource(sign);
-    outType = readResourceType(res);
+    const auto res = readSignResource(sign);
+    const auto resType = readResourceType(res);
     outAmount = readResourceAmount(res);
-    return outType != ResourceType::Nothing && outAmount > 0;
+
+    if(outAmount == 0)
+        return false;
+
+    switch(desiredMineType)
+    {
+        case BuildingType::CoalMine:
+            return resType == ResourceType::Coal;
+        case BuildingType::IronMine:
+            return resType == ResourceType::Iron;
+        case BuildingType::GoldMine:
+            return resType == ResourceType::Gold;
+        case BuildingType::GraniteMine:
+            return resType == ResourceType::Granite;
+        default:
+            return false;
+    }
 }
 
 bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
 {
-    const unsigned char myOwnerId = static_cast<unsigned char>(playerId + 1);
     for(const MapPoint pt : getPointsInRadius(gwb, pos, 14))
     {
         const unsigned owner = gwb.getNode(pt).owner;
-        if(owner != 0 && owner != myOwnerId)
+        if(owner != 0 && owner != playerId + 1)
             return true;
     }
     return false;
 }
 
+unsigned SmartFairAI::distanceToNearestStorehouse(MapPoint pos) const
+{
+    unsigned minDist = std::numeric_limits<unsigned>::max();
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        if(!wh)
+            continue;
+        const unsigned d = calcDistance(gwb, pos, getObjPos(wh));
+        if(d < minDist)
+            minDist = d;
+    }
+    return minDist;
+}
+
 std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
 {
     std::vector<MapPoint> candidates;
-    const unsigned width = getMapWidth(gwb);
-    const unsigned height = getMapHeight(gwb);
+    const unsigned width = worldWidth(gwb);
+    const unsigned height = worldHeight(gwb);
     std::unordered_set<unsigned> visited;
 
     const auto collectAround = [&](MapPoint center, unsigned radius) {
@@ -1455,12 +1429,6 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
             collectAround(getObjPos(wh), 18);
     }
 
-    for(const nobHarborBuilding* hb : aii.getHarbors())
-    {
-        if(hb)
-            collectAround(getObjPos(hb), 18);
-    }
-
     for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
     {
         if(mil)
@@ -1474,7 +1442,6 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
 {
     std::vector<const nobMilitary*> targets;
     std::unordered_set<const nobMilitary*> seen;
-    const unsigned char myOwnerId = static_cast<unsigned char>(playerId + 1);
 
     for(const nobBaseMilitary* myMil : aii.getMilitaryBuildings())
     {
@@ -1484,7 +1451,7 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
         for(const MapPoint pt : getPointsInRadius(gwb, getObjPos(myMil), 18))
         {
             const unsigned nodeOwner = gwb.getNode(pt).owner;
-            if(nodeOwner == 0 || nodeOwner == myOwnerId)
+            if(nodeOwner == 0 || nodeOwner == playerId + 1)
                 continue;
 
             const unsigned char targetPlayerIdx = static_cast<unsigned char>(nodeOwner - 1);
@@ -1494,8 +1461,8 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
             const noBase* obj = gwb.getNO(pt);
             if(obj && obj->getType() == NodalObjectType::Building)
             {
-                const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
-                if(BuildingProperties::IsMilitary(bt))
+                const BuildingType bt = getBldType(static_cast<const noBaseBuilding*>(obj));
+                if(isMilitaryBuilding(bt))
                 {
                     const auto* enemyMil = static_cast<const nobMilitary*>(obj);
                     if(seen.insert(enemyMil).second)
@@ -1504,3 +1471,6 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
             }
         }
     }
+
+    return targets;
+}
