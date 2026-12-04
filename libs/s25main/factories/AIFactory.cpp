@@ -4,6 +4,7 @@
 
 #include "AIFactory.h"
 #include "ai/DummyAI.h"
+#include "ai/SmartFairAI.h"
 #include "ai/aijh/AIPlayerJH.h"
 #include "gameTypes/AIInfo.h"
 
@@ -11,8 +12,11 @@ std::unique_ptr<AIPlayer> AIFactory::create(const AI::Info& aiInfo, unsigned pla
 {
     switch(aiInfo.type)
     {
-        case AI::Type::Dummy: return std::make_unique<DummyAI>(playerId, world, aiInfo.level); break;
+        case AI::Type::Dummy: return std::make_unique<DummyAI>(playerId, world, aiInfo.level);
         case AI::Type::Default:
-        default: return std::make_unique<AIJH::AIPlayerJH>(playerId, world, aiInfo.level); break;
+        default:
+            if(aiInfo.level == AI::Level::Hard)
+                return std::make_unique<SmartFairAI>(static_cast<unsigned char>(playerId), world, aiInfo.level);
+            return std::make_unique<AIJH::AIPlayerJH>(playerId, world, aiInfo.level);
     }
 }
