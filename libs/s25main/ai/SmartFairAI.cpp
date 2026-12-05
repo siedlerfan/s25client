@@ -6,6 +6,7 @@
 #include "GamePlayer.h"
 #include "RoadSegment.h"
 #include "buildings/noBaseBuilding.h"
+#include "buildings/noBuildingSite.h"
 #include "buildings/nobBaseMilitary.h"
 #include "buildings/nobBaseWarehouse.h"
 #include "buildings/nobMilitary.h"
@@ -15,7 +16,6 @@
 #include "gameTypes/BuildingQuality.h"
 #include "gameTypes/Resource.h"
 #include "helpers/EnumRange.h"
-#include "nodeObjs/noBuildingSite.h"
 #include "nodeObjs/noFlag.h"
 #include "nodeObjs/noRoadNode.h"
 #include "nodeObjs/noSign.h"
@@ -435,8 +435,8 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             if(!aii.isOwnTerritory(pt))
                 continue;
 
-            if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
-               && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
+            const bool isMineSpot = aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine;
+            if(isMineSpot && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
             {
                 bool alreadySurveyed = false;
                 for(const MapPoint checkPt : gwb.getPointsInRadius(pt, 1))
@@ -458,8 +458,10 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
 
     // stable_sort: gleiche Werte behalten ihre Reihenfolge -> auf allen Rechnern identisches Ergebnis (wichtig fuer
     // Multiplayer und Replays)
-    std::stable_sort(mountainFlags.begin(), mountainFlags.end(),
-                     [](const FlagCandidate& a, const FlagCandidate& b) { return a.unexploredMines > b.unexploredMines; });
+    const auto byMostUnexploredMines = [](const FlagCandidate& a, const FlagCandidate& b) {
+        return a.unexploredMines > b.unexploredMines;
+    };
+    std::stable_sort(mountainFlags.begin(), mountainFlags.end(), byMostUnexploredMines);
 
     unsigned dispatched = 0;
     for(const FlagCandidate& cand : mountainFlags)
@@ -757,8 +759,8 @@ double SmartFairAI::evaluateForesterSite(MapPoint pos) const
         else if(aii.isBuildingOnNode(pt, BuildingType::Farm))
             return -1.0;
 
-        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) &&
-           aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
+        const bool isFree = aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing);
+        if(isFree && aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
             ++plantableTiles;
     }
 
@@ -810,8 +812,8 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos) const
         if(pt == pos || pt == gwb.getNeighbour(pos, Direction::SouthEast))
             continue;
 
-        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) &&
-           aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
+        const bool isFree = aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing);
+        if(isFree && aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
         {
             ++arableTiles;
         }
@@ -834,16 +836,16 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type) 
 
         const unsigned dist = gwb.calcDistance(pos, pt);
         const double proximityBonus = 18.0 / (1.0 + 0.25 * dist);
+        const bool nearMill = aii.isBuildingOnNode(pt, BuildingType::Mill);
+        const bool nearWell = aii.isBuildingOnNode(pt, BuildingType::Well);
 
         if(aii.isBuildingOnNode(pt, BuildingType::Farm))
             synergyScore += proximityBonus * 1.5;
-        else if(type == BuildingType::Bakery &&
-                (aii.isBuildingOnNode(pt, BuildingType::Mill) || aii.isBuildingOnNode(pt, BuildingType::Well)))
+        else if(type == BuildingType::Bakery && (nearMill || nearWell))
             synergyScore += proximityBonus * 1.4;
         else if(type == BuildingType::Slaughterhouse && aii.isBuildingOnNode(pt, BuildingType::PigFarm))
             synergyScore += proximityBonus * 1.6;
-        else if((type == BuildingType::PigFarm || type == BuildingType::Brewery) &&
-                aii.isBuildingOnNode(pt, BuildingType::Well))
+        else if((type == BuildingType::PigFarm || type == BuildingType::Brewery) && nearWell)
             synergyScore += proximityBonus * 1.3;
     }
 
@@ -932,8 +934,9 @@ double SmartFairAI::evaluateStorehouseSite(MapPoint pos) const
     unsigned nearbyActiveBuildings = 0;
     for(const MapPoint pt : gwb.getPointsInRadius(pos, 10))
     {
-        if(aii.isObjectTypeOnNode(pt, NodalObjectType::Building) ||
-           aii.isObjectTypeOnNode(pt, NodalObjectType::Buildingsite))
+        const bool hasBuilding = aii.isObjectTypeOnNode(pt, NodalObjectType::Building);
+        const bool hasSite = aii.isObjectTypeOnNode(pt, NodalObjectType::Buildingsite);
+        if(hasBuilding || hasSite)
             ++nearbyActiveBuildings;
     }
 
@@ -974,8 +977,11 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
 
         // NUR bereits durch eigene Geologen erkundete Rohstoffschilder auswerten (kein Map-Hack!)
         unsigned resAmount = 0;
-        if(hasExploredSignWithResource(pt, BuildingType::IronMine, resAmount) ||
-           hasExploredSignWithResource(pt, BuildingType::CoalMine, resAmount))
+        bool ironOrCoal = hasExploredSignWithResource(pt, BuildingType::IronMine, resAmount);
+        if(!ironOrCoal)
+            ironOrCoal = hasExploredSignWithResource(pt, BuildingType::CoalMine, resAmount);
+
+        if(ironOrCoal)
             exploredOreBonus += 14.0 * resAmount;
         else if(hasExploredSignWithResource(pt, BuildingType::GoldMine, resAmount))
             exploredOreBonus += 18.0 * resAmount;
@@ -1000,11 +1006,11 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
     if(newlyClaimedLand < 6 && exploredOreBonus <= 0.0 && enemyPressureBonus <= 0.0)
         return -1.0;
 
-    return static_cast<double>(newlyClaimedLand) * 1.3 +
-           static_cast<double>(visibleGraniteCount) * 2.5 +
-           static_cast<double>(mineableNodeCount) * 1.8 +
-           exploredOreBonus +
-           enemyPressureBonus;
+    double militaryScore = static_cast<double>(newlyClaimedLand) * 1.3;
+    militaryScore += static_cast<double>(visibleGraniteCount) * 2.5;
+    militaryScore += static_cast<double>(mineableNodeCount) * 1.8;
+    militaryScore += exploredOreBonus + enemyPressureBonus;
+    return militaryScore;
 }
 
 // ============================================================================
