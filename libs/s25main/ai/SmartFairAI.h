@@ -69,7 +69,7 @@ private:
 
     struct RoadPathResult
     {
-        MapPoint targetFlagPos = MapPoint::Invalid();
+        MapPoint targetFlagPos = MapPoint::invalid();
         std::vector<Direction> route;
     };
 
