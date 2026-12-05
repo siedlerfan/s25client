@@ -1,11 +1,19 @@
-// libs/s25main/ai/SmartFairAI.cpp
+// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 #include "SmartFairAI.h"
 #include "GamePlayer.h"
+#include "RoadSegment.h"
+#include "buildings/noBaseBuilding.h"
 #include "buildings/nobBaseMilitary.h"
 #include "buildings/nobBaseWarehouse.h"
 #include "buildings/nobMilitary.h"
 #include "buildings/nobUsual.h"
+#include "gameData/BuildingConsts.h"
 #include "gameData/BuildingProperties.h"
+#include "gameTypes/BuildingQuality.h"
+#include "gameTypes/Resource.h"
 #include "helpers/EnumRange.h"
 #include "nodeObjs/noBuildingSite.h"
 #include "nodeObjs/noFlag.h"
@@ -15,296 +23,63 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
 namespace {
-// SFINAE-Adapter für maximale Kompatibilität mit allen s25client-Methodennamen
-template<typename T, typename = void>
-struct HasLowerGetWidth : std::false_type
-{};
-template<typename T>
-struct HasLowerGetWidth<T, std::void_t<decltype(std::declval<const T&>().getWidth())>> : std::true_type
-{};
-
-template<typename T, typename = void>
-struct HasUpperGetWidth : std::false_type
-{};
-template<typename T>
-struct HasUpperGetWidth<T, std::void_t<decltype(std::declval<const T&>().GetWidth())>> : std::true_type
-{};
-
-template<typename T>
-unsigned worldWidth(const T& world)
-{
-    if constexpr(HasLowerGetWidth<T>::value)
-        return world.getWidth();
-    else if constexpr(HasUpperGetWidth<T>::value)
-        return world.GetWidth();
-    else
-        return world.GetSize().x;
-}
-
-template<typename T>
-unsigned worldHeight(const T& world)
-{
-    if constexpr(HasLowerGetWidth<T>::value)
-        return world.getHeight();
-    else if constexpr(HasUpperGetWidth<T>::value)
-        return world.GetHeight();
-    else
-        return world.GetSize().y;
-}
-
-template<typename T, typename = void>
-struct HasLowerGetNeighbour : std::false_type
-{};
-template<typename T>
-struct HasLowerGetNeighbour<T, std::void_t<decltype(std::declval<const T&>().getNeighbour(MapPoint{}, Direction{}))>>
-    : std::true_type
-{};
-
-template<typename T>
-MapPoint getNeighbour(const T& world, MapPoint pt, Direction dir)
-{
-    if constexpr(HasLowerGetNeighbour<T>::value)
-        return world.getNeighbour(pt, dir);
-    else
-        return world.GetNeighbour(pt, dir);
-}
-
-template<typename T, typename = void>
-struct HasLowerGetPointsInRadius : std::false_type
-{};
-template<typename T>
-struct HasLowerGetPointsInRadius<T, std::void_t<decltype(std::declval<const T&>().getPointsInRadius(MapPoint{}, 1u))>>
-    : std::true_type
-{};
-
-template<typename T>
-auto getPointsInRadius(const T& world, MapPoint pt, unsigned radius)
-{
-    if constexpr(HasLowerGetPointsInRadius<T>::value)
-        return world.getPointsInRadius(pt, radius);
-    else
-        return world.GetPointsInRadius(pt, radius);
-}
-
-template<typename T, typename = void>
-struct HasLowerCalcDistance : std::false_type
-{};
-template<typename T>
-struct HasLowerCalcDistance<T, std::void_t<decltype(std::declval<const T&>().calcDistance(MapPoint{}, MapPoint{}))>>
-    : std::true_type
-{};
-
-template<typename T>
-unsigned calcDistance(const T& world, MapPoint p1, MapPoint p2)
-{
-    if constexpr(HasLowerCalcDistance<T>::value)
-        return world.calcDistance(p1, p2);
-    else
-        return world.CalcDistance(p1, p2);
-}
-
-template<typename T, typename = void>
-struct HasLowerGetNumSoldiers : std::false_type
-{};
-template<typename T>
-struct HasLowerGetNumSoldiers<T,
-                             std::void_t<decltype(std::declval<const T&>().getNumSoldiersForAttack(MapPoint{}, 0u))>>
-    : std::true_type
-{};
-
-template<typename T>
-unsigned getNumSoldiersForAttack(const T& world, MapPoint pt, unsigned playerId)
-{
-    if constexpr(HasLowerGetNumSoldiers<T>::value)
-        return world.getNumSoldiersForAttack(pt, playerId);
-    else
-        return world.GetNumSoldiersForAttack(pt, playerId);
-}
-
-template<typename T, typename = void>
-struct HasLowerGetPos : std::false_type
-{};
-template<typename T>
-struct HasLowerGetPos<T, std::void_t<decltype(std::declval<const T&>().getPos())>> : std::true_type
-{};
-
-template<typename T>
-MapPoint getObjPos(const T* obj)
-{
-    if constexpr(HasLowerGetPos<T>::value)
-        return obj->getPos();
-    else
-        return obj->GetPos();
-}
-
-template<typename T, typename = void>
-struct HasLowerGetBuildingType : std::false_type
-{};
-template<typename T>
-struct HasLowerGetBuildingType<T, std::void_t<decltype(std::declval<const T&>().getBuildingType())>> : std::true_type
-{};
-
-template<typename T>
-BuildingType getBldType(const T* obj)
-{
-    if constexpr(HasLowerGetBuildingType<T>::value)
-        return obj->getBuildingType();
-    else
-        return obj->GetBuildingType();
-}
-
-template<typename T, typename = void>
-struct HasLowerGetRouteDir : std::false_type
-{};
-template<typename T>
-struct HasLowerGetRouteDir<T, std::void_t<decltype(std::declval<const T&>().getRoute(Direction{}))>> : std::true_type
-{};
-
-template<typename T>
-const RoadSegment* getFlagRoute(const T* flag, Direction dir)
-{
-    if constexpr(HasLowerGetRouteDir<T>::value)
-        return flag->getRoute(dir);
-    else
-        return flag->GetRoute(dir);
-}
-
-template<typename T, typename = void>
-struct HasLowerGetRouteVec : std::false_type
-{};
-template<typename T>
-struct HasLowerGetRouteVec<T, std::void_t<decltype(std::declval<const T&>().getRoute())>> : std::true_type
-{};
-
-template<typename T>
-const std::vector<Direction>& getSegRoute(const T* seg)
-{
-    if constexpr(HasLowerGetRouteVec<T>::value)
-        return seg->getRoute();
-    else
-        return seg->GetRoute();
-}
-
-template<typename T, typename = void>
-struct HasLowerIsGoldDisabled : std::false_type
-{};
-template<typename T>
-struct HasLowerIsGoldDisabled<T, std::void_t<decltype(std::declval<const T&>().isGoldDisabled())>> : std::true_type
-{};
-
-template<typename T>
-bool isGoldDisabled(const T* mil)
-{
-    if constexpr(HasLowerIsGoldDisabled<T>::value)
-        return mil->isGoldDisabled();
-    else
-        return mil->IsGoldDisabled();
-}
-
-template<typename T, typename = void>
-struct HasLowerGetNumTroops : std::false_type
-{};
-template<typename T>
-struct HasLowerGetNumTroops<T, std::void_t<decltype(std::declval<const T&>().getNumTroops())>> : std::true_type
-{};
-
-template<typename T>
-unsigned getNumTroops(const T* mil)
-{
-    if constexpr(HasLowerGetNumTroops<T>::value)
-        return mil->getNumTroops();
-    else
-        return mil->GetNumTroops();
-}
-
-template<typename T, typename = void>
-struct HasLowerGetResource : std::false_type
-{};
-template<typename T>
-struct HasLowerGetResource<T, std::void_t<decltype(std::declval<const T&>().getResource())>> : std::true_type
-{};
-
-template<typename T, typename = void>
-struct HasLowerResType : std::false_type
-{};
-template<typename T>
-struct HasLowerResType<T, std::void_t<decltype(std::declval<const T&>().getType())>> : std::true_type
-{};
-
-auto readSignResource(const noSign* sign)
-{
-    if constexpr(HasLowerGetResource<noSign>::value)
-        return sign->getResource();
-    else
-        return sign->GetResource();
-}
-
-template<typename ResT>
-auto readResourceType(const ResT& res)
-{
-    if constexpr(HasLowerResType<ResT>::value)
-        return res.getType();
-    else
-        return res.GetType();
-}
-
-template<typename ResT>
-unsigned readResourceAmount(const ResT& res)
-{
-    if constexpr(HasLowerResType<ResT>::value)
-        return res.getAmount();
-    else
-        return res.GetAmount();
-}
-
-template<typename Props = BuildingProperties, typename = void>
-struct HasUpperBldSize : std::false_type
-{};
-template<typename Props>
-struct HasUpperBldSize<Props, std::void_t<decltype(Props::GetSize(BuildingType{}))>> : std::true_type
-{};
-
-BuildingSize getBuildingSize(BuildingType type)
-{
-    if constexpr(HasUpperBldSize<BuildingProperties>::value)
-        return BuildingProperties::GetSize(type);
-    else
-        return BuildingProperties::getSize(type);
-}
-
-bool isMilitaryBuilding(BuildingType type)
-{
-    if constexpr(HasUpperBldSize<BuildingProperties>::value)
-        return BuildingProperties::IsMilitary(type);
-    else
-        return BuildingProperties::isMilitary(type);
-}
-
+/// Kann ein Gebaeude dieses Typs auf einem Bauplatz mit dieser Qualitaet errichtet werden?
 bool canFitBuildingOnBQ(BuildingType type, BuildingQuality bq)
 {
     if(bq == BuildingQuality::Nothing || bq == BuildingQuality::Flag)
         return false;
+    return canUseBq(bq, BUILDING_SIZE[type]);
+}
 
-    const BuildingSize size = getBuildingSize(type);
-    if(size == BuildingSize::Mine)
-        return bq == BuildingQuality::Mine;
-    if(size == BuildingSize::Harbor)
-        return bq == BuildingQuality::Harbor;
+/// Liefert das Rohstoffschild auf diesem Punkt oder nullptr
+const noSign* getSignAt(const GameWorldBase& world, MapPoint pt)
+{
+    const noBase* obj = world.getNO(pt);
+    if(obj && obj->getGOT() == GO_Type::Sign)
+        return static_cast<const noSign*>(obj);
+    return nullptr;
+}
 
-    if(bq == BuildingQuality::Mine || bq == BuildingQuality::Harbor)
-        return false;
+/// Sammelt alle Fahnen, die ueber Strassen mit einem Lager/HQ verbunden sind
+std::vector<const noFlag*> collectFlags(const AIInterface& aii)
+{
+    std::vector<const noFlag*> flags;
+    std::unordered_set<const noRoadNode*> visited;
+    std::vector<const noRoadNode*> open;
 
-    if(size == BuildingSize::Castle)
-        return bq == BuildingQuality::Castle;
-    if(size == BuildingSize::Hut)
-        return true;
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        const noFlag* flag = wh ? wh->getFlag() : nullptr;
+        if(flag && visited.insert(flag).second)
+            open.push_back(flag);
+    }
 
-    return bq != BuildingQuality::Hut;
+    while(!open.empty())
+    {
+        const noRoadNode* node = open.back();
+        open.pop_back();
+
+        if(node->getGOT() == GO_Type::Flag)
+            flags.push_back(static_cast<const noFlag*>(node));
+
+        for(const Direction dir : helpers::EnumRange<Direction>{})
+        {
+            const RoadSegment* seg = node->getRoute(dir);
+            if(!seg)
+                continue;
+            const noRoadNode* const ends[2] = {seg->getF1(), seg->getF2()};
+            for(const noRoadNode* other : ends)
+            {
+                if(other && visited.insert(other).second)
+                    open.push_back(other);
+            }
+        }
+    }
+    return flags;
 }
 } // namespace
 
@@ -385,7 +160,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
 
     for(const noBuildingSite* site : aii.getBuildingSites())
     {
-        const BuildingType bt = getBldType(site);
+        const BuildingType bt = site->getBuildingType();
         switch(bt)
         {
             case BuildingType::Woodcutter: ++eco.woodcutters; break;
@@ -562,7 +337,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     const std::vector<MapPoint> candidates = getOwnedCandidatePoints();
 
     auto findBestSpot = [&](BuildingType bType) -> std::pair<MapPoint, double> {
-        MapPoint best = MapPoint::Invalid();
+        MapPoint best = MapPoint::invalid();
         double topScore = 0.0;
 
         for(const MapPoint pt : candidates)
@@ -581,21 +356,21 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         return {best, topScore};
     };
 
-    auto [bestPos, bestScore] = findBestSpot(targetType);
+    std::pair<MapPoint, double> best = findBestSpot(targetType);
 
-    // Fallback: Falls für ein gewünschtes Spezialgebäude (z. B. Fischer oder Katapult)
+    // Fallback: Falls fuer ein gewuenschtes Spezialgebaeude (z. B. Fischer oder Katapult)
     // aktuell kein passender Bauplatz existiert, stattdessen Gebiet erweitern
-    if(!bestPos.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse)
+    if(!best.first.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse)
     {
         targetType = BuildingType::Barracks;
         if(aii.canBuildBuildingtype(targetType))
-            std::tie(bestPos, bestScore) = findBestSpot(targetType);
+            best = findBestSpot(targetType);
     }
 
-    if(bestPos.isValid())
+    if(best.first.isValid())
     {
-        aii.SetBuildingSite(bestPos, targetType);
-        connectBuildingToRoadNetwork(bestPos);
+        aii.SetBuildingSite(best.first, targetType);
+        connectBuildingToRoadNetwork(best.first);
     }
 }
 
@@ -606,7 +381,7 @@ bool SmartFairAI::hasDiscoveredResourceForMine(BuildingType mineType) const
         if(aii.getBuildingQuality(pt) != BuildingQuality::Mine)
             continue;
 
-        for(const MapPoint nearPt : getPointsInRadius(gwb, pt, 3))
+        for(const MapPoint nearPt : gwb.getPointsInRadius(pt, 3))
         {
             unsigned foundAmount = 0;
             if(hasExploredSignWithResource(nearPt, mineType, foundAmount) && foundAmount > 0)
@@ -622,7 +397,7 @@ bool SmartFairAI::needsForwardStorehouse() const
     {
         if(!mil)
             continue;
-        if(distanceToNearestStorehouse(getObjPos(mil)) > 26)
+        if(distanceToNearestStorehouse(mil->getPos()) > 26)
             return true;
     }
     return false;
@@ -634,7 +409,7 @@ bool SmartFairAI::needsForwardStorehouse() const
 
 void SmartFairAI::dispatchGeologists(unsigned currentGF)
 {
-    const unsigned width = worldWidth(gwb);
+    const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
 
     struct FlagCandidate
@@ -645,12 +420,9 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
 
     std::vector<FlagCandidate> mountainFlags;
 
-    for(const noFlag* flag : player.getBuildingRegister().getFlags())
+    for(const noFlag* flag : collectFlags(aii))
     {
-        if(!flag)
-            continue;
-
-        const MapPoint flagPos = getObjPos(flag);
+        const MapPoint flagPos = flag->getPos();
         const unsigned key = encode(flagPos);
 
         const auto it = geologistCallHistory_.find(key);
@@ -658,18 +430,18 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             continue;
 
         unsigned unexploredCount = 0;
-        for(const MapPoint pt : getPointsInRadius(gwb, flagPos, 5))
+        for(const MapPoint pt : gwb.getPointsInRadius(flagPos, 5))
         {
             if(!aii.isOwnTerritory(pt))
                 continue;
 
-            if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine &&
-               aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
+            if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
+               && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
             {
                 bool alreadySurveyed = false;
-                for(const MapPoint checkPt : getPointsInRadius(gwb, pt, 1))
+                for(const MapPoint checkPt : gwb.getPointsInRadius(pt, 1))
                 {
-                    if(aii.isObjectTypeOnNode(checkPt, NodalObjectType::Sign))
+                    if(getSignAt(gwb, checkPt))
                     {
                         alreadySurveyed = true;
                         break;
@@ -684,8 +456,10 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             mountainFlags.push_back({flag, unexploredCount});
     }
 
-    std::sort(mountainFlags.begin(), mountainFlags.end(),
-              [](const FlagCandidate& a, const FlagCandidate& b) { return a.unexploredMines > b.unexploredMines; });
+    // stable_sort: gleiche Werte behalten ihre Reihenfolge -> auf allen Rechnern identisches Ergebnis (wichtig fuer
+    // Multiplayer und Replays)
+    std::stable_sort(mountainFlags.begin(), mountainFlags.end(),
+                     [](const FlagCandidate& a, const FlagCandidate& b) { return a.unexploredMines > b.unexploredMines; });
 
     unsigned dispatched = 0;
     for(const FlagCandidate& cand : mountainFlags)
@@ -695,7 +469,7 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
 
         if(aii.CallSpecialist(cand.flag, Job::Geologist))
         {
-            geologistCallHistory_[encode(getObjPos(cand.flag))] = currentGF;
+            geologistCallHistory_[encode(cand.flag->getPos())] = currentGF;
             ++dispatched;
         }
     }
@@ -712,32 +486,27 @@ void SmartFairAI::optimizeRoadFlags()
     unsigned flagsPlacedThisTick = 0;
     constexpr unsigned maxFlagsPerTick = 3;
 
-    for(const noFlag* flag : player.getBuildingRegister().getFlags())
+    for(const noFlag* flag : collectFlags(aii))
     {
         if(flagsPlacedThisTick >= maxFlagsPerTick)
             break;
-        if(!flag)
-            continue;
 
         for(const Direction dir : helpers::EnumRange<Direction>{})
         {
-            const RoadSegment* seg = getFlagRoute(flag, dir);
-            if(!seg || visitedSegments.count(seg))
+            const RoadSegment* seg = flag->getRoute(dir);
+            // Die Wegbeschreibung des Segments gilt ab Fahne 1 -> nur von dort aus auswerten
+            if(!seg || seg->getF1() != flag || !visitedSegments.insert(seg).second)
                 continue;
 
-            visitedSegments.insert(seg);
-
-            const std::vector<Direction>& route = getSegRoute(seg);
-            const size_t length = route.size();
-
+            const unsigned length = seg->getLength();
             if(length < 4)
                 continue;
 
-            const size_t targetStep = length / 2;
-            MapPoint curPos = getObjPos(flag);
+            const unsigned targetStep = length / 2;
+            MapPoint curPos = flag->getPos();
 
-            for(size_t step = 0; step < targetStep; ++step)
-                curPos = getNeighbour(gwb, curPos, route[step]);
+            for(unsigned step = 0; step < targetStep; ++step)
+                curPos = gwb.getNeighbour(curPos, seg->getRoute(step));
 
             if(canSafelyPlaceSplitFlag(curPos))
             {
@@ -756,7 +525,7 @@ bool SmartFairAI::hasAdjacentFlag(MapPoint pos) const
 {
     for(const Direction dir : helpers::EnumRange<Direction>{})
     {
-        const MapPoint nb = getNeighbour(gwb, pos, dir);
+        const MapPoint nb = gwb.getNeighbour(pos, dir);
         if(nb.isValid() && aii.isObjectTypeOnNode(nb, NodalObjectType::Flag))
             return true;
     }
@@ -768,15 +537,12 @@ bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
     if(!pos.isValid() || !aii.isOwnTerritory(pos))
         return false;
 
-    if(aii.getBuildingQuality(pos) == BuildingQuality::Nothing)
-        return false;
-
     if(hasAdjacentFlag(pos))
         return false;
 
     // Taktische Schutzregel: Eine Fahne direkt nordwestlich eines freien Großbauplatzes
     // (Castle/Harbor) würde diesen Bauplatz auf House/Hut degradieren.
-    const MapPoint nwNeighbour = getNeighbour(gwb, pos, Direction::NorthWest);
+    const MapPoint nwNeighbour = gwb.getNeighbour(pos, Direction::NorthWest);
     if(nwNeighbour.isValid())
     {
         const BuildingQuality bq = aii.getBuildingQuality(nwNeighbour);
@@ -789,7 +555,7 @@ bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
 
 void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
 {
-    const MapPoint flagPos = getNeighbour(gwb, buildingPos, Direction::SouthEast);
+    const MapPoint flagPos = gwb.getNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
         return;
 
@@ -810,7 +576,7 @@ void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
         MapPoint midPos = flagPos;
         const size_t half = pathOpt->route.size() / 2;
         for(size_t i = 0; i < half; ++i)
-            midPos = getNeighbour(gwb, midPos, pathOpt->route[i]);
+            midPos = gwb.getNeighbour(midPos, pathOpt->route[i]);
 
         if(canSafelyPlaceSplitFlag(midPos))
             aii.SetFlag(midPos);
@@ -827,21 +593,19 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
     };
 
     std::vector<FlagDist> candidateFlags;
-    for(const noFlag* flag : player.getBuildingRegister().getFlags())
+    for(const noFlag* flag : collectFlags(aii))
     {
-        if(!flag)
-            continue;
-        const MapPoint fPos = getObjPos(flag);
+        const MapPoint fPos = flag->getPos();
         if(fPos == startFlagPos)
             continue;
 
-        const unsigned d = calcDistance(gwb, startFlagPos, fPos);
+        const unsigned d = gwb.calcDistance(startFlagPos, fPos);
         if(d <= maxLength)
             candidateFlags.push_back({fPos, d});
     }
 
-    std::sort(candidateFlags.begin(), candidateFlags.end(),
-              [](const FlagDist& a, const FlagDist& b) { return a.approxDist < b.approxDist; });
+    std::stable_sort(candidateFlags.begin(), candidateFlags.end(),
+                     [](const FlagDist& a, const FlagDist& b) { return a.approxDist < b.approxDist; });
 
     const size_t maxChecks = std::min<size_t>(candidateFlags.size(), 8);
     std::optional<RoadPathResult> bestResult;
@@ -950,14 +714,14 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos) const
     double treeScore = 0.0;
     unsigned treeCount = 0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 7))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
     {
         if(pt == pos)
             continue;
 
         if(aii.isObjectTypeOnNode(pt, NodalObjectType::Tree))
         {
-            const unsigned dist = calcDistance(gwb, pos, pt);
+            const unsigned dist = gwb.calcDistance(pos, pt);
             treeScore += 5.0 / (1.0 + 0.30 * dist);
             ++treeCount;
         }
@@ -967,7 +731,7 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos) const
         return -1.0;
 
     double overlapPenalty = 0.0;
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 6))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 6))
     {
         if(aii.isBuildingOnNode(pt, BuildingType::Woodcutter))
             overlapPenalty += 28.0;
@@ -983,7 +747,7 @@ double SmartFairAI::evaluateForesterSite(MapPoint pos) const
     unsigned plantableTiles = 0;
     unsigned nearbyWoodcutters = 0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 6))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 6))
     {
         if(pt == pos)
             continue;
@@ -1009,11 +773,11 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
     double graniteScore = 0.0;
     unsigned graniteNodes = 0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 7))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
     {
         if(aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
         {
-            const unsigned dist = calcDistance(gwb, pos, pt);
+            const unsigned dist = gwb.calcDistance(pos, pt);
             graniteScore += 14.0 / (1.0 + 0.25 * dist);
             ++graniteNodes;
         }
@@ -1041,9 +805,9 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos) const
 {
     unsigned arableTiles = 0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 3))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 3))
     {
-        if(pt == pos || pt == getNeighbour(gwb, pos, Direction::SouthEast))
+        if(pt == pos || pt == gwb.getNeighbour(pos, Direction::SouthEast))
             continue;
 
         if(aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) &&
@@ -1063,12 +827,12 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type) 
 {
     double synergyScore = 30.0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 8))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 8))
     {
         if(pt == pos)
             continue;
 
-        const unsigned dist = calcDistance(gwb, pos, pt);
+        const unsigned dist = gwb.calcDistance(pos, pt);
         const double proximityBonus = 18.0 / (1.0 + 0.25 * dist);
 
         if(aii.isBuildingOnNode(pt, BuildingType::Farm))
@@ -1091,12 +855,12 @@ double SmartFairAI::evaluateMineSite(MapPoint pos, BuildingType mineType) const
     double signScore = 0.0;
 
     // NUR bereits durch eigene Geologen erkundete Rohstoffschilder im Umkreis auswerten (kein Map-Hack!)
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 3))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 3))
     {
         unsigned foundAmount = 0;
         if(hasExploredSignWithResource(pt, mineType, foundAmount) && foundAmount > 0)
         {
-            const unsigned dist = calcDistance(gwb, pos, pt);
+            const unsigned dist = gwb.calcDistance(pos, pt);
             signScore += (static_cast<double>(foundAmount) * 14.0) / (1.0 + 0.4 * dist);
         }
     }
@@ -1114,12 +878,12 @@ double SmartFairAI::evaluateIndustrySite(MapPoint pos, BuildingType type) const
 {
     double logisticsScore = 35.0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 10))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 10))
     {
         if(pt == pos)
             continue;
 
-        const unsigned dist = calcDistance(gwb, pos, pt);
+        const unsigned dist = gwb.calcDistance(pos, pt);
         const double bonus = 16.0 / (1.0 + 0.25 * dist);
 
         if(type == BuildingType::Mint)
@@ -1148,7 +912,7 @@ double SmartFairAI::evaluateCatapultSite(MapPoint pos) const
     {
         if(!enemyMil)
             continue;
-        const unsigned dist = calcDistance(gwb, pos, getObjPos(enemyMil));
+        const unsigned dist = gwb.calcDistance(pos, enemyMil->getPos());
         if(dist <= 15)
             targetScore += (20.0 - static_cast<double>(dist)) * 4.0;
     }
@@ -1166,7 +930,7 @@ double SmartFairAI::evaluateStorehouseSite(MapPoint pos) const
         return -1.0;
 
     unsigned nearbyActiveBuildings = 0;
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 10))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 10))
     {
         if(aii.isObjectTypeOnNode(pt, NodalObjectType::Building) ||
            aii.isObjectTypeOnNode(pt, NodalObjectType::Buildingsite))
@@ -1195,7 +959,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
     double exploredOreBonus = 0.0;
     double enemyPressureBonus = 0.0;
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, captureRadius))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, captureRadius))
     {
         const MapNode& node = gwb.getNode(pt);
 
@@ -1216,19 +980,19 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
         else if(hasExploredSignWithResource(pt, BuildingType::GoldMine, resAmount))
             exploredOreBonus += 18.0 * resAmount;
 
-        if(node.owner != 0 && node.owner != playerId + 1)
+        if(node.owner != 0 && node.owner != playerId + 1u && aii.isVisible(pt))
             enemyPressureBonus += 3.5;
     }
 
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 5))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 5))
     {
         if(pt == pos)
             continue;
         const noBase* obj = gwb.getNO(pt);
         if(obj && (obj->getType() == NodalObjectType::Building || obj->getType() == NodalObjectType::Buildingsite))
         {
-            const BuildingType bt = getBldType(static_cast<const noBaseBuilding*>(obj));
-            if(isMilitaryBuilding(bt))
+            const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
+            if(BuildingProperties::isMilitary(bt))
                 return -1.0;
         }
     }
@@ -1254,8 +1018,8 @@ void SmartFairAI::manageFrontlineCoins()
         if(!mil)
             continue;
 
-        const bool shouldReceiveCoins = isFrontlineBuilding(getObjPos(mil));
-        if(isGoldDisabled(mil) == shouldReceiveCoins)
+        const bool shouldReceiveCoins = isFrontlineBuilding(mil->getPos());
+        if(mil->isGoldDisabled() == shouldReceiveCoins)
         {
             aii.SetCoinsAllowed(mil, shouldReceiveCoins);
         }
@@ -1269,9 +1033,6 @@ void SmartFairAI::evaluateTacticalAttacks()
 
     for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
     {
-        if(!enemyMil)
-            continue;
-
         const double score = scoreAttackTarget(enemyMil);
         if(score > bestTargetScore)
         {
@@ -1282,27 +1043,39 @@ void SmartFairAI::evaluateTacticalAttacks()
 
     if(bestTarget)
     {
-        const MapPoint targetPos = getObjPos(bestTarget);
-        const unsigned availableAttackers = getNumSoldiersForAttack(gwb, targetPos, playerId);
+        const MapPoint targetPos = bestTarget->getPos();
+        const unsigned availableAttackers = countAvailableAttackers(targetPos);
         if(availableAttackers >= 4)
             aii.Attack(targetPos, availableAttackers, true);
     }
 }
 
+unsigned SmartFairAI::countAvailableAttackers(MapPoint dest) const
+{
+    unsigned count = 0;
+    for(const nobMilitary* myMil : aii.getMilitaryBuildings())
+    {
+        if(myMil->isUnderAttack() || myMil->isNewBuilt())
+            continue;
+        count += myMil->getNumSoldiersForAttack(dest);
+    }
+    return count;
+}
+
 double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil) const
 {
-    const MapPoint targetPos = getObjPos(enemyMil);
-    const unsigned availableAttackers = getNumSoldiersForAttack(gwb, targetPos, playerId);
-    const unsigned estimatedDefenders = getNumTroops(enemyMil);
+    const MapPoint targetPos = enemyMil->getPos();
+    const unsigned availableAttackers = countAvailableAttackers(targetPos);
+    const unsigned estimatedDefenders = enemyMil->getNumTroops();
 
     if(availableAttackers < 4 || availableAttackers * 10 < estimatedDefenders * 16)
         return -1.0;
 
-    const double superiorityRatio = static_cast<double>(availableAttackers) /
-                                    std::max(1.0, static_cast<double>(estimatedDefenders));
+    const double superiorityRatio =
+      static_cast<double>(availableAttackers) / std::max(1.0, static_cast<double>(estimatedDefenders));
 
     double strategicValue = 25.0;
-    const BuildingType bt = getBldType(enemyMil);
+    const BuildingType bt = enemyMil->getBuildingType();
     if(bt == BuildingType::Fortress)
         strategicValue = 65.0;
     else if(bt == BuildingType::Watchtower)
@@ -1315,7 +1088,7 @@ double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil) const
 
 double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
 {
-    const MapPoint flagPos = getNeighbour(gwb, buildingPos, Direction::SouthEast);
+    const MapPoint flagPos = gwb.getNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
         return 1000.0;
 
@@ -1331,13 +1104,13 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
 
 double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const
 {
-    const BuildingSize neededSize = getBuildingSize(type);
+    const BuildingQuality neededSize = BUILDING_SIZE[type];
     const BuildingQuality availableBQ = aii.getBuildingQuality(pos);
 
-    if(neededSize == BuildingSize::Hut && availableBQ == BuildingQuality::Castle)
+    if(neededSize == BuildingQuality::Hut && availableBQ == BuildingQuality::Castle)
         return 22.0;
 
-    if(neededSize != BuildingSize::Castle && availableBQ == BuildingQuality::Castle)
+    if(neededSize != BuildingQuality::Castle && availableBQ == BuildingQuality::Castle)
         return 10.0;
 
     return 0.0;
@@ -1345,39 +1118,47 @@ double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingTyp
 
 bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const
 {
-    const noBase* obj = gwb.getNO(pos);
-    if(!obj || obj->getType() != NodalObjectType::Sign)
+    outAmount = 0;
+    if(!aii.isVisible(pos))
         return false;
 
-    const auto* sign = static_cast<const noSign*>(obj);
-    const auto res = readSignResource(sign);
-    const auto resType = readResourceType(res);
-    outAmount = readResourceAmount(res);
-
-    if(outAmount == 0)
+    const noSign* sign = getSignAt(gwb, pos);
+    if(!sign)
         return false;
 
+    const Resource res = sign->getResource();
     switch(desiredMineType)
     {
         case BuildingType::CoalMine:
-            return resType == ResourceType::Coal;
+            if(!res.has(ResourceType::Coal))
+                return false;
+            break;
         case BuildingType::IronMine:
-            return resType == ResourceType::Iron;
+            if(!res.has(ResourceType::Iron))
+                return false;
+            break;
         case BuildingType::GoldMine:
-            return resType == ResourceType::Gold;
+            if(!res.has(ResourceType::Gold))
+                return false;
+            break;
         case BuildingType::GraniteMine:
-            return resType == ResourceType::Granite;
-        default:
-            return false;
+            if(!res.has(ResourceType::Granite))
+                return false;
+            break;
+        default: return false;
     }
+    outAmount = res.getAmount();
+    return outAmount > 0;
 }
 
 bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
 {
-    for(const MapPoint pt : getPointsInRadius(gwb, pos, 14))
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 14))
     {
+        if(!aii.isVisible(pt))
+            continue;
         const unsigned owner = gwb.getNode(pt).owner;
-        if(owner != 0 && owner != playerId + 1)
+        if(owner != 0 && owner != playerId + 1u)
             return true;
     }
     return false;
@@ -1390,7 +1171,7 @@ unsigned SmartFairAI::distanceToNearestStorehouse(MapPoint pos) const
     {
         if(!wh)
             continue;
-        const unsigned d = calcDistance(gwb, pos, getObjPos(wh));
+        const unsigned d = gwb.calcDistance(pos, wh->getPos());
         if(d < minDist)
             minDist = d;
     }
@@ -1400,14 +1181,14 @@ unsigned SmartFairAI::distanceToNearestStorehouse(MapPoint pos) const
 std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
 {
     std::vector<MapPoint> candidates;
-    const unsigned width = worldWidth(gwb);
-    const unsigned height = worldHeight(gwb);
+    const unsigned width = gwb.getWidth();
+    const unsigned height = gwb.getHeight();
     std::unordered_set<unsigned> visited;
 
     const auto collectAround = [&](MapPoint center, unsigned radius) {
         if(!center.isValid())
             return;
-        for(const MapPoint pt : getPointsInRadius(gwb, center, radius))
+        for(const MapPoint pt : gwb.getPointsInRadius(center, radius))
         {
             if(pt.x >= width || pt.y >= height)
                 continue;
@@ -1426,13 +1207,13 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
     for(const nobBaseWarehouse* wh : aii.getStorehouses())
     {
         if(wh)
-            collectAround(getObjPos(wh), 18);
+            collectAround(wh->getPos(), 18);
     }
 
     for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
     {
         if(mil)
-            collectAround(getObjPos(mil), 18);
+            collectAround(mil->getPos(), 18);
     }
 
     return candidates;
@@ -1443,15 +1224,17 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
     std::vector<const nobMilitary*> targets;
     std::unordered_set<const nobMilitary*> seen;
 
-    for(const nobBaseMilitary* myMil : aii.getMilitaryBuildings())
+    for(const nobMilitary* myMil : aii.getMilitaryBuildings())
     {
         if(!myMil)
             continue;
 
-        for(const MapPoint pt : getPointsInRadius(gwb, getObjPos(myMil), 18))
+        for(const MapPoint pt : gwb.getPointsInRadius(myMil->getPos(), 18))
         {
+            if(!aii.isVisible(pt))
+                continue;
             const unsigned nodeOwner = gwb.getNode(pt).owner;
-            if(nodeOwner == 0 || nodeOwner == playerId + 1)
+            if(nodeOwner == 0 || nodeOwner == playerId + 1u)
                 continue;
 
             const unsigned char targetPlayerIdx = static_cast<unsigned char>(nodeOwner - 1);
@@ -1461,11 +1244,11 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
             const noBase* obj = gwb.getNO(pt);
             if(obj && obj->getType() == NodalObjectType::Building)
             {
-                const BuildingType bt = getBldType(static_cast<const noBaseBuilding*>(obj));
-                if(isMilitaryBuilding(bt))
+                const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
+                if(BuildingProperties::isMilitary(bt))
                 {
                     const auto* enemyMil = static_cast<const nobMilitary*>(obj);
-                    if(seen.insert(enemyMil).second)
+                    if(!enemyMil->isNewBuilt() && seen.insert(enemyMil).second)
                         targets.push_back(enemyMil);
                 }
             }
