@@ -1,4 +1,7 @@
-// libs/s25main/ai/SmartFairAI.h
+// Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
+//
+// SPDX-License-Identifier: GPL-2.0-or-later
+
 #pragma once
 
 #include "AIPlayer.h"
@@ -113,6 +116,7 @@ private:
     bool isFrontlineBuilding(MapPoint pos) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
+    unsigned countAvailableAttackers(MapPoint dest) const;
     std::vector<MapPoint> getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
 };
