@@ -240,7 +240,7 @@ BOOST_FIXTURE_TEST_CASE(KeepBQUpdated, BiggerWorldWithGCExecution)
     }
     world.initAfterLoad();
 
-    auto ai = AIFactory::create(AI::Info(AI::Type::Default, AI::Level::Hard), curPlayer, world);
+    auto ai = std::make_unique<AIJH::AIPlayerJH>(curPlayer, world, AI::Level::Hard);
     const AIJH::AIPlayerJH& aijh = static_cast<AIJH::AIPlayerJH&>(*ai);
 
     const auto assertBqEqualOnWholeMap = [this, &aijh](const unsigned lineNr) {
@@ -396,7 +396,7 @@ BOOST_FIXTURE_TEST_CASE(BuildWoodIndustry, WorldWithGCExecution<1>)
     world.initAfterLoad();
 
     const GamePlayer& player = world.getPlayer(curPlayer);
-    auto ai = AIFactory::create(AI::Info(AI::Type::Default, AI::Level::Hard), curPlayer, world);
+    auto ai = std::make_unique<AIJH::AIPlayerJH>(curPlayer, world, AI::Level::Hard);
     // Build a woodcutter, sawmill and forester at some point
     for(unsigned gf = 0; gf < 2000;)
     {
@@ -437,7 +437,7 @@ void forceExpansion(const GamePlayer& player, GameWorld& world)
 void runUntilMilitaryBuildingSiteFound(TestEventManager& em, unsigned curPlayer, GameWorld& world,
                                        const std::list<noBuildingSite*>& bldSites)
 {
-    auto ai = AIFactory::create(AI::Info(AI::Type::Default, AI::Level::Hard), curPlayer, world);
+    auto ai = std::make_unique<AIJH::AIPlayerJH>(curPlayer, world, AI::Level::Hard);
     for(unsigned gf = 0; gf < 2000;)
     {
         std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
