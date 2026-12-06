@@ -93,6 +93,8 @@ SmartFairAI::SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::L
 
 void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 {
+    candidateCacheValid_ = false;
+
     if(gfisnwf || gf % 20 == 0)
     {
         EconomyState eco = analyzeEconomy();
@@ -148,7 +150,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     eco.ironMines = static_cast<unsigned>(aii.getBuildings(BuildingType::IronMine).size());
     eco.graniteMines = static_cast<unsigned>(aii.getBuildings(BuildingType::GraniteMine).size());
     eco.goldMines = static_cast<unsigned>(aii.getBuildings(BuildingType::GoldMine).size());
-    eco.ironSmelters = static_cast<unsigned>(aii.getBuildings(BuildingType::IronSmelter).size());
+    eco.ironSmelters = static_cast<unsigned>(aii.getBuildings(BuildingType::Ironsmelter).size());
     eco.metalworks = static_cast<unsigned>(aii.getBuildings(BuildingType::Metalworks).size());
     eco.armories = static_cast<unsigned>(aii.getBuildings(BuildingType::Armory).size());
     eco.mints = static_cast<unsigned>(aii.getBuildings(BuildingType::Mint).size());
@@ -179,7 +181,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
             case BuildingType::IronMine: ++eco.ironMines; break;
             case BuildingType::GraniteMine: ++eco.graniteMines; break;
             case BuildingType::GoldMine: ++eco.goldMines; break;
-            case BuildingType::IronSmelter: ++eco.ironSmelters; break;
+            case BuildingType::Ironsmelter: ++eco.ironSmelters; break;
             case BuildingType::Metalworks: ++eco.metalworks; break;
             case BuildingType::Armory: ++eco.armories; break;
             case BuildingType::Mint: ++eco.mints; break;
@@ -261,7 +263,7 @@ std::optional<BuildingType> SmartFairAI::selectNextBuildingType(const EconomySta
     if((eco.coalMines >= 1 && eco.ironMines >= 1) || (eco.coal >= 2 && eco.ironOre >= 2))
     {
         if(eco.ironSmelters < 1)
-            return BuildingType::IronSmelter;
+            return BuildingType::Ironsmelter;
         if(eco.armories < 1)
             return BuildingType::Armory;
     }
@@ -301,7 +303,7 @@ std::optional<BuildingType> SmartFairAI::selectNextBuildingType(const EconomySta
         if(eco.ironMines < 2 && hasDiscoveredResourceForMine(BuildingType::IronMine))
             return BuildingType::IronMine;
         if(eco.ironSmelters < 2 && eco.ironMines >= 2 && eco.coalMines >= 2)
-            return BuildingType::IronSmelter;
+            return BuildingType::Ironsmelter;
         if(eco.armories < 2 && eco.ironSmelters >= 2)
             return BuildingType::Armory;
     }
@@ -334,7 +336,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(!aii.canBuildBuildingtype(targetType))
         return;
 
-    const std::vector<MapPoint> candidates = getOwnedCandidatePoints();
+    const std::vector<MapPoint>& candidates = getOwnedCandidatePoints();
 
     auto findBestSpot = [&](BuildingType bType) -> std::pair<MapPoint, double> {
         MapPoint best = MapPoint::invalid();
@@ -672,7 +674,7 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
         case BuildingType::GoldMine:
             rawUtility = evaluateMineSite(pos, type);
             break;
-        case BuildingType::IronSmelter:
+        case BuildingType::Ironsmelter:
         case BuildingType::Armory:
         case BuildingType::Metalworks:
         case BuildingType::Mint:
@@ -896,7 +898,7 @@ double SmartFairAI::evaluateIndustrySite(MapPoint pos, BuildingType type) const
         {
             if(aii.isBuildingOnNode(pt, BuildingType::CoalMine) || aii.isBuildingOnNode(pt, BuildingType::IronMine))
                 logisticsScore += bonus * 1.4;
-            else if(aii.isBuildingOnNode(pt, BuildingType::IronSmelter))
+            else if(aii.isBuildingOnNode(pt, BuildingType::Ironsmelter))
                 logisticsScore += bonus * 1.3;
         }
     }
@@ -1184,9 +1186,12 @@ unsigned SmartFairAI::distanceToNearestStorehouse(MapPoint pos) const
     return minDist;
 }
 
-std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
+const std::vector<MapPoint>& SmartFairAI::getOwnedCandidatePoints() const
 {
-    std::vector<MapPoint> candidates;
+    if(candidateCacheValid_)
+        return candidateCache_;
+
+    candidateCache_.clear();
     const unsigned width = gwb.getWidth();
     const unsigned height = gwb.getHeight();
     std::unordered_set<unsigned> visited;
@@ -1204,7 +1209,7 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
             {
                 if(aii.isOwnTerritory(pt) && aii.getBuildingQuality(pt) != BuildingQuality::Nothing)
                 {
-                    candidates.push_back(pt);
+                    candidateCache_.push_back(pt);
                 }
             }
         }
@@ -1222,7 +1227,8 @@ std::vector<MapPoint> SmartFairAI::getOwnedCandidatePoints() const
             collectAround(mil->getPos(), 18);
     }
 
-    return candidates;
+    candidateCacheValid_ = true;
+    return candidateCache_;
 }
 
 std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings() const
