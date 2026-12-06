@@ -75,6 +75,9 @@ private:
 
     // Merkt sich pro Fahnen-Koordinate den letzten Geologen-Ruf (verhindert Spam)
     std::map<unsigned, unsigned> geologistCallHistory_;
+    /// Zwischenspeicher fuer die Bauplatz-Kandidaten (wird in jedem Spielzug neu berechnet)
+    mutable std::vector<MapPoint> candidateCache_;
+    mutable bool candidateCacheValid_ = false;
 
     // Hauptzyklen der KI-Steuerung
     EconomyState analyzeEconomy() const;
@@ -117,6 +120,6 @@ private:
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
     unsigned countAvailableAttackers(MapPoint dest) const;
-    std::vector<MapPoint> getOwnedCandidatePoints() const;
+    const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
 };
