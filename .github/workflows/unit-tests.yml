@@ -233,9 +233,12 @@ jobs:
 
       - name: Upload coverage (Codecov)
         if: matrix.coverage && success()
+        # continue-on-error: Ohne eigenes CODECOV_TOKEN (Repository-Secret) schlaegt dieser
+        # Schritt fehl ("Token required"). Das soll den restlichen Lauf nicht rot faerben.
+        continue-on-error: true
         uses: codecov/codecov-action@fb8b3582c8e4def4969c97caa2f19720cb33a72f # v7.0.0
         with:
-          fail_ci_if_error: true
+          fail_ci_if_error: false
           disable_search: true
           files: coverage.info
           name: Github Actions
@@ -244,6 +247,8 @@ jobs:
 
       - name: Upload coverage (Coveralls)
         if: matrix.coverage && success()
+        # continue-on-error: siehe Codecov-Schritt oben - auch dieser Upload ist optional.
+        continue-on-error: true
         uses: coverallsapp/github-action@5cbfd81b66ca5d10c19b062c04de0199c215fb6e # v2.3.7
         with:
           github-token: ${{secrets.GITHUB_TOKEN}}
