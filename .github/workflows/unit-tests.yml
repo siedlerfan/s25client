@@ -69,6 +69,15 @@ jobs:
         run: cmake --build build_dir --config ${{matrix.type}} --parallel 4
       - name: 'Test'
         run: ctest --test-dir build_dir --output-on-failure -C ${{matrix.type}} --parallel 4
+      - name: 'Install'
+        if: matrix.type == 'Release' && matrix.platform == 'x64'
+        run: cmake --install build_dir --config Release --prefix installed
+      - name: 'Upload game'
+        if: matrix.type == 'Release' && matrix.platform == 'x64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Siedler2.5-Windows-x64
+          path: installed/
 
   Linux:
     strategy:
@@ -100,9 +109,9 @@ jobs:
           #   Use system boost
           #   Also include a (semi-)optimized build to a) shake out issues there an b) run the replay tests
           - { compiler: clang-14, os: ubuntu-22.04, type: Debug,          cmake: 3.22.1, boost: 1.74.0, cxx: 17 }
-            # Similar but latest CMake 3.x
+          # Similar but latest CMake 3.x
           - { compiler: gcc-11,   os: ubuntu-22.04, type: Debug,          cmake: 3.22.1, boost: 1.74.0 }
-            # Use CMake 4.x
+          # Use CMake 4.x
           - { compiler: gcc-11,   os: ubuntu-22.04, type: RelWithDebInfo, cmake: 4.1.1,  boost: 1.74.0 }
           #
           #  Latest Compilers
