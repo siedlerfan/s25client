@@ -37,6 +37,8 @@ private:
 
         unsigned hqSwords = 0;
         unsigned hqShields = 0;
+        unsigned hqPrivates = 0;
+        unsigned hqGenerals = 0;
 
         unsigned woodcutters = 0;
         unsigned sawmills = 0;
@@ -64,6 +66,8 @@ private:
 
         unsigned catapults = 0;
         unsigned storehouses = 0;
+        unsigned watchtowers = 0;
+        unsigned fortresses = 0;
         unsigned militaryBuildings = 0;
         unsigned activeConstructionSites = 0;
 
@@ -83,6 +87,12 @@ private:
     void planNextBuilding(const EconomyState& eco);
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool needsForwardStorehouse() const;
+
+    unsigned countBacklandFortresses() const;
+    bool hasValidBacklandFortressSite(const EconomyState& eco) const;
+    bool needsBorderFortress() const;
+    bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
+    const nobMilitary* findTrainingFortress() const;
 
     void dispatchGeologists(unsigned currentGF);
     void manageMinesAndQuarries(unsigned currentGF);
@@ -113,7 +123,7 @@ private:
     double evaluateStorehouseSite(MapPoint pos) const;
     double evaluateMilitarySite(MapPoint pos, BuildingType type) const;
 
-    void manageFrontlineCoins();
+    void manageMilitaryAndCoins(unsigned currentGF, const EconomyState& eco);
     void evaluateTacticalAttacks();
     unsigned countAvailableAttackers(MapPoint dest) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
@@ -121,6 +131,7 @@ private:
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     bool isFrontlineBuilding(MapPoint pos) const;
+    bool isNearCoreEconomy(MapPoint pos, unsigned radius) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
@@ -129,6 +140,10 @@ private:
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
+
+    bool trainingFortressRefilling_ = false;
+    unsigned trainingRefillStartGF_ = 0;
 
     mutable std::vector<MapPoint> candidateCache_;
     mutable bool candidateCacheValid_ = false;
