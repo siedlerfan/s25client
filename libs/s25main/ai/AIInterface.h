@@ -9,10 +9,10 @@
 #include "NodalObjectTypes.h"
 #include "ai/AIResource.h"
 #include "factories/GameCommandFactory.h"
-#include "helpers/OptionalEnum.h"
-#include "world/GameWorldBase.h"
 #include "gameTypes/ChatDestination.h"
 #include "gameTypes/Direction.h"
+#include "helpers/OptionalEnum.h"
+#include "world/GameWorldBase.h"
 #include <memory>
 #include <vector>
 
@@ -190,6 +190,9 @@ public:
 
     bool CallSpecialist(const noFlag* flag, Job job);
     using GameCommandFactory::CallSpecialist;
+
+    void SendSoldiersHome(MapPoint pt);
+    void OrderNewSoldiers(MapPoint pt);
 
     /// Sends a chat messsage to all players
     void chat(const std::string& message, ChatDestination destination = ChatDestination::All);
