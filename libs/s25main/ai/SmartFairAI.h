@@ -9,6 +9,7 @@
 #include "gameTypes/Direction.h"
 #include "gameTypes/MapCoordinates.h"
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -20,6 +21,7 @@ public:
     SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::Level level);
 
     void runGF(unsigned gf, bool gfisnwf) override;
+    void onChatMessage(unsigned, ChatDestination, const std::string&) override {}
 
 private:
     struct EconomyState
