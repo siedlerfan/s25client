@@ -3,22 +3,23 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "AIInterface.h"
+#include "GameCommands.h"
 #include "buildings/noBuilding.h"
 #include "buildings/noBuildingSite.h"
 #include "buildings/nobHQ.h"
 #include "buildings/nobHarborBuilding.h"
 #include "buildings/nobMilitary.h"
 #include "buildings/nobShipYard.h"
+#include "gameData/TerrainDesc.h"
+#include "gameTypes/MineResourceBehavior.h"
 #include "helpers/IdRange.h"
 #include "helpers/containerUtils.h"
 #include "network/GameMessage_Chat.h"
+#include "nodeObjs/noFlag.h"
+#include "nodeObjs/noTree.h"
 #include "pathfinding/FreePathFinder.h"
 #include "pathfinding/PathConditionRoad.h"
 #include "pathfinding/RoadPathFinder.h"
-#include "nodeObjs/noFlag.h"
-#include "nodeObjs/noTree.h"
-#include "gameTypes/MineResourceBehavior.h"
-#include "gameData/TerrainDesc.h"
 #include <limits>
 #include <numeric>
 
@@ -366,6 +367,14 @@ bool AIInterface::DestroyFlag(const noFlag* flag)
 bool AIInterface::CallSpecialist(const noFlag* flag, Job job)
 {
     return CallSpecialist(flag->getPos(), job);
+}
+void AIInterface::SendSoldiersHome(const MapPoint pt)
+{
+    gcs.push_back(std::make_unique<gc::SendSoldiersHome>(pt));
+}
+void AIInterface::OrderNewSoldiers(const MapPoint pt)
+{
+    gcs.push_back(std::make_unique<gc::OrderNewSoldiers>(pt));
 }
 
 void AIInterface::chat(const std::string& message, ChatDestination destination)
