@@ -1713,8 +1713,16 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
 
+    const auto readMilitarySettings = [&]() {
+        MilitarySettings settings{};
+        const GamePlayer& player = gwb.getPlayer(playerId);
+        for(unsigned i = 0; i < settings.size(); ++i)
+            settings[i] = player.getMilitarySetting(i);
+        return settings;
+    };
+
     const nobMilitary* trainingFortress = findTrainingFortress();
-    const MilitarySettings currentSettings = gwb.getPlayer(playerId).GetMilitarySettings();
+    const MilitarySettings currentSettings = readMilitarySettings();
     MilitarySettings desiredSettings = currentSettings;
 
     // 1. Ausbildungsburg im Hinterland: Gold-Aufwertung & Einbahnstrassen-Rotation (Generaele raus, Soeldner rein)
@@ -1759,13 +1767,12 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             if((batchGraduated || noGoldLeftToUpgrade) && !trainingFortress->isUnderAttack())
             {
                 desiredSettings[0] = 0;
-                if(desiredSettings != currentSettings)
-                    aii.ChangeMilitarySettings(desiredSettings);
 
-                aii.SendSoldiersHome(trainingFortress);
+                const MapPoint fortPos = trainingFortress->getPos();
+                aii.SendSoldiersHome(fortPos);
                 const unsigned maxTroops = getMilitaryBuildingCapacity(BuildingType::Fortress);
                 for(unsigned i = 1; i < maxTroops; ++i)
-                    aii.OrderNewSoldiers(trainingFortress);
+                    aii.OrderNewSoldiers(fortPos);
 
                 trainingFortressRefilling_ = true;
                 trainingRefillStartGF_ = currentGF;
@@ -1777,8 +1784,8 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         desiredSettings[0] = 10;
     }
 
-    if(desiredSettings != gwb.getPlayer(playerId).GetMilitarySettings())
-        aii.ChangeMilitarySettings(desiredSettings);
+    if(desiredSettings != currentSettings)
+        aii.ChangeMilitary(desiredSettings);
 
     // 2. Front-Militaergebaeude: Muenzen fokussieren, Generaele einrotieren & veraltete Baracken abloesen
     const bool trainingUsesCoins = (trainingFortress != nullptr && !trainingFortress->isGoldDisabled());
@@ -1824,9 +1831,9 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
                 const unsigned cap = getMilitaryBuildingCapacity(bt);
                 if(stationed >= cap && weakSoldiers >= 3)
                 {
-                    aii.SendSoldiersHome(mil);
+                    aii.SendSoldiersHome(pos);
                     for(unsigned i = 1; i < cap; ++i)
-                        aii.OrderNewSoldiers(mil);
+                        aii.OrderNewSoldiers(pos);
 
                     frontRotationCooldown_[key] = currentGF;
                     rotatedFrontThisTick = true;
