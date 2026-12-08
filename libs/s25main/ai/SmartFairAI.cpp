@@ -23,6 +23,7 @@
 #include "world/GameWorldBase.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <unordered_set>
 #include <utility>
@@ -162,8 +163,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
             eco.hqSwords = wh->getNumRealWares(GoodType::Sword);
             eco.hqShields = wh->getNumRealWares(GoodType::ShieldRomans) + wh->getNumRealWares(GoodType::ShieldVikings)
                             + wh->getNumRealWares(GoodType::ShieldAfricans)
-                            + wh->getNumRealWares(GoodType::ShieldJapanese)
-                            + wh->getNumRealWares(GoodType::ShieldBabylonians);
+                            + wh->getNumRealWares(GoodType::ShieldJapanese);
             break;
         }
     }
@@ -199,6 +199,8 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
 
     for(const noBuildingSite* site : aii.getBuildingSites())
     {
+        if(!site)
+            continue;
         const BuildingType bt = site->getBuildingType();
         switch(bt)
         {
@@ -729,12 +731,11 @@ void SmartFairAI::manageStorehouses()
                                         GoodType::ShieldVikings,
                                         GoodType::ShieldAfricans,
                                         GoodType::ShieldJapanese,
-                                        GoodType::ShieldBabylonians,
                                         GoodType::Beer};
 
     const auto stopAndSend = InventorySetting(static_cast<EInventorySetting>(
       static_cast<uint8_t>(EInventorySetting::Stop) | static_cast<uint8_t>(EInventorySetting::Send)));
-    const auto allowNormal = InventorySetting(EInventorySetting::None);
+    const auto allowNormal = InventorySetting(static_cast<EInventorySetting>(0));
 
     for(const nobBaseWarehouse* wh : aii.getStorehouses())
     {
@@ -749,7 +750,7 @@ void SmartFairAI::manageStorehouses()
         for(const GoodType good : hqOnlyGoods)
         {
             if(wh->getInventorySetting(good) != desired)
-                aii.SetInventorySetting(wh, good, desired);
+                aii.SetInventorySetting(wh->getPos(), good, desired);
         }
     }
 }
@@ -1432,7 +1433,7 @@ unsigned SmartFairAI::countAvailableAttackers(MapPoint dest) const
     unsigned count = 0;
     for(const nobMilitary* myMil : aii.getMilitaryBuildings())
     {
-        if(myMil->isUnderAttack() || myMil->isNewBuilt())
+        if(!myMil || myMil->isUnderAttack() || myMil->isNewBuilt())
             continue;
         count += myMil->getNumSoldiersForAttack(dest);
     }
