@@ -12,6 +12,7 @@
 #include "buildings/nobMilitary.h"
 #include "buildings/nobUsual.h"
 #include "figures/nofActiveSoldier.h"
+#include "figures/nofPassiveSoldier.h"
 #include "gameData/BuildingConsts.h"
 #include "gameData/BuildingProperties.h"
 #include "gameTypes/BuildingQuality.h"
@@ -1713,6 +1714,14 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
 
+    // Verbundene Fahnen einmalig sammeln, um gekappte Burgen nicht versehentlich zu leeren
+    const std::vector<const noFlag*> connectedFlags = collectFlags(aii);
+    std::unordered_set<const noFlag*> connectedFlagSet(connectedFlags.begin(), connectedFlags.end());
+    const auto isConnectedToNetwork = [&](const nobMilitary* mil) {
+        const noFlag* flag = mil ? mil->getFlag() : nullptr;
+        return flag != nullptr && connectedFlagSet.find(flag) != connectedFlagSet.end();
+    };
+
     const auto readMilitarySettings = [&]() {
         MilitarySettings settings{};
         const GamePlayer& player = gwb.getPlayer(playerId);
@@ -1721,16 +1730,21 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         return settings;
     };
 
+    const Inventory& inv = aii.getInventory();
+    const unsigned upgradableSoldiersInStock = inv.people[Job::Private] + inv.people[Job::PrivateFirstClass]
+                                               + inv.people[Job::Sergeant] + inv.people[Job::Officer];
+
     const nobMilitary* trainingFortress = findTrainingFortress();
     const MilitarySettings currentSettings = readMilitarySettings();
     MilitarySettings desiredSettings = currentSettings;
+    MilitarySettings lastSentSettings = currentSettings;
 
-    // 1. Ausbildungsburg im Hinterland: Gold-Aufwertung & Einbahnstrassen-Rotation (Generaele raus, Soeldner rein)
+    // 1. Ausbildungsburg im Hinterland: Gold-Aufwertung & Rotation (Generaele raus, Rekruten rein)
     if(trainingFortress != nullptr)
     {
         unsigned stationed = 0;
         unsigned generals = 0;
-        for(const nofActiveSoldier* soldier : trainingFortress->getTroops())
+        for(const nofPassiveSoldier* soldier : trainingFortress->getTroops())
         {
             if(!soldier)
                 continue;
@@ -1746,8 +1760,8 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
 
         if(trainingFortressRefilling_)
         {
-            // Waehrend der Wiederbefuellung "Schwache zuerst" (0) erzwingen, damit nur Soeldner nachruecken
-            desiredSettings[0] = 0;
+            desiredSettings[0] = 0;  // Schwache zuerst nachruecken lassen
+            desiredSettings[1] = 10; // Maximale Besatzung im Hinterland
 
             const bool refillDone = (stationed >= 7 && generals <= 1);
             const bool refillTimedOut = (currentGF - trainingRefillStartGF_) >= 600u;
@@ -1759,20 +1773,28 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         } else
         {
             desiredSettings[0] = 10;
+            desiredSettings[1] = 10;
 
             const bool batchGraduated = (stationed >= 4 && generals == stationed) || (generals >= 7);
             const bool noGoldLeftToUpgrade =
               (generals >= 2 && eco.coins == 0 && eco.gold == 0 && eco.goldMines == 0);
+            const bool noSoldiersOutside = (trainingFortress->getNumTroops() == stationed);
 
-            if((batchGraduated || noGoldLeftToUpgrade) && !trainingFortress->isUnderAttack())
+            if((batchGraduated || noGoldLeftToUpgrade) && upgradableSoldiersInStock >= 4 && noSoldiersOutside
+               && !trainingFortress->isUnderAttack() && isConnectedToNetwork(trainingFortress))
             {
                 desiredSettings[0] = 0;
+                desiredSettings[1] = 10;
+                desiredSettings[2] = 10;
+                if(desiredSettings != lastSentSettings)
+                {
+                    aii.ChangeMilitary(desiredSettings);
+                    lastSentSettings = desiredSettings;
+                }
 
                 const MapPoint fortPos = trainingFortress->getPos();
                 aii.SendSoldiersHome(fortPos);
-                const unsigned maxTroops = getMilitaryBuildingCapacity(BuildingType::Fortress);
-                for(unsigned i = 1; i < maxTroops; ++i)
-                    aii.OrderNewSoldiers(fortPos);
+                aii.OrderNewSoldiers(fortPos);
 
                 trainingFortressRefilling_ = true;
                 trainingRefillStartGF_ = currentGF;
@@ -1784,7 +1806,9 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         desiredSettings[0] = 10;
     }
 
-    if(desiredSettings != currentSettings)
+    desiredSettings[2] = 10; // Maximale Besatzung an der Grenze sicherstellen
+
+    if(desiredSettings != lastSentSettings)
         aii.ChangeMilitary(desiredSettings);
 
     // 2. Front-Militaergebaeude: Muenzen fokussieren, Generaele einrotieren & veraltete Baracken abloesen
@@ -1809,7 +1833,7 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
 
         // Fertige Generaele aus dem HQ gegen schwache Soldaten in sicheren Grenz-Burgen/Wachtuermen tauschen
         if(!rotatedFrontThisTick && !trainingFortressRefilling_ && frontline && isStronghold && !mil->isUnderAttack()
-           && !mil->isNewBuilt() && eco.hqGenerals >= 3)
+           && !mil->isNewBuilt() && isConnectedToNetwork(mil))
         {
             const unsigned key = encode(pos);
             const auto it = frontRotationCooldown_.find(key);
@@ -1819,21 +1843,26 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             {
                 unsigned stationed = 0;
                 unsigned weakSoldiers = 0;
-                for(const nofActiveSoldier* soldier : mil->getTroops())
+                unsigned generals = 0;
+                for(const nofPassiveSoldier* soldier : mil->getTroops())
                 {
                     if(!soldier)
                         continue;
                     ++stationed;
                     if(soldier->getRank() <= 1)
                         ++weakSoldiers;
+                    else if(soldier->getRank() >= 4)
+                        ++generals;
                 }
 
                 const unsigned cap = getMilitaryBuildingCapacity(bt);
-                if(stationed >= cap && weakSoldiers >= 3)
+                const bool noSoldiersOutside = (mil->getNumTroops() == stationed);
+                // Nur tauschen, wenn genug Generaele im HQ alle frei werdenden Plaetze ersetzen koennen
+                if(noSoldiersOutside && stationed >= cap && weakSoldiers >= 3 && generals <= 1
+                   && eco.hqGenerals >= (stationed - 1))
                 {
                     aii.SendSoldiersHome(pos);
-                    for(unsigned i = 1; i < cap; ++i)
-                        aii.OrderNewSoldiers(pos);
+                    aii.OrderNewSoldiers(pos);
 
                     frontRotationCooldown_[key] = currentGF;
                     rotatedFrontThisTick = true;
