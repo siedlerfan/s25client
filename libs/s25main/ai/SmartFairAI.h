@@ -4,16 +4,14 @@
 
 #pragma once
 
-#include "AIPlayer.h"
-#include <cstdint>
-#include <map>
+#include "ai/AIPlayer.h"
+#include "gameTypes/BuildingTypes.h"
+#include "gameTypes/Direction.h"
+#include "gameTypes/MapCoordinates.h"
 #include <optional>
 #include <unordered_map>
 #include <vector>
 
-class RoadSegment;
-class noFlag;
-class nobBaseWarehouse;
 class nobMilitary;
 
 class SmartFairAI : public AIPlayer
@@ -22,12 +20,10 @@ public:
     SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::Level level);
 
     void runGF(unsigned gf, bool gfisnwf) override;
-    void onChatMessage(unsigned, ChatDestination, const std::string&) override {}
 
 private:
     struct EconomyState
     {
-        // Lagerbestaende (gesamt)
         unsigned boards = 0;
         unsigned stones = 0;
         unsigned coal = 0;
@@ -37,17 +33,14 @@ private:
         unsigned coins = 0;
         unsigned foodTotal = 0;
 
-        // Reale Bestaende direkt im Hauptquartier
         unsigned hqSwords = 0;
         unsigned hqShields = 0;
 
-        // Grund- und Bauwirtschaft
         unsigned woodcutters = 0;
         unsigned sawmills = 0;
         unsigned foresters = 0;
         unsigned quarries = 0;
 
-        // Nahrungskette
         unsigned fisheries = 0;
         unsigned hunters = 0;
         unsigned farms = 0;
@@ -58,7 +51,6 @@ private:
         unsigned slaughterhouses = 0;
         unsigned breweries = 0;
 
-        // Bergbau, Ruestung & Muenzpraegung
         unsigned coalMines = 0;
         unsigned ironMines = 0;
         unsigned graniteMines = 0;
@@ -68,7 +60,6 @@ private:
         unsigned armories = 0;
         unsigned mints = 0;
 
-        // Militaer, Lager & Baustellen
         unsigned catapults = 0;
         unsigned storehouses = 0;
         unsigned militaryBuildings = 0;
@@ -79,50 +70,33 @@ private:
 
     struct RoadPathResult
     {
-        MapPoint targetFlagPos = MapPoint::invalid();
+        MapPoint targetFlag;
         std::vector<Direction> route;
     };
 
-    // Merkt sich pro Fahnen-Koordinate den letzten Geologen-Ruf (verhindert Spam)
-    std::map<unsigned, unsigned> geologistCallHistory_;
-
-    // Lebenszyklus- und Anschluss-Tracking (Key = y * width + x)
-    std::map<unsigned, unsigned> buildingFirstSeenGF_;
-    std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
-    std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
-
-    // Zwischenspeicher fuer die Bauplatz-Kandidaten (wird in jedem Spielzug neu berechnet)
-    mutable std::vector<MapPoint> candidateCache_;
-    mutable bool candidateCacheValid_ = false;
-
-    // Hauptzyklen der KI-Steuerung
     EconomyState analyzeEconomy() const;
-    void planNextBuilding(const EconomyState& eco);
-    void dispatchGeologists(unsigned currentGF);
-    void manageMinesAndQuarries(unsigned currentGF);
-    void manageStorehouses();
-    void ensureBuildingSitesConnected(unsigned currentGF);
-    void optimizeRoadFlags();
-    void manageFrontlineCoins();
-    void evaluateTacticalAttacks();
-
-    // Entscheidungslogik fuer den naechsten Bauauftrag
     std::optional<BuildingType> selectNextBuildingType(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco) const;
+    void planNextBuilding(const EconomyState& eco);
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool needsForwardStorehouse() const;
 
-    // Strassennetz, Fahnen-Splitting & Bauernhof-Schutz
-    bool hasAdjacentFlag(MapPoint pos) const;
-    bool canSafelyPlaceSplitFlag(MapPoint pos) const;
-    bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
-    bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos, const std::vector<Direction>& route) const;
-    bool connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback = false);
-    std::optional<RoadPathResult> findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength,
-                                                            bool strictFarmCheck = true) const;
+    void dispatchGeologists(unsigned currentGF);
+    void manageMinesAndQuarries(unsigned currentGF);
+    void manageStorehouses();
 
-    // Bauplatz-Bewertung (Multi-Kriterien Utility-Scoring)
+    void ensureBuildingSitesConnected(unsigned currentGF);
+    void optimizeRoadFlags();
+    bool hasAdjacentFlag(MapPoint pos) const;
+    bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
+    bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos,
+                               const std::vector<Direction>& route) const;
+    bool canSafelyPlaceSplitFlag(MapPoint pos) const;
+    bool connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback = false);
+    std::optional<RoadPathResult>
+    findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck) const;
+
     double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco) const;
     double evaluateWoodcutterSite(MapPoint pos) const;
     double evaluateForesterSite(MapPoint pos) const;
@@ -137,15 +111,23 @@ private:
     double evaluateStorehouseSite(MapPoint pos) const;
     double evaluateMilitarySite(MapPoint pos, BuildingType type) const;
 
-    // Logistik-, Opportunitaets- und Erkundungshilfen
+    void manageFrontlineCoins();
+    void evaluateTacticalAttacks();
+    unsigned countAvailableAttackers(MapPoint dest) const;
+    double scoreAttackTarget(const nobMilitary* enemyMil) const;
     double computeRoadConnectionPenalty(MapPoint buildingPos) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     bool isFrontlineBuilding(MapPoint pos) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
-    double scoreAttackTarget(const nobMilitary* enemyMil) const;
-    unsigned countAvailableAttackers(MapPoint dest) const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
+
+    std::unordered_map<unsigned, unsigned> geologistCallHistory_;
+    std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
+    std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
+
+    mutable std::vector<MapPoint> candidateCache_;
+    mutable bool candidateCacheValid_ = false;
 };
-```[cite: 2]
