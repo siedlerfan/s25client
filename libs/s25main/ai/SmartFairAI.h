@@ -5,12 +5,14 @@
 #pragma once
 
 #include "AIPlayer.h"
+#include <cstdint>
 #include <map>
 #include <optional>
 #include <vector>
 
 class RoadSegment;
 class noFlag;
+class nobBaseWarehouse;
 class nobMilitary;
 
 class SmartFairAI : public AIPlayer
@@ -24,7 +26,7 @@ public:
 private:
     struct EconomyState
     {
-        // Lagerbestände
+        // Lagerbestaende (gesamt)
         unsigned boards = 0;
         unsigned stones = 0;
         unsigned coal = 0;
@@ -34,6 +36,10 @@ private:
         unsigned coins = 0;
         unsigned foodTotal = 0;
 
+        // Reale Bestaende direkt im Hauptquartier
+        unsigned hqSwords = 0;
+        unsigned hqShields = 0;
+
         // Grund- und Bauwirtschaft
         unsigned woodcutters = 0;
         unsigned sawmills = 0;
@@ -42,6 +48,7 @@ private:
 
         // Nahrungskette
         unsigned fisheries = 0;
+        unsigned hunters = 0;
         unsigned farms = 0;
         unsigned wells = 0;
         unsigned mills = 0;
@@ -50,7 +57,7 @@ private:
         unsigned slaughterhouses = 0;
         unsigned breweries = 0;
 
-        // Bergbau, Rüstung & Münzprägung
+        // Bergbau, Ruestung & Muenzpraegung
         unsigned coalMines = 0;
         unsigned ironMines = 0;
         unsigned graniteMines = 0;
@@ -60,11 +67,13 @@ private:
         unsigned armories = 0;
         unsigned mints = 0;
 
-        // Militär, Lager & Baustellen
+        // Militaer, Lager & Baustellen
         unsigned catapults = 0;
         unsigned storehouses = 0;
         unsigned militaryBuildings = 0;
         unsigned activeConstructionSites = 0;
+
+        unsigned getTotalMines() const { return coalMines + ironMines + graniteMines + goldMines; }
     };
 
     struct RoadPathResult
@@ -75,7 +84,12 @@ private:
 
     // Merkt sich pro Fahnen-Koordinate den letzten Geologen-Ruf (verhindert Spam)
     std::map<unsigned, unsigned> geologistCallHistory_;
-    /// Zwischenspeicher fuer die Bauplatz-Kandidaten (wird in jedem Spielzug neu berechnet)
+
+    // Lebenszyklus-Tracking fuer fertige Minen und Steinbrueche (Key = y * width + x)
+    std::map<unsigned, unsigned> buildingFirstSeenGF_;
+    std::map<unsigned, bool> buildingEverProduced_;
+
+    // Zwischenspeicher fuer die Bauplatz-Kandidaten (wird in jedem Spielzug neu berechnet)
     mutable std::vector<MapPoint> candidateCache_;
     mutable bool candidateCacheValid_ = false;
 
@@ -83,18 +97,24 @@ private:
     EconomyState analyzeEconomy() const;
     void planNextBuilding(const EconomyState& eco);
     void dispatchGeologists(unsigned currentGF);
+    void manageMinesAndQuarries(unsigned currentGF);
+    void manageStorehouses();
     void optimizeRoadFlags();
     void manageFrontlineCoins();
     void evaluateTacticalAttacks();
 
-    // Entscheidungslogik für den nächsten Bauauftrag
+    // Entscheidungslogik fuer den naechsten Bauauftrag
     std::optional<BuildingType> selectNextBuildingType(const EconomyState& eco) const;
+    std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines) const;
+    bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco) const;
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool needsForwardStorehouse() const;
 
-    // Straßennetz & Fahnen-Splitting
+    // Strassennetz, Fahnen-Splitting & Bauernhof-Schutz
     bool hasAdjacentFlag(MapPoint pos) const;
     bool canSafelyPlaceSplitFlag(MapPoint pos) const;
+    bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
+    bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos, const std::vector<Direction>& route) const;
     void connectBuildingToRoadNetwork(MapPoint buildingPos);
     std::optional<RoadPathResult> findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength) const;
 
@@ -104,6 +124,7 @@ private:
     double evaluateForesterSite(MapPoint pos) const;
     double evaluateQuarrySite(MapPoint pos) const;
     double evaluateFisherySite(MapPoint pos) const;
+    double evaluateHunterSite(MapPoint pos) const;
     double evaluateFarmSite(MapPoint pos) const;
     double evaluateFoodProcessingSite(MapPoint pos, BuildingType type) const;
     double evaluateMineSite(MapPoint pos, BuildingType mineType) const;
@@ -112,7 +133,7 @@ private:
     double evaluateStorehouseSite(MapPoint pos) const;
     double evaluateMilitarySite(MapPoint pos, BuildingType type) const;
 
-    // Logistik-, Opportunitäts- und Erkundungshilfen
+    // Logistik-, Opportunitaets- und Erkundungshilfen
     double computeRoadConnectionPenalty(MapPoint buildingPos) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
