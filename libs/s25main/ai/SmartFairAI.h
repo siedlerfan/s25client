@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 class RoadSegment;
@@ -85,9 +86,10 @@ private:
     // Merkt sich pro Fahnen-Koordinate den letzten Geologen-Ruf (verhindert Spam)
     std::map<unsigned, unsigned> geologistCallHistory_;
 
-    // Lebenszyklus-Tracking fuer fertige Minen und Steinbrueche (Key = y * width + x)
+    // Lebenszyklus- und Anschluss-Tracking (Key = y * width + x)
     std::map<unsigned, unsigned> buildingFirstSeenGF_;
-    std::map<unsigned, bool> buildingEverProduced_;
+    std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
+    std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
 
     // Zwischenspeicher fuer die Bauplatz-Kandidaten (wird in jedem Spielzug neu berechnet)
     mutable std::vector<MapPoint> candidateCache_;
@@ -99,6 +101,7 @@ private:
     void dispatchGeologists(unsigned currentGF);
     void manageMinesAndQuarries(unsigned currentGF);
     void manageStorehouses();
+    void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
     void manageFrontlineCoins();
     void evaluateTacticalAttacks();
@@ -115,8 +118,9 @@ private:
     bool canSafelyPlaceSplitFlag(MapPoint pos) const;
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
     bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos, const std::vector<Direction>& route) const;
-    void connectBuildingToRoadNetwork(MapPoint buildingPos);
-    std::optional<RoadPathResult> findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength) const;
+    bool connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback = false);
+    std::optional<RoadPathResult> findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength,
+                                                            bool strictFarmCheck = true) const;
 
     // Bauplatz-Bewertung (Multi-Kriterien Utility-Scoring)
     double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco) const;
@@ -144,3 +148,4 @@ private:
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
 };
+```[cite: 2]
