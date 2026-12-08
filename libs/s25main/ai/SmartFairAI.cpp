@@ -113,6 +113,9 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 {
     candidateCacheValid_ = false;
 
+    if(gf % 15 == 0)
+        ensureBuildingSitesConnected(gf);
+
     if(gfisnwf || gf % 20 == 0)
     {
         EconomyState eco = analyzeEconomy();
@@ -614,10 +617,10 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             aii.DestroyFlag(flag);
 
         buildingFirstSeenGF_.erase(key);
-        buildingEverProduced_.erase(key);
+        mineExhaustionTicks_.erase(key);
     };
 
-    // 1. Erschoepfte Minen konsequent abreissen
+    // 1. Erschoepfte Minen nur abreissen, wenn Produktivitaet == 0% OBWOHL Nahrung in der Mine liegt
     constexpr BuildingType mineTypes[] = {
       BuildingType::CoalMine, BuildingType::IronMine, BuildingType::GoldMine, BuildingType::GraniteMine};
 
@@ -632,25 +635,28 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             const unsigned key = encode(pos);
             activeTrackedKeys.insert(key);
 
-            const auto [it, inserted] = buildingFirstSeenGF_.emplace(key, currentGF);
-            if(inserted)
-                buildingEverProduced_[key] = false;
-
             const unsigned short prod = mine->getProductivity();
+            const unsigned foodInMine = static_cast<unsigned>(mine->getNumWares(0))
+                                        + static_cast<unsigned>(mine->getNumWares(1))
+                                        + static_cast<unsigned>(mine->getNumWares(2));
+
             if(prod > 0)
-                buildingEverProduced_[key] = true;
-
-            const unsigned age = currentGF - it->second;
-            const bool everProd = buildingEverProduced_[key];
-
-            // Mine hat produziert und Produktivitaet ist auf 0 gefallen -> Vorkommen erschoepft
-            // Oder Mine wurde auf leerem/unergiebigem Spot gebaut und hat nach 850 GF nichts gefoerdert
-            const bool isExhausted = (everProd && prod == 0 && age >= 450u) || (!everProd && prod == 0 && age >= 850u);
-            if(isExhausted)
             {
-                demolishWithStubFlag(mine, key);
-                activeTrackedKeys.erase(key);
+                // Mine foerdert aktiv -> nicht erschoepft
+                mineExhaustionTicks_.erase(key);
+            } else if(foodInMine > 0)
+            {
+                // Produktivitaet liegt bei 0% trotz vorhandener Nahrung in der Mine.
+                // 10 Pruefzyklen (450 GF) abwarten, damit ein frisch versorgter Bergmann
+                // mindestens 1-2 Arbeitszyklen abschliessen kann, bevor die Mine als leer gilt.
+                const unsigned ticks = ++mineExhaustionTicks_[key];
+                if(ticks >= 10u)
+                {
+                    demolishWithStubFlag(mine, key);
+                    activeTrackedKeys.erase(key);
+                }
             }
+            // Hinweis: Bei prod == 0 && foodInMine == 0 herrscht Nahrungsmangel (keine Erschoepfung) -> nicht abreissen
         }
     }
 
@@ -690,13 +696,17 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
     for(auto it = buildingFirstSeenGF_.begin(); it != buildingFirstSeenGF_.end();)
     {
         if(activeTrackedKeys.find(it->first) == activeTrackedKeys.end())
-        {
-            buildingEverProduced_.erase(it->first);
             it = buildingFirstSeenGF_.erase(it);
-        } else
-        {
+        else
             ++it;
-        }
+    }
+
+    for(auto it = mineExhaustionTicks_.begin(); it != mineExhaustionTicks_.end();)
+    {
+        if(activeTrackedKeys.find(it->first) == activeTrackedKeys.end())
+            it = mineExhaustionTicks_.erase(it);
+        else
+            ++it;
     }
 
     // 4. Verwaiste Sackgassen-Fahnen ohne Gebaeude und ohne Strassenanschluss entfernen
@@ -758,6 +768,100 @@ void SmartFairAI::manageStorehouses()
 // ============================================================================
 // 4. FAHNEN-SPLITTING, BAUERNHOF-SCHUTZ & STRASSENNETZ-ANBINDUNG
 // ============================================================================
+
+void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
+{
+    const unsigned width = gwb.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+
+    const std::vector<const noFlag*> connectedFlags = collectFlags(aii);
+    std::unordered_set<unsigned> connectedFlagKeys;
+    connectedFlagKeys.reserve(connectedFlags.size());
+    for(const noFlag* flag : connectedFlags)
+    {
+        if(flag)
+            connectedFlagKeys.insert(encode(flag->getPos()));
+    }
+
+    std::unordered_set<unsigned> activeUnconnectedSites;
+    unsigned reconnectAttempts = 0;
+    constexpr unsigned maxReconnectAttemptsPerTick = 4u;
+
+    // 1. Alle aktiven Bauauftraege auf Strassenanbindung zum HQ/Lager-Netz pruefen
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+
+        const MapPoint sitePos = site->getPos();
+        const MapPoint flagPos = gwb.getNeighbour(sitePos, Direction::SouthEast);
+        if(!flagPos.isValid())
+            continue;
+
+        const unsigned flagKey = encode(flagPos);
+        if(connectedFlagKeys.find(flagKey) != connectedFlagKeys.end())
+            continue;
+
+        const unsigned siteKey = encode(sitePos);
+        activeUnconnectedSites.insert(siteKey);
+        const auto [it, inserted] = unconnectedSiteFirstSeenGF_.emplace(siteKey, currentGF);
+        const unsigned unconnectedDuration = currentGF - it->second;
+
+        if(reconnectAttempts >= maxReconnectAttemptsPerTick)
+            continue;
+
+        // Falls noch keine Fahne vor der Baustelle gespawnt ist, zuerst Fahne anfordern
+        if(!aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
+        {
+            aii.SetFlag(flagPos);
+            ++reconnectAttempts;
+            continue;
+        }
+
+        // Fahne existiert, ist aber nicht mit dem Strassennetz verbunden -> Verbindung herstellen
+        ++reconnectAttempts;
+        if(!connectBuildingToRoadNetwork(sitePos, true) && unconnectedDuration >= 750u)
+        {
+            // Baustelle konnte trotz Wiederholungsversuchen nicht angebunden werden -> abbrechen
+            const noBase* flagObj = gwb.getNO(flagPos);
+            const noFlag* stubFlag =
+              (flagObj && flagObj->getGOT() == GO_Type::Flag) ? static_cast<const noFlag*>(flagObj) : nullptr;
+
+            aii.DestroyBuilding(site);
+            if(stubFlag && countFlagRoutes(stubFlag) <= 1)
+                aii.DestroyFlag(stubFlag);
+
+            unconnectedSiteFirstSeenGF_.erase(siteKey);
+            activeUnconnectedSites.erase(siteKey);
+        }
+    }
+
+    // Veraltete Eintraege verbundener oder fertiggestellter Baustellen bereinigen
+    for(auto it = unconnectedSiteFirstSeenGF_.begin(); it != unconnectedSiteFirstSeenGF_.end();)
+    {
+        if(activeUnconnectedSites.find(it->first) == activeUnconnectedSites.end())
+            it = unconnectedSiteFirstSeenGF_.erase(it);
+        else
+            ++it;
+    }
+
+    // 2. Bereits fertige Militaergebaeude pruefen (falls eine Strasse unterbrochen wurde)
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || reconnectAttempts >= maxReconnectAttemptsPerTick)
+            break;
+
+        const MapPoint flagPos = gwb.getNeighbour(mil->getPos(), Direction::SouthEast);
+        if(!flagPos.isValid())
+            continue;
+
+        if(connectedFlagKeys.find(encode(flagPos)) == connectedFlagKeys.end())
+        {
+            ++reconnectAttempts;
+            connectBuildingToRoadNetwork(mil->getPos(), true);
+        }
+    }
+}
 
 void SmartFairAI::optimizeRoadFlags()
 {
@@ -880,21 +984,34 @@ bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
     return true;
 }
 
-void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
+bool SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback)
 {
     const MapPoint flagPos = gwb.getNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
-        return;
+        return false;
 
     if(!aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
     {
-        if(!aii.SetFlag(flagPos))
-            return;
+        // Wenn SetBuildingSite oder SetFlag gerade erst in diesem Tick aufgerufen wurde,
+        // entsteht die Fahne erst zum naechsten NWF. ensureBuildingSitesConnected() zieht
+        // die Strassenanbindung dann zuverlaessig nach, sobald die Fahne existiert.
+        aii.SetFlag(flagPos);
+        return false;
     }
 
-    const auto pathOpt = findShortestRoadToNetwork(flagPos, 22);
+    for(const noFlag* netFlag : collectFlags(aii))
+    {
+        if(netFlag && netFlag->getPos() == flagPos)
+            return true;
+    }
+
+    const unsigned searchRadius = allowFallback ? 32u : 22u;
+    auto pathOpt = findShortestRoadToNetwork(flagPos, searchRadius, true);
+    if(!pathOpt.has_value() && allowFallback)
+        pathOpt = findShortestRoadToNetwork(flagPos, searchRadius, false);
+
     if(!pathOpt.has_value() || pathOpt->route.empty())
-        return;
+        return false;
 
     aii.BuildRoad(flagPos, false, pathOpt->route);
 
@@ -908,10 +1025,12 @@ void SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos)
         if(canSafelyPlaceSplitFlag(midPos))
             aii.SetFlag(midPos);
     }
+
+    return true;
 }
 
 std::optional<SmartFairAI::RoadPathResult>
-SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength) const
+SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck) const
 {
     struct FlagDist
     {
@@ -934,7 +1053,7 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
     std::stable_sort(candidateFlags.begin(), candidateFlags.end(),
                      [](const FlagDist& a, const FlagDist& b) { return a.approxDist < b.approxDist; });
 
-    const size_t maxChecks = std::min<size_t>(candidateFlags.size(), 10);
+    const size_t maxChecks = std::min<size_t>(candidateFlags.size(), strictFarmCheck ? 10u : 16u);
     std::optional<RoadPathResult> bestResult;
     unsigned bestLen = maxLength + 1;
 
@@ -947,8 +1066,9 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
         unsigned length = 0;
         if(aii.findFreePathForNewRoad(startFlagPos, candidateFlags[i].pos, &route, &length))
         {
-            if(!route.empty() && length < bestLen
-               && isRoadPathSafeForFarms(startFlagPos, candidateFlags[i].pos, route))
+            const bool farmSafe =
+              !strictFarmCheck || isRoadPathSafeForFarms(startFlagPos, candidateFlags[i].pos, route);
+            if(!route.empty() && length < bestLen && farmSafe)
             {
                 bestLen = length;
                 bestResult = RoadPathResult{candidateFlags[i].pos, std::move(route)};
@@ -1471,9 +1591,15 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
         return 1000.0;
 
     if(aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
-        return 0.0;
+    {
+        for(const noFlag* netFlag : collectFlags(aii))
+        {
+            if(netFlag && netFlag->getPos() == flagPos)
+                return 0.0;
+        }
+    }
 
-    const auto pathOpt = findShortestRoadToNetwork(flagPos, 22);
+    const auto pathOpt = findShortestRoadToNetwork(flagPos, 22, true);
     if(!pathOpt.has_value())
         return 1000.0;
 
@@ -1639,3 +1765,4 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
 
     return targets;
 }
+```[cite: 1]
