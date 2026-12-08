@@ -804,7 +804,7 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
 
         const unsigned siteKey = encode(sitePos);
         activeUnconnectedSites.insert(siteKey);
-        const auto [it, inserted] = unconnectedSiteFirstSeenGF_.emplace(siteKey, currentGF);
+        const auto it = unconnectedSiteFirstSeenGF_.emplace(siteKey, currentGF).first;
         const unsigned unconnectedDuration = currentGF - it->second;
 
         if(reconnectAttempts >= maxReconnectAttemptsPerTick)
@@ -827,7 +827,7 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
             const noFlag* stubFlag =
               (flagObj && flagObj->getGOT() == GO_Type::Flag) ? static_cast<const noFlag*>(flagObj) : nullptr;
 
-            aii.DestroyBuilding(site);
+            aii.DestroyBuilding(sitePos);
             if(stubFlag && countFlagRoutes(stubFlag) <= 1)
                 aii.DestroyFlag(stubFlag);
 
@@ -1765,4 +1765,3 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
 
     return targets;
 }
-```[cite: 1]
