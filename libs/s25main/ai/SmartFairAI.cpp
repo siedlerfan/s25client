@@ -1152,9 +1152,9 @@ double SmartFairAI::evaluateHunterSite(MapPoint pos) const
         if(aii.isObjectTypeOnNode(pt, NodalObjectType::Tree))
             ++treeCount;
 
-        for(const noBase* fig : gwb.getFigures(pt))
+        for(const noBase& fig : gwb.getFigures(pt))
         {
-            if(fig && fig->getGOT() == GO_Type::Animal)
+            if(fig.getGOT() == GO_Type::Animal)
                 ++animalCount;
         }
     }
