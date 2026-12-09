@@ -191,9 +191,6 @@ public:
     bool CallSpecialist(const noFlag* flag, Job job);
     using GameCommandFactory::CallSpecialist;
 
-    using GameCommandFactory::SendSoldiersHome;
-    using GameCommandFactory::OrderNewSoldiers;
-
     /// Sends a chat messsage to all players
     void chat(const std::string& message, ChatDestination destination = ChatDestination::All);
 
