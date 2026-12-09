@@ -368,14 +368,6 @@ bool AIInterface::CallSpecialist(const noFlag* flag, Job job)
 {
     return CallSpecialist(flag->getPos(), job);
 }
-void AIInterface::SendSoldiersHome(const MapPoint pt)
-{
-    gcs.push_back(std::make_unique<gc::SendSoldiersHome>(pt));
-}
-void AIInterface::OrderNewSoldiers(const MapPoint pt)
-{
-    gcs.push_back(std::make_unique<gc::OrderNewSoldiers>(pt));
-}
 
 void AIInterface::chat(const std::string& message, ChatDestination destination)
 {
