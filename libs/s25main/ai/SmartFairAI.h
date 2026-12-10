@@ -8,6 +8,8 @@
 #include "gameTypes/BuildingTypes.h"
 #include "gameTypes/Direction.h"
 #include "gameTypes/MapCoordinates.h"
+#include "gameTypes/SettingsTypes.h"
+#include <array>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -24,6 +26,20 @@ public:
     void onChatMessage(unsigned, ChatDestination, const std::string&) override {}
 
 private:
+    enum class MilitaryRole
+    {
+        Any,
+        TrainingBackland,
+        BorderStronghold,
+        MountainExpansion
+    };
+
+    struct BuildRequest
+    {
+        BuildingType type;
+        MilitaryRole role = MilitaryRole::Any;
+    };
+
     struct EconomyState
     {
         unsigned boards = 0;
@@ -38,7 +54,10 @@ private:
         unsigned hqSwords = 0;
         unsigned hqShields = 0;
         unsigned hqPrivates = 0;
+        unsigned hqNonGenerals = 0;
         unsigned hqGenerals = 0;
+
+        bool toolShortage = false;
 
         unsigned woodcutters = 0;
         unsigned sawmills = 0;
@@ -81,11 +100,13 @@ private:
     };
 
     EconomyState analyzeEconomy() const;
-    std::optional<BuildingType> selectNextBuildingType(const EconomyState& eco) const;
+    std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines) const;
-    bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco) const;
+    bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
+                                 MilitaryRole role = MilitaryRole::Any) const;
     void planNextBuilding(const EconomyState& eco);
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
+    bool hasAnyOwnedMineSpot() const;
     bool needsForwardStorehouse() const;
 
     unsigned countBacklandFortresses() const;
@@ -109,7 +130,8 @@ private:
     std::optional<RoadPathResult>
     findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck) const;
 
-    double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco) const;
+    double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco,
+                             MilitaryRole role = MilitaryRole::Any) const;
     double evaluateWoodcutterSite(MapPoint pos) const;
     double evaluateForesterSite(MapPoint pos) const;
     double evaluateQuarrySite(MapPoint pos) const;
@@ -121,11 +143,14 @@ private:
     double evaluateIndustrySite(MapPoint pos, BuildingType type) const;
     double evaluateCatapultSite(MapPoint pos) const;
     double evaluateStorehouseSite(MapPoint pos) const;
-    double evaluateMilitarySite(MapPoint pos, BuildingType type) const;
+    double evaluateMilitarySite(MapPoint pos, BuildingType type, const EconomyState& eco, MilitaryRole role) const;
+    double evaluateMountainExpansionBonus(MapPoint pos, const EconomyState& eco) const;
 
+    void applyMilitarySettingsIfNeeded();
+    void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
     void manageMilitaryAndCoins(unsigned currentGF, const EconomyState& eco);
     void evaluateTacticalAttacks();
-    unsigned countAvailableAttackers(MapPoint dest) const;
+    unsigned countAvailableGenerals(MapPoint dest) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
     double computeRoadConnectionPenalty(MapPoint buildingPos) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
@@ -133,7 +158,9 @@ private:
     bool isFrontlineBuilding(MapPoint pos) const;
     bool isNearCoreEconomy(MapPoint pos, unsigned radius) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
+    void refreshMapCaches() const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
+    const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
 
     std::unordered_map<unsigned, unsigned> geologistCallHistory_;
@@ -142,9 +169,11 @@ private:
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
 
+    bool militarySettingsApplied_ = false;
     bool trainingFortressRefilling_ = false;
     unsigned trainingRefillStartGF_ = 0;
 
     mutable std::vector<MapPoint> candidateCache_;
+    mutable std::vector<MapPoint> unclaimedMountainCache_;
     mutable bool candidateCacheValid_ = false;
 };
