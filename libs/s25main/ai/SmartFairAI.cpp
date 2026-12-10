@@ -9,12 +9,12 @@
 #include "buildings/noBuildingSite.h"
 #include "buildings/nobBaseMilitary.h"
 #include "buildings/nobBaseWarehouse.h"
+#include "buildings/nobHQ.h"
 #include "buildings/nobMilitary.h"
 #include "buildings/nobUsual.h"
 #include "figures/nofActiveSoldier.h"
 #include "figures/nofPassiveSoldier.h"
 #include "gameData/BuildingConsts.h"
-#include "gameData/BuildingProperties.h"
 #include "gameTypes/BuildingQuality.h"
 #include "gameTypes/InventorySetting.h"
 #include "gameTypes/Resource.h"
@@ -44,6 +44,12 @@ unsigned getMilitaryBuildingCapacity(BuildingType bt)
         case BuildingType::Fortress: return 9u;
         default: return 0u;
     }
+}
+
+/// Prueft, ob es sich um ein regulaeres Militaergebaeude handelt
+bool isMilitaryBuildingType(BuildingType bt)
+{
+    return getMilitaryBuildingCapacity(bt) > 0u;
 }
 
 /// Kann ein Gebaeude dieses Typs auf einem Bauplatz mit dieser Qualitaet errichtet werden?
@@ -1543,7 +1549,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type) const
     }
     for(const noBuildingSite* site : aii.getBuildingSites())
     {
-        if(site && BuildingProperties::IsMilitary(site->getBuildingType()) && gwb.calcDistance(pos, site->getPos()) < 5u)
+        if(site && isMilitaryBuildingType(site->getBuildingType()) && gwb.calcDistance(pos, site->getPos()) < 5u)
             return -1.0;
     }
 
@@ -1588,26 +1594,24 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     {
         unsigned totalTroops = 0u;
         unsigned generals = 0u;
-        for(const nofPassiveSoldier* soldier : trainingFort->getTroops())
+        for(const nofPassiveSoldier& soldier : trainingFort->getTroops())
         {
-            if(!soldier)
-                continue;
             ++totalTroops;
-            if(soldier->getRank() >= 4u)
+            if(static_cast<unsigned>(soldier.getRank()) >= 4u)
                 ++generals;
         }
 
         const unsigned cap = getMilitaryBuildingCapacity(trainingFort->getBuildingType());
         if(totalTroops >= cap && generals >= totalTroops)
         {
-            if(!trainingFort->isCoinsDisabled())
+            if(!trainingFort->isGoldDisabled())
                 aii.SetCoinsAllowed(trainingFort, false);
             trainingFortressRefilling_ = true;
             if(trainingRefillStartGF_ == 0u)
                 trainingRefillStartGF_ = currentGF;
         } else if(totalTroops > 0u && generals < totalTroops && (eco.coins >= 1u || eco.goldMines >= 1u))
         {
-            if(trainingFort->isCoinsDisabled())
+            if(trainingFort->isGoldDisabled())
                 aii.SetCoinsAllowed(trainingFort, true);
             trainingFortressRefilling_ = false;
             trainingRefillStartGF_ = 0u;
@@ -1627,9 +1631,9 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             continue;
 
         bool hasUnpromoted = false;
-        for(const nofPassiveSoldier* soldier : mil->getTroops())
+        for(const nofPassiveSoldier& soldier : mil->getTroops())
         {
-            if(soldier && soldier->getRank() < 4u)
+            if(static_cast<unsigned>(soldier.getRank()) < 4u)
             {
                 hasUnpromoted = true;
                 break;
@@ -1641,7 +1645,7 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         const bool allowCoins = !trainingActive && isFrontlineBuilding(pos) && isStronghold && hasUnpromoted
                                 && eco.coins >= 3u;
 
-        if(mil->isCoinsDisabled() == allowCoins)
+        if(mil->isGoldDisabled() == allowCoins)
         {
             aii.SetCoinsAllowed(mil, allowCoins);
             frontRotationCooldown_[key] = currentGF;
@@ -1762,8 +1766,8 @@ double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingTyp
 {
     double penalty = 0.0;
     const BuildingQuality bq = aii.getBuildingQuality(pos);
-    if(bq == BuildingQuality::Castle && BUILDING_SIZE[type] != BuildingSize::Castle
-       && BUILDING_SIZE[type] != BuildingSize::Mine)
+    if(bq == BuildingQuality::Castle && BUILDING_SIZE[type] != BuildingQuality::Castle
+       && BUILDING_SIZE[type] != BuildingQuality::Mine)
     {
         penalty += 12.0;
     }
