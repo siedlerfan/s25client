@@ -33,7 +33,8 @@ private:
         Any,
         TrainingBackland,
         BorderStronghold,
-        MountainExpansion
+        MountainExpansion,
+        AllDirectionExpansion
     };
 
     struct BuildRequest
@@ -92,6 +93,7 @@ private:
         unsigned fortresses = 0;
         unsigned militaryBuildings = 0;
         unsigned activeConstructionSites = 0;
+        unsigned activeMilitaryExpansionSites = 0;
 
         unsigned getTotalMines() const { return coalMines + ironMines + graniteMines + goldMines; }
     };
@@ -111,6 +113,7 @@ private:
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
     bool needsForwardStorehouse() const;
+    bool needsPeriodicExpansion(const EconomyState& eco) const;
 
     unsigned countBacklandFortresses() const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
@@ -121,6 +124,7 @@ private:
 
     void dispatchGeologists(unsigned currentGF);
     void manageMinesAndQuarries(unsigned currentGF);
+    void manageCatapults(const EconomyState& eco);
     void manageStorehouses();
 
     std::vector<const noFlag*> collectMainNetworkFlags() const;
@@ -155,6 +159,7 @@ private:
     double evaluateStorehouseSite(MapPoint pos) const;
     double evaluateMilitarySite(MapPoint pos, BuildingType type, const EconomyState& eco, MilitaryRole role) const;
     double evaluateMountainExpansionBonus(MapPoint pos, const EconomyState& eco) const;
+    double evaluateDirectionalExpansionBonus(MapPoint pos) const;
 
     void applyMilitarySettingsIfNeeded();
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
@@ -182,6 +187,7 @@ private:
     std::unordered_set<unsigned> pausedForesters_;
 
     unsigned currentGF_ = 0u;
+    unsigned lastMilitaryBuildGF_ = 0u;
     bool militarySettingsApplied_ = false;
 
     mutable std::vector<MapPoint> candidateCache_;
