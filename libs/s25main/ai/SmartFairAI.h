@@ -32,6 +32,7 @@ private:
     {
         Any,
         TrainingBackland,
+        TrainingFallback,
         BorderStronghold,
         MountainExpansion,
         AllDirectionExpansion
@@ -110,6 +111,8 @@ private:
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
                                  MilitaryRole role = MilitaryRole::Any) const;
     void planNextBuilding(const EconomyState& eco);
+    bool isGoldDiscovered() const;
+    bool shouldPauseForestersForGoldInfra(unsigned currentGF);
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
     bool needsForwardStorehouse() const;
@@ -186,6 +189,7 @@ private:
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
 
+    std::optional<unsigned> goldForesterPauseStartGF_;
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
     bool militarySettingsApplied_ = false;
