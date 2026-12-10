@@ -13,8 +13,10 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+class noFlag;
 class nobMilitary;
 
 class SmartFairAI : public AIPlayer
@@ -56,6 +58,7 @@ private:
         unsigned hqPrivates = 0;
         unsigned hqNonGenerals = 0;
         unsigned hqGenerals = 0;
+        std::array<unsigned, 5> hqByRank = {0u, 0u, 0u, 0u, 0u};
 
         bool toolShortage = false;
 
@@ -112,6 +115,7 @@ private:
     unsigned countBacklandFortresses() const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
     bool needsBorderFortress() const;
+    bool needsBorderWatchtower() const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
     const nobMilitary* findTrainingFortress() const;
 
@@ -119,16 +123,22 @@ private:
     void manageMinesAndQuarries(unsigned currentGF);
     void manageStorehouses();
 
+    std::vector<const noFlag*> collectMainNetworkFlags() const;
+    bool connectFlagComponentToNetwork(const std::vector<const noFlag*>& islandFlags,
+                                       const std::vector<const noFlag*>& mainFlags, unsigned maxLength,
+                                       bool strictFarmCheck);
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
     bool hasAdjacentFlag(MapPoint pos) const;
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
     bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos,
                                const std::vector<Direction>& route) const;
+    bool routePassesThrough(MapPoint startFlagPos, const std::vector<Direction>& route, MapPoint forbidden) const;
     bool canSafelyPlaceSplitFlag(MapPoint pos) const;
     bool connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback = false);
     std::optional<RoadPathResult>
-    findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck) const;
+    findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck,
+                              MapPoint forbiddenPoint = MapPoint::invalid()) const;
 
     double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco,
                              MilitaryRole role = MilitaryRole::Any) const;
@@ -167,11 +177,12 @@ private:
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> blockedSiteCooldown_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
+    std::unordered_set<unsigned> pausedForesters_;
 
+    unsigned currentGF_ = 0u;
     bool militarySettingsApplied_ = false;
-    bool trainingFortressRefilling_ = false;
-    unsigned trainingRefillStartGF_ = 0;
 
     mutable std::vector<MapPoint> candidateCache_;
     mutable std::vector<MapPoint> unclaimedMountainCache_;
