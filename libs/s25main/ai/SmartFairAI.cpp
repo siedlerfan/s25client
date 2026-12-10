@@ -67,17 +67,28 @@ bool isMilitaryBuildingType(BuildingType bt)
     return getMilitaryBuildingCapacity(bt) > 0u;
 }
 
-/// Typabhaengiger Mindestabstand zwischen zwei Militaergebaeuden (an der Front dichtere Burgen-Linien erlaubt)
-unsigned getMinMilitarySpacing(BuildingType newType, BuildingType existingType, bool frontline)
+/// Absoluter harter Mindestabstand zwischen zwei Militaergebaeuden (verhindert Klumpen, blockiert aber keine Engpaesse)
+unsigned getHardMinMilitarySpacing(BuildingType newType, BuildingType existingType, bool frontline)
+{
+    if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
+        return frontline ? 6u : 7u;
+    if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
+       || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
+       || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
+        return 6u;
+    return 3u;
+}
+
+/// Gewuenschter Idealabstand zwischen zwei Militaergebaeuden (darunter greift ein weicher Punktabzug)
+unsigned getIdealMilitarySpacing(BuildingType newType, BuildingType existingType, bool frontline)
 {
     if(frontline)
     {
         if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
             return 9u;
         if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
-           || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress))
-            return 8u;
-        if(newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower)
+           || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
+           || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
             return 8u;
         if(newType == BuildingType::Fortress || existingType == BuildingType::Fortress
            || newType == BuildingType::Watchtower || existingType == BuildingType::Watchtower)
@@ -86,12 +97,11 @@ unsigned getMinMilitarySpacing(BuildingType newType, BuildingType existingType, 
     }
 
     if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
-        return 14u;
+        return 12u;
     if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
-       || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress))
-        return 11u;
-    if(newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower)
-        return 10u;
+       || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
+       || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
+        return 9u;
     return 6u;
 }
 
@@ -416,7 +426,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Stufe 2: Frueher Gold-Fokus, Ausbildungsburg, Front-Burgen & Front-Katapulte
+    // Stufe 2: Frueher Gold-Fokus (Goldmine -> Muenzpraegerei -> Ausbildungsburg), Front-Burgen & Front-Katapulte
     const bool goldDiscovered = isGoldDiscovered();
     const bool goldInfraPending =
       goldDiscovered && (aii.getBuildings(BuildingType::Mint).empty() || findTrainingFortress() == nullptr);
@@ -424,7 +434,11 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.getTotalMines() < MAX_TOTAL_MINES && eco.goldMines < 1 && canPlace(BuildingType::GoldMine))
         return BuildRequest{BuildingType::GoldMine};
 
-    // Ausbildungsburg sofort bei Goldfund (komplett unabhaengig von Militaer-Abstaenden; auf kleinen Karten Fallback)
+    // Muenzpraegerei bei Goldentdeckung direkt vor der Ausbildungsburg bauen
+    if(goldDiscovered && eco.mints < 1 && canPlace(BuildingType::Mint))
+        return BuildRequest{BuildingType::Mint};
+
+    // Ausbildungsburg direkt nach der Muenzpraegerei (unabhaengig von Militaer-Abstaenden; auf kleinen Karten Fallback)
     if(goldDiscovered && countBacklandFortresses() == 0u)
     {
         const bool canPlaceBackland = hasValidBacklandFortressSite(eco);
@@ -447,9 +461,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                 return std::nullopt;
         }
     }
-
-    if(eco.mints < 1 && (eco.goldMines >= 1 || eco.gold >= 1) && canPlace(BuildingType::Mint))
-        return BuildRequest{BuildingType::Mint};
 
     // Grenz-Burgen bei Feindsichtung konsequent und frueh hochziehen (Wachturm nur als Not-Fallback)
     if(eco.boards >= 6 && eco.stones >= 8 && needsBorderFortress()
@@ -2392,7 +2403,7 @@ double SmartFairAI::evaluateDirectionalExpansionBonus(MapPoint pos) const
     if(myCount == minCount + 1u)
         return 10.0;
 
-    return -12.0 * static_cast<double>(myCount - minCount);
+    return std::max(-24.0, -12.0 * static_cast<double>(myCount - minCount));
 }
 
 double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const EconomyState& eco,
@@ -2429,23 +2440,32 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     if(!frontline && borderVal <= 0)
         return -1.0;
 
-    // Typabhaengige Abstandsregeln (an der Front dichtere Burgen-Verteidigung erlaubt)
+    // Zweistufige Abstandsregeln: hartes Minimum (Engpass-tauglich) + weicher Abzug unterhalb des Idealabstands
+    unsigned maxIdealDeficit = 0u;
+    auto checkSpacing = [&](MapPoint otherPos, BuildingType otherType) -> bool {
+        const unsigned dist = gwb.calcDistance(pos, otherPos);
+        const unsigned hardMin = getHardMinMilitarySpacing(type, otherType, frontline);
+        if(dist < hardMin)
+            return false;
+        const unsigned idealMin = getIdealMilitarySpacing(type, otherType, frontline);
+        if(dist < idealMin)
+            maxIdealDeficit = std::max(maxIdealDeficit, idealMin - dist);
+        return true;
+    };
+
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
-        if(!mil)
-            continue;
-        const unsigned minDist = getMinMilitarySpacing(type, mil->getBuildingType(), frontline);
-        if(gwb.calcDistance(pos, mil->getPos()) < minDist)
+        if(mil && !checkSpacing(mil->getPos(), mil->getBuildingType()))
             return -1.0;
     }
     for(const noBuildingSite* site : aii.getBuildingSites())
     {
-        if(!site || !isMilitaryBuildingType(site->getBuildingType()))
-            continue;
-        const unsigned minDist = getMinMilitarySpacing(type, site->getBuildingType(), frontline);
-        if(gwb.calcDistance(pos, site->getPos()) < minDist)
+        if(site && isMilitaryBuildingType(site->getBuildingType())
+           && !checkSpacing(site->getPos(), site->getBuildingType()))
             return -1.0;
     }
+
+    const double spacingPenalty = static_cast<double>(maxIdealDeficit) * 18.0;
 
     // Grenz-Festung gezielt an ungesicherten Frontabschnitten & gegenueber sichtbaren Feinden platzieren
     if(role == MilitaryRole::BorderStronghold)
@@ -2500,7 +2520,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
         if(!coversUncoveredFront)
             return -1.0;
 
-        double score = static_cast<double>(std::max(0, borderVal)) * 0.6 + 50.0;
+        double score = static_cast<double>(std::max(0, borderVal)) * 0.6 + 50.0 - spacingPenalty;
         if(type == BuildingType::Fortress)
             score += 60.0;
         else if(type == BuildingType::Watchtower)
@@ -2518,12 +2538,17 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     if(role == MilitaryRole::MountainExpansion && mountainBonus <= 5.0)
         return -1.0;
 
+    // Bei engem Abstand (unterhalb Idealabstand) nur bauen, wenn nennenswertes Neuland oder Bergzugang erschlossen wird
+    if(maxIdealDeficit > 0u && borderVal < 15 && mountainBonus <= 10.0)
+        return -1.0;
+
     const double directionalBonus =
       (role == MilitaryRole::AllDirectionExpansion || role == MilitaryRole::Any)
         ? evaluateDirectionalExpansionBonus(pos)
         : 0.0;
 
-    double score = static_cast<double>(std::max(0, borderVal)) * 0.95 + 15.0 + mountainBonus + directionalBonus;
+    double score =
+      static_cast<double>(std::max(0, borderVal)) * 0.95 + 100.0 + mountainBonus + directionalBonus - spacingPenalty;
 
     if(type == BuildingType::Fortress)
     {
