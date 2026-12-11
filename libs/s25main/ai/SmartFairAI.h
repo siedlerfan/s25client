@@ -111,22 +111,33 @@ private:
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
                                  MilitaryRole role = MilitaryRole::Any) const;
     void planNextBuilding(const EconomyState& eco);
+
     bool isGoldDiscovered() const;
+    bool hasMintOrSite() const;
+    bool hasDedicatedTrainingFortressOrSite() const;
+    bool isBacklandBeingClearedForFortress() const;
+    bool canUseFallbackTrainingFortress(const EconomyState& eco) const;
     bool shouldPauseForestersForGoldInfra() const;
+
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
     bool needsForwardStorehouse() const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
-    unsigned getDesiredMaxCatapults() const;
-    bool needsCatapultBuild(const EconomyState& eco) const;
+
+    unsigned getMaxCatapults() const;
+    bool isCatapultDue(const EconomyState& eco) const;
+    bool hasHighPriorityCatapultSite(const EconomyState& eco) const;
+    bool hasUrgentUnfortifiedFrontline() const;
 
     unsigned countBacklandFortresses() const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
-    bool hasTrainingFortressSiteInProgress() const;
     bool needsBorderFortress() const;
     bool needsBorderWatchtower() const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
-    void updateTrainingFortress(const EconomyState& eco);
+
+    const nobMilitary* findMilitaryFortressAt(MapPoint pos) const;
+    bool hasFortressSiteAt(MapPoint pos) const;
+    void updateTrainingFortress();
     const nobMilitary* findTrainingFortress() const;
 
     void dispatchGeologists(unsigned currentGF);
@@ -168,21 +179,24 @@ private:
     double evaluateMountainExpansionBonus(MapPoint pos, const EconomyState& eco) const;
     double evaluateDirectionalExpansionBonus(MapPoint pos) const;
 
-    void applyMilitarySettingsIfNeeded();
-    void enforceExclusiveCoinPolicy();
+    void applyMilitarySettingsIfNeeded(unsigned currentGF);
+    void enforceGoldPolicy(unsigned currentGF);
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
     void manageMilitaryAndCoins(unsigned currentGF, const EconomyState& eco);
     void evaluateTacticalAttacks();
     unsigned countAvailableGenerals(MapPoint dest) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
+
     double computeRoadConnectionPenalty(MapPoint buildingPos) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     bool isFrontlineBuilding(MapPoint pos) const;
-    bool isNearFrontlineMilitary(MapPoint pos, unsigned radius) const;
-    unsigned distanceToEnemyBorder(MapPoint pos) const;
     bool isNearCoreEconomy(MapPoint pos, unsigned radius) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
+    unsigned minDistanceToOwnCatapult(MapPoint pos) const;
+    unsigned distanceToNearestOwnFrontline(MapPoint pos) const;
+    unsigned distanceToNearestEnemyBorder(MapPoint pos, unsigned maxRadius) const;
+
     void refreshMapCaches() const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
@@ -195,24 +209,27 @@ private:
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> blockedSiteCooldown_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
+    std::unordered_map<unsigned, unsigned> coinCmdCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
 
     std::optional<MapPoint> trainingFortPos_;
-    std::optional<MapPoint> plannedTrainingFortPos_;
+    bool trainingFortIsFallback_ = false;
+    unsigned trainingFortPinnedGF_ = 0u;
 
     unsigned currentGF_ = 0u;
-    unsigned nwfCount_ = 0u;
-    unsigned lastConnectGF_ = 0u;
-    unsigned lastBuildGF_ = 0u;
-    unsigned lastStorehouseGF_ = 0u;
-    unsigned lastRoadOptimizeGF_ = 0u;
-    unsigned lastMineManageGF_ = 0u;
-    unsigned lastMilitaryManageGF_ = 0u;
-    unsigned lastAttackEvalGF_ = 0u;
-    unsigned lastGeologistGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
     unsigned lastCatapultBuildGF_ = 0u;
-    unsigned lastTrainingRotationGF_ = 0u;
+    unsigned lastMilitarySettingsGF_ = 0u;
+    bool militarySettingsApplied_ = false;
+
+    unsigned nextConnectGF_ = 0u;
+    unsigned nextPlanGF_ = 0u;
+    unsigned nextStorehouseGF_ = 0u;
+    unsigned nextRoadOptGF_ = 0u;
+    unsigned nextMineManageGF_ = 0u;
+    unsigned nextMilitaryManageGF_ = 0u;
+    unsigned nextAttackGF_ = 0u;
+    unsigned nextGeologistGF_ = 0u;
 
     mutable std::vector<MapPoint> candidateCache_;
     mutable std::vector<MapPoint> unclaimedMountainCache_;
