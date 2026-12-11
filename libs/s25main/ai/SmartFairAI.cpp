@@ -43,6 +43,7 @@ constexpr unsigned EXPANSION_INTERVAL_LATE_GF = 750u;
 constexpr unsigned BLOCKED_SITE_COOLDOWN_GF = 2500u;
 constexpr unsigned COIN_CMD_COOLDOWN_GF = 25u;
 constexpr unsigned TRAINING_PIN_GRACE_GF = 60u;
+constexpr unsigned TRAINING_ROTATION_HOLD_GF = 250u;
 constexpr unsigned MILITARY_SETTINGS_REAPPLY_GF = 600u;
 
 constexpr BuildingType USUAL_BUILDING_TYPES[] = {
@@ -76,11 +77,13 @@ bool isMilitaryBuildingType(BuildingType bt)
 unsigned getHardMinMilitarySpacing(BuildingType newType, BuildingType existingType, bool frontline)
 {
     if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
-        return frontline ? 6u : 7u;
+        return frontline ? 5u : 7u;
     if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
        || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
        || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
-        return 6u;
+        return frontline ? 5u : 6u;
+    if(frontline && (newType == BuildingType::Fortress || existingType == BuildingType::Fortress))
+        return 2u;
     return 3u;
 }
 
@@ -90,11 +93,11 @@ unsigned getIdealMilitarySpacing(BuildingType newType, BuildingType existingType
     if(frontline)
     {
         if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
-            return 9u;
+            return 8u;
         if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
            || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
            || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
-            return 8u;
+            return 7u;
         if(newType == BuildingType::Fortress || existingType == BuildingType::Fortress
            || newType == BuildingType::Watchtower || existingType == BuildingType::Watchtower)
             return 4u;
@@ -280,9 +283,10 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     eco.iron = inv.goods[GoodType::Iron];
     eco.gold = inv.goods[GoodType::Gold];
     eco.coins = inv.goods[GoodType::Coins];
+    eco.beer = inv.goods[GoodType::Beer];
     eco.foodTotal = inv.goods[GoodType::Bread] + inv.goods[GoodType::Fish] + inv.goods[GoodType::Meat];
 
-    // Echte freie Soldaten direkt ueber alle Lagerhaeuser/HQ summieren (keine laufenden/kaempfenden Soldaten)
+    // Echte freie Soldaten sowie Waffen direkt ueber alle Lagerhaeuser/HQ summieren
     constexpr std::array<Job, 5> soldierJobs = {
       Job::Private, Job::PrivateFirstClass, Job::Sergeant, Job::Officer, Job::General};
 
@@ -294,13 +298,11 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
         for(unsigned r = 0u; r < 5u; ++r)
             eco.hqByRank[r] += wh->getNumRealFigures(soldierJobs[r]);
 
-        if(wh->getBuildingType() == BuildingType::Headquarters)
-        {
-            eco.hqSwords = wh->getNumRealWares(GoodType::Sword);
-            eco.hqShields = wh->getNumRealWares(GoodType::ShieldRomans) + wh->getNumRealWares(GoodType::ShieldVikings)
-                            + wh->getNumRealWares(GoodType::ShieldAfricans)
-                            + wh->getNumRealWares(GoodType::ShieldJapanese);
-        }
+        eco.hqSwords += wh->getNumRealWares(GoodType::Sword);
+        eco.hqShields += wh->getNumRealWares(GoodType::ShieldRomans) + wh->getNumRealWares(GoodType::ShieldVikings)
+                         + wh->getNumRealWares(GoodType::ShieldAfricans)
+                         + wh->getNumRealWares(GoodType::ShieldJapanese);
+    }
     }
 
     eco.hqPrivates = eco.hqByRank[0];
@@ -481,33 +483,33 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                                     canPlaceBackland ? MilitaryRole::TrainingBackland : MilitaryRole::TrainingFallback};
             }
 
-            // Baustoffe fuer die Ausbildungsburg ansparen, sofern Holz- und Steinproduktion laufen
-            const bool canProduceBoards = (eco.boards >= 4u) || (eco.woodcutters >= 1u && eco.sawmills >= 1u);
-            const bool canProduceStones = (eco.stones >= 6u) || (eco.quarries >= 1u || eco.graniteMines >= 1u);
-            if(canProduceBoards && canProduceStones)
-                return std::nullopt;
-        }
-    }
+    // Akute erste Front-Sicherung: ungeschuetzte Frontabschnitte immer zuerst mit einer Burg absichern
+    const bool canProduceBoards = (eco.boards >= 4u) || (eco.woodcutters >= 1u && eco.sawmills >= 1u);
+    const bool canProduceStones = (eco.stones >= 7u) || (eco.quarries >= 1u || eco.graniteMines >= 1u);
 
-    // Akute erste Front-Sicherung (falls eine Front komplett ohne Burg/Wachturm dasteht)
-    const bool urgentUnfortifiedFront = hasUrgentUnfortifiedFrontline();
-    if(urgentUnfortifiedFront && eco.boards >= 6 && eco.stones >= 8
-       && hasValidBorderStrongholdSite(BuildingType::Fortress, eco))
+    if(hasUrgentUnfortifiedFrontline() && hasValidBorderStrongholdSite(BuildingType::Fortress, eco))
     {
-        return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
+        if(eco.boards >= 4u && eco.stones >= 7u)
+            return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
+        if(canProduceBoards && canProduceStones)
+            return std::nullopt;
     }
 
     // Regelmaessiger Katapult-Bau-Takt (hat Vorrang vor weiteren normalen Expansionen/Tuermen)
     if(isCatapultDue(eco) && canPlace(BuildingType::Catapult))
         return BuildRequest{BuildingType::Catapult};
 
-    // Grenz-Burgen bei Feindsichtung konsequent und frueh hochziehen (Wachturm nur als Not-Fallback)
-    if(eco.boards >= 6 && eco.stones >= 8 && needsBorderFortress()
-       && hasValidBorderStrongholdSite(BuildingType::Fortress, eco))
+    // Grenz-Burgen bei Feindsichtung konsequent ausbauen (Wachturm nur, wenn kein Burg-Bauplatz existiert)
+    const bool canBuildBorderFortress =
+      needsBorderFortress() && hasValidBorderStrongholdSite(BuildingType::Fortress, eco);
+    if(canBuildBorderFortress)
     {
-        return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
+        if(eco.boards >= 4u && eco.stones >= 7u)
+            return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
+        if(eco.boards >= 3u && eco.stones >= 4u && canProduceBoards && canProduceStones)
+            return std::nullopt;
     }
-    if(eco.boards >= 4 && eco.stones >= 6 && needsBorderWatchtower()
+    if(!canBuildBorderFortress && eco.boards >= 4u && eco.stones >= 6u && needsBorderWatchtower()
        && hasValidBorderStrongholdSite(BuildingType::Watchtower, eco))
     {
         return BuildRequest{BuildingType::Watchtower, MilitaryRole::BorderStronghold};
@@ -568,10 +570,14 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.armories < eco.ironMines && eco.ironSmelters >= 1 && canPlace(BuildingType::Armory))
         return BuildRequest{BuildingType::Armory};
 
-    // Brauerei + Brunnen genau einmal bauen, sobald im HQ >= 1 Schwert und >= 1 Schild liegen
-    if(eco.hqSwords >= 1 && eco.hqShields >= 1 && eco.breweries < 1)
+    // Brauerei proaktiv bauen, sobald eine Waffenschmiede steht, Waffen warten oder das Start-Bier knapp wird
+    const bool wantsBrewery =
+      (eco.armories >= 1u) || (eco.hqSwords >= 1u && eco.hqShields >= 1u) || (eco.farms >= 1u && eco.beer <= 6u);
+    if(wantsBrewery && eco.breweries < 1u)
     {
-        if(eco.wells < eco.bakeries + 1 && canPlace(BuildingType::Well))
+        if(eco.farms < 1u && canPlace(BuildingType::Farm))
+            return BuildRequest{BuildingType::Farm};
+        if(eco.wells < eco.bakeries + 1u && canPlace(BuildingType::Well))
             return BuildRequest{BuildingType::Well};
         if(canPlace(BuildingType::Brewery))
             return BuildRequest{BuildingType::Brewery};
@@ -717,8 +723,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 {
     unsigned maxParallelSites = (eco.boards > 15 && eco.stones > 12) ? 4u : 2u;
     if(maxParallelSites < 3u
-       && ((eco.boards >= 8 && eco.stones >= 10 && needsBorderFortress())
-           || (eco.boards >= 6 && needsPeriodicExpansion(eco))
+       && ((eco.boards >= 4u && eco.stones >= 7u && needsBorderFortress())
+           || (eco.boards >= 6u && needsPeriodicExpansion(eco))
            || isCatapultDue(eco)))
     {
         maxParallelSites = 3u;
@@ -818,6 +824,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
             trainingFortPos_ = bestSpot;
             trainingFortIsFallback_ = (targetRole == MilitaryRole::TrainingFallback);
             trainingFortPinnedGF_ = currentGF_;
+            trainingHeldGeneralLimit_ = 9u;
+            trainingRotationHoldUntilGF_ = 0u;
         }
     }
 }
@@ -1041,39 +1049,25 @@ bool SmartFairAI::hasUrgentUnfortifiedFrontline() const
         if(!mil || !isFrontlineBuilding(mil->getPos()))
             continue;
 
-        const MapPoint pos = mil->getPos();
-        bool hasStrongholdNearby = false;
-        for(const nobMilitary* other : aii.getMilitaryBuildings())
-        {
-            if(!other)
-                continue;
-            const BuildingType bt = other->getBuildingType();
-            if((bt == BuildingType::Fortress || bt == BuildingType::Watchtower)
-               && gwb.calcDistance(pos, other->getPos()) <= 12u)
-            {
-                hasStrongholdNearby = true;
-                break;
-            }
-        }
-        if(hasStrongholdNearby)
-            continue;
-
-        for(const noBuildingSite* site : aii.getBuildingSites())
-        {
-            if(!site)
-                continue;
-            const BuildingType bt = site->getBuildingType();
-            if((bt == BuildingType::Fortress || bt == BuildingType::Watchtower)
-               && gwb.calcDistance(pos, site->getPos()) <= 12u)
-            {
-                hasStrongholdNearby = true;
-                break;
-            }
-        }
-
-        if(!hasStrongholdNearby)
+        if(countOwnFrontFortressesNear(mil->getPos(), 14u) == 0u)
             return true;
     }
+
+    for(const MapPoint ePt : getEnemyBorderPoints())
+    {
+        bool ownNearBorder = false;
+        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        {
+            if(mil && gwb.calcDistance(ePt, mil->getPos()) <= 15u)
+            {
+                ownNearBorder = true;
+                break;
+            }
+        }
+        if(ownNearBorder && countOwnFrontFortressesNear(ePt, 15u) == 0u)
+            return true;
+    }
+
     return false;
 }
 
@@ -1096,6 +1090,30 @@ unsigned SmartFairAI::countBacklandFortresses() const
     return count;
 }
 
+unsigned SmartFairAI::countOwnFrontFortressesNear(MapPoint center, unsigned radius) const
+{
+    unsigned count = 0u;
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || mil->isBeingCaptured() || mil->getBuildingType() != BuildingType::Fortress)
+            continue;
+        if(trainingFortPos_.has_value() && mil->getPos() == *trainingFortPos_)
+            continue;
+        if(gwb.calcDistance(center, mil->getPos()) <= radius)
+            ++count;
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site || site->getBuildingType() != BuildingType::Fortress)
+            continue;
+        if(trainingFortPos_.has_value() && site->getPos() == *trainingFortPos_)
+            continue;
+        if(gwb.calcDistance(center, site->getPos()) <= radius)
+            ++count;
+    }
+    return count;
+}
+
 bool SmartFairAI::hasValidBacklandFortressSite(const EconomyState& eco) const
 {
     return hasValidSiteForBuilding(BuildingType::Fortress, eco, MilitaryRole::TrainingBackland);
@@ -1103,24 +1121,7 @@ bool SmartFairAI::hasValidBacklandFortressSite(const EconomyState& eco) const
 
 bool SmartFairAI::needsBorderFortress() const
 {
-    auto countOwnFortressesNear = [&](MapPoint center, unsigned radius) {
-        unsigned count = 0u;
-        for(const nobMilitary* mil : aii.getMilitaryBuildings())
-        {
-            if(mil && mil->getBuildingType() == BuildingType::Fortress
-               && gwb.calcDistance(center, mil->getPos()) <= radius)
-                ++count;
-        }
-        for(const noBuildingSite* site : aii.getBuildingSites())
-        {
-            if(site && site->getBuildingType() == BuildingType::Fortress
-               && gwb.calcDistance(center, site->getPos()) <= radius)
-                ++count;
-        }
-        return count;
-    };
-
-    // 1. Jedes eigene Front-Militaergebaeude braucht mindestens eine eigene Burg im 10-Felder-Umkreis
+    // 1. Jedes eigene Front-Militaergebaeude braucht mindestens eine eigene Front-Burg im 12-Felder-Umkreis
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil)
@@ -1129,11 +1130,11 @@ bool SmartFairAI::needsBorderFortress() const
         if(!isFrontlineBuilding(pos))
             continue;
 
-        if(countOwnFortressesNear(pos, 10u) == 0u)
+        if(countOwnFrontFortressesNear(pos, 12u) == 0u)
             return true;
     }
 
-    // 2. Bei Feindsichtung: pro sichtbarem Feindabschnitt mindestens 2 eigene Burgen im 18-Felder-Umkreis anstreben
+    // 2. Bei Feindsichtung: pro sichtbarem/aufgeklaertem Feindabschnitt mindestens 2 Front-Burgen im 20-Felder-Umkreis
     for(const nobMilitary* enemy : findVisibleEnemyMilitaryBuildings())
     {
         if(!enemy)
@@ -1143,13 +1144,29 @@ bool SmartFairAI::needsBorderFortress() const
         bool ownFrontNearby = false;
         for(const nobMilitary* mil : aii.getMilitaryBuildings())
         {
-            if(mil && gwb.calcDistance(ePos, mil->getPos()) <= 22u)
+            if(mil && gwb.calcDistance(ePos, mil->getPos()) <= 24u)
             {
                 ownFrontNearby = true;
                 break;
             }
         }
-        if(ownFrontNearby && countOwnFortressesNear(ePos, 18u) < 2u)
+        if(ownFrontNearby && countOwnFrontFortressesNear(ePos, 20u) < 2u)
+            return true;
+    }
+
+    // 3. Grenzkontakt ohne sichtbares Feindgebaeude: auch dort mindestens eine Front-Burg errichten
+    for(const MapPoint ePt : getEnemyBorderPoints())
+    {
+        bool ownNearBorder = false;
+        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        {
+            if(mil && gwb.calcDistance(ePt, mil->getPos()) <= 15u)
+            {
+                ownNearBorder = true;
+                break;
+            }
+        }
+        if(ownNearBorder && countOwnFrontFortressesNear(ePt, 15u) == 0u)
             return true;
     }
 
@@ -1245,6 +1262,8 @@ void SmartFairAI::updateTrainingFortress()
         {
             trainingFortPos_.reset();
             trainingFortIsFallback_ = false;
+            trainingHeldGeneralLimit_ = 9u;
+            trainingRotationHoldUntilGF_ = 0u;
         }
     }
 
@@ -1272,6 +1291,8 @@ void SmartFairAI::updateTrainingFortress()
             trainingFortPos_ = bestBackland->getPos();
             trainingFortIsFallback_ = false;
             trainingFortPinnedGF_ = currentGF_;
+            trainingHeldGeneralLimit_ = 9u;
+            trainingRotationHoldUntilGF_ = 0u;
         }
         return;
     }
@@ -2809,23 +2830,6 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     // Grenz-Festung gezielt an ungesicherten Frontabschnitten & gegenueber sichtbaren Feinden platzieren
     if(role == MilitaryRole::BorderStronghold)
     {
-        auto countOwnFortressesNear = [&](MapPoint center, unsigned radius) {
-            unsigned count = 0u;
-            for(const nobMilitary* mil : aii.getMilitaryBuildings())
-            {
-                if(mil && mil->getBuildingType() == BuildingType::Fortress
-                   && gwb.calcDistance(center, mil->getPos()) <= radius)
-                    ++count;
-            }
-            for(const noBuildingSite* site : aii.getBuildingSites())
-            {
-                if(site && site->getBuildingType() == BuildingType::Fortress
-                   && gwb.calcDistance(center, site->getPos()) <= radius)
-                    ++count;
-            }
-            return count;
-        };
-
         const std::vector<const nobMilitary*> enemies = findVisibleEnemyMilitaryBuildings();
         unsigned minEnemyDist = std::numeric_limits<unsigned>::max();
         unsigned minUncoveredEnemyDist = std::numeric_limits<unsigned>::max();
@@ -2837,18 +2841,20 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
             const unsigned d = gwb.calcDistance(pos, enemy->getPos());
             if(d < minEnemyDist)
                 minEnemyDist = d;
-            if(d <= 20u && countOwnFortressesNear(enemy->getPos(), 18u) < 2u && d < minUncoveredEnemyDist)
+            if(d <= 22u && countOwnFrontFortressesNear(enemy->getPos(), 20u) < 2u && d < minUncoveredEnemyDist)
                 minUncoveredEnemyDist = d;
         }
 
-        bool coversUncoveredFront = (minUncoveredEnemyDist <= 20u);
+        const unsigned enemyBorderDist = distanceToNearestEnemyBorder(pos, 15u);
+        bool coversUncoveredFront = (minUncoveredEnemyDist <= 22u);
+
         if(!coversUncoveredFront)
         {
             for(const nobMilitary* mil : aii.getMilitaryBuildings())
             {
                 if(!mil || !isFrontlineBuilding(mil->getPos()))
                     continue;
-                if(gwb.calcDistance(pos, mil->getPos()) <= 12u && countOwnFortressesNear(mil->getPos(), 10u) == 0u)
+                if(gwb.calcDistance(pos, mil->getPos()) <= 14u && countOwnFrontFortressesNear(mil->getPos(), 12u) == 0u)
                 {
                     coversUncoveredFront = true;
                     break;
@@ -2856,19 +2862,24 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
             }
         }
 
+        if(!coversUncoveredFront && enemyBorderDist <= 15u && countOwnFrontFortressesNear(pos, 15u) == 0u)
+            coversUncoveredFront = true;
+
         if(!coversUncoveredFront)
             return -1.0;
 
-        double score = static_cast<double>(std::max(0, borderVal)) * 0.6 + 50.0 - spacingPenalty;
+        double score = static_cast<double>(std::max(0, borderVal)) * 0.6 + 65.0 - spacingPenalty;
         if(type == BuildingType::Fortress)
-            score += 60.0;
+            score += 70.0;
         else if(type == BuildingType::Watchtower)
             score += 30.0;
 
-        if(minUncoveredEnemyDist <= 20u)
-            score += static_cast<double>(22u - minUncoveredEnemyDist) * 3.0;
-        if(minEnemyDist <= 22u)
-            score += static_cast<double>(24u - minEnemyDist) * 1.5;
+        if(minUncoveredEnemyDist <= 22u)
+            score += static_cast<double>(24u - minUncoveredEnemyDist) * 3.0;
+        if(minEnemyDist <= 24u)
+            score += static_cast<double>(26u - minEnemyDist) * 1.5;
+        if(enemyBorderDist <= 15u)
+            score += static_cast<double>(16u - enemyBorderDist) * 2.5;
 
         return score;
     }
@@ -2996,8 +3007,8 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     std::array<unsigned, 5> freeByRank = eco.hqByRank;
 
     // ------------------------------------------------------------------------
-    // A) Ausbildungsburg: dauerhaft maximal voll halten & fertige Generaele
-    //    nur 1:1 fuer echte wartende Nicht-Generaele aus den Lagern ausrotieren
+    // A) Ausbildungsburg: dauerhaft maximal voll halten & moeglichst viele
+    //    Generaele gleichzeitig gegen echte wartende Nicht-Generaele tauschen
     // ------------------------------------------------------------------------
     if(trainingFort && !trainingFort->isNewBuilt() && !trainingFort->isBeingCaptured())
     {
@@ -3014,35 +3025,36 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         const unsigned currentTotal = currentNonGenerals + currentGenerals;
         const unsigned realHqNonGenerals = eco.hqNonGenerals;
         const unsigned minDefenseGenerals = isFrontlineBuilding(trainingFort->getPos()) ? std::min(3u, cap) : 0u;
+        const bool holdActive = (currentGF < trainingRotationHoldUntilGF_);
 
-        if(realHqNonGenerals == 0u)
+        if(realHqNonGenerals > 0u)
         {
-            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, cap});
-        } else
-        {
-            const unsigned openSlots = (cap > currentTotal) ? (cap - currentTotal) : 0u;
-            unsigned keepGenerals = cap;
+            // Alle Generaele freigeben, die direkt durch echte Nicht-Generaele in den Lagern ersetzt werden koennen
+            const unsigned byCapacityKeep =
+              (cap > currentNonGenerals + realHqNonGenerals) ? (cap - currentNonGenerals - realHqNonGenerals) : 0u;
+            unsigned keepGenerals = byCapacityKeep;
 
-            if(realHqNonGenerals <= openSlots)
+            if(holdActive)
             {
-                keepGenerals = (cap > currentNonGenerals + realHqNonGenerals)
-                                 ? (cap - currentNonGenerals - realHqNonGenerals)
-                                 : 0u;
-                keepGenerals = std::max(keepGenerals, currentGenerals);
-            } else if(openSlots < 2u)
-            {
-                const unsigned extraVacate = std::min(2u - openSlots, realHqNonGenerals - openSlots);
-                keepGenerals = (currentGenerals > extraVacate) ? (currentGenerals - extraVacate) : 0u;
-            } else
-            {
-                keepGenerals = currentGenerals;
+                // Waehrend bereits Rekruten auf dem Weg sind, bestehendes Limit nicht voreilig anheben
+                // und fuer neu verfuegbare Lager-Rekruten zusaetzliche Generaele freigeben
+                const unsigned additionalVacateKeep =
+                  (currentGenerals > realHqNonGenerals) ? (currentGenerals - realHqNonGenerals) : 0u;
+                keepGenerals = std::min(trainingHeldGeneralLimit_, additionalVacateKeep);
             }
 
             keepGenerals = std::clamp(keepGenerals, minDefenseGenerals, cap);
             setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, keepGenerals});
 
-            // Rekruten/Ausbildungssoldaten, die fuer die Ausbildungsburg vorgesehen sind, fuer uebrige Gebaeude
+            if(keepGenerals < currentGenerals || holdActive)
+            {
+                trainingHeldGeneralLimit_ = keepGenerals;
+                trainingRotationHoldUntilGF_ = currentGF + TRAINING_ROTATION_HOLD_GF;
+            }
+
+            // Rekruten/Ausbildungssoldaten fuer die Ausbildungsburg reservieren, damit uebrige Gebaeude sie
             // nicht doppelt verplanen
+            const unsigned openSlots = (cap > currentTotal) ? (cap - currentTotal) : 0u;
             const unsigned vacated = (currentGenerals > keepGenerals) ? (currentGenerals - keepGenerals) : 0u;
             unsigned reserveForTraining = std::min(realHqNonGenerals, openSlots + vacated);
             for(unsigned r = 0u; r < 4u && reserveForTraining > 0u; ++r)
@@ -3051,6 +3063,17 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
                 freeByRank[r] -= used;
                 reserveForTraining -= used;
             }
+        } else if(holdActive && currentTotal < cap)
+        {
+            // Waehrend des Anmarsches der Rekruten das General-Limit halten, damit Generaele nicht sofort umkehren
+            const unsigned keepGenerals = std::clamp(trainingHeldGeneralLimit_, minDefenseGenerals, cap);
+            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, keepGenerals});
+        } else
+        {
+            // Keine wartenden Rekruten und Burg voll (oder Transitfenster abgelaufen) -> Maximalbesetzung sichern
+            trainingHeldGeneralLimit_ = cap;
+            trainingRotationHoldUntilGF_ = 0u;
+            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, cap});
         }
     }
 
@@ -3402,7 +3425,7 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos) const
             minDist = dist;
     }
 
-    if(minDist == std::numeric_limits<unsigned>::max() || minDist > 18u)
+    if(minDist == std::numeric_limits<unsigned>::max() || minDist > 22u)
         return 500.0;
 
     return static_cast<double>(minDist) * 1.5;
@@ -3459,9 +3482,12 @@ bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
 
     for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
     {
-        if(enemyMil && gwb.calcDistance(pos, enemyMil->getPos()) <= 22u)
+        if(enemyMil && gwb.calcDistance(pos, enemyMil->getPos()) <= 24u)
             return true;
     }
+
+    return distanceToNearestEnemyBorder(pos, 15u) <= 15u;
+}
 
     return distanceToNearestEnemyBorder(pos, 9u) <= 9u;
 }
@@ -3595,13 +3621,16 @@ void SmartFairAI::refreshMapCaches() const
                 }
             } else
             {
-                for(const Direction dir : helpers::EnumRange<Direction>{})
+                if(gwb.calcVisiblityWithAllies(pt, myId) != Visibility::Invisible)
                 {
-                    const MapPoint nb = gwb.getNeighbour(pt, dir);
-                    if(nb.isValid() && gwb.getNode(nb).owner != owner)
+                    for(const Direction dir : helpers::EnumRange<Direction>{})
                     {
-                        enemyBorderCache_.push_back(pt);
-                        break;
+                        const MapPoint nb = gwb.getNeighbour(pt, dir);
+                        if(nb.isValid() && gwb.getNode(nb).owner != owner)
+                        {
+                            enemyBorderCache_.push_back(pt);
+                            break;
+                        }
                     }
                 }
             }
@@ -3646,7 +3675,7 @@ std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings()
 
         for(const nobMilitary* mil : enemy.getBuildingRegister().getMilitaryBuildings())
         {
-            if(mil && aii.isVisible(mil->getPos()))
+            if(mil && gwb.calcVisiblityWithAllies(mil->getPos(), myId) != Visibility::Invisible)
                 result.push_back(mil);
         }
     }
