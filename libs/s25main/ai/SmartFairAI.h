@@ -53,6 +53,7 @@ private:
         unsigned iron = 0;
         unsigned gold = 0;
         unsigned coins = 0;
+        unsigned beer = 0;
         unsigned foodTotal = 0;
 
         unsigned hqSwords = 0;
@@ -130,6 +131,7 @@ private:
     bool hasUrgentUnfortifiedFrontline() const;
 
     unsigned countBacklandFortresses() const;
+    unsigned countOwnFrontFortressesNear(MapPoint center, unsigned radius) const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
     bool needsBorderFortress() const;
     bool needsBorderWatchtower() const;
@@ -215,6 +217,8 @@ private:
     std::optional<MapPoint> trainingFortPos_;
     bool trainingFortIsFallback_ = false;
     unsigned trainingFortPinnedGF_ = 0u;
+    unsigned trainingHeldGeneralLimit_ = 9u;
+    unsigned trainingRotationHoldUntilGF_ = 0u;
 
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
