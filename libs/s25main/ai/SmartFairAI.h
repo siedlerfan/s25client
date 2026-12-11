@@ -131,6 +131,8 @@ private:
 
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
+    unsigned getDesiredQuarries(const EconomyState& eco) const;
+    bool hasActiveStorehouseSite() const;
     bool needsForwardStorehouse() const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
 
@@ -210,6 +212,9 @@ private:
     bool isFrontlineBuilding(MapPoint pos) const;
     bool isNearCoreEconomy(MapPoint pos, unsigned radius) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
+    unsigned distanceToNearestBuildingOrSite(MapPoint pos, BuildingType type,
+                                             std::optional<BuildingType> excludeNearType = std::nullopt,
+                                             unsigned excludeRadius = 0u) const;
     unsigned minDistanceToOwnCatapult(MapPoint pos) const;
     unsigned distanceToNearestOwnFrontline(MapPoint pos) const;
     unsigned distanceToNearestEnemyBorder(MapPoint pos, unsigned maxRadius) const;
@@ -255,12 +260,13 @@ private:
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
     unsigned lastCatapultBuildGF_ = 0u;
+    unsigned lastStorehouseBuildGF_ = 0u;
     unsigned lastMilitarySettingsGF_ = 0u;
     unsigned lastMountainProbeGF_ = 0u;
     bool militarySettingsApplied_ = false;
 
     unsigned nextConnectGF_ = 0u;
-    unsigned nextPlanGF_ = 45u;
+    unsigned nextPlanGF_ = 0u;
     unsigned nextStorehouseGF_ = 0u;
     unsigned nextRoadOptGF_ = 0u;
     unsigned nextMineManageGF_ = 0u;
