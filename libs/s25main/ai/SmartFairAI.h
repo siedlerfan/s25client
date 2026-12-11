@@ -153,6 +153,7 @@ private:
                                        bool strictFarmCheck);
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
+    void optimizeHqRoadNetwork();
     bool hasAdjacentFlag(MapPoint pos) const;
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
     bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos,
@@ -189,7 +190,7 @@ private:
     unsigned countAvailableGenerals(MapPoint dest) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
 
-    double computeRoadConnectionPenalty(MapPoint buildingPos) const;
+    double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     bool isFrontlineBuilding(MapPoint pos) const;
@@ -210,6 +211,8 @@ private:
     std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> blockedSiteCooldown_;
+    std::unordered_map<unsigned, unsigned> tempUnreachableCooldown_;
+    std::unordered_map<unsigned, unsigned> hqDualRoadCooldown_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
     std::unordered_map<unsigned, unsigned> coinCmdCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
@@ -224,6 +227,7 @@ private:
     unsigned lastMilitaryBuildGF_ = 0u;
     unsigned lastCatapultBuildGF_ = 0u;
     unsigned lastMilitarySettingsGF_ = 0u;
+    unsigned lastMountainProbeGF_ = 0u;
     bool militarySettingsApplied_ = false;
 
     unsigned nextConnectGF_ = 0u;
