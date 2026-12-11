@@ -303,7 +303,6 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
                          + wh->getNumRealWares(GoodType::ShieldAfricans)
                          + wh->getNumRealWares(GoodType::ShieldJapanese);
     }
-    }
 
     eco.hqPrivates = eco.hqByRank[0];
     eco.hqNonGenerals = eco.hqByRank[0] + eco.hqByRank[1] + eco.hqByRank[2] + eco.hqByRank[3];
@@ -482,6 +481,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                 return BuildRequest{BuildingType::Fortress,
                                     canPlaceBackland ? MilitaryRole::TrainingBackland : MilitaryRole::TrainingFallback};
             }
+        }
+    }
 
     // Akute erste Front-Sicherung: ungeschuetzte Frontabschnitte immer zuerst mit einer Burg absichern
     const bool canProduceBoards = (eco.boards >= 4u) || (eco.woodcutters >= 1u && eco.sawmills >= 1u);
@@ -3487,9 +3488,6 @@ bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
     }
 
     return distanceToNearestEnemyBorder(pos, 15u) <= 15u;
-}
-
-    return distanceToNearestEnemyBorder(pos, 9u) <= 9u;
 }
 
 bool SmartFairAI::isNearCoreEconomy(MapPoint pos, unsigned radius) const
