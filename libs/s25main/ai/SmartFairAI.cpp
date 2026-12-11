@@ -32,6 +32,12 @@
 
 namespace {
 constexpr unsigned MAX_TOTAL_MINES = 10u;
+constexpr unsigned MAX_QUARRIES = 4u;
+constexpr unsigned MAX_STOREHOUSES = 6u;
+constexpr unsigned STOREHOUSE_MIN_SPACING = 18u;
+constexpr unsigned STOREHOUSE_IDEAL_SPACING = 22u;
+constexpr unsigned STOREHOUSE_TRIGGER_DIST = 20u;
+constexpr unsigned STOREHOUSE_BUILD_COOLDOWN_GF = 1000u;
 constexpr unsigned PEACE_CATAPULT_CAP = 2u;
 constexpr unsigned MAX_CATAPULT_CAP = 6u;
 constexpr unsigned CATAPULT_BUILD_INTERVAL_PEACE_GF = 3000u;
@@ -531,11 +537,16 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     if(gf >= nextRoadOptGF_)
     {
         optimizeRoadFlags();
-        const bool fastRoadOpt = (!hqRingCompleted_ && gf >= hqRingRetryAfterGF_) || pendingBypass_.has_value();
-        nextRoadOptGF_ = gf + (fastRoadOpt ? 15u : 35u);
+        const bool ringStillBuilding = !hqRingCompleted_ && gf >= hqRingRetryAfterGF_;
+        if(ringStillBuilding)
+            nextRoadOptGF_ = gf + 1u; // Jeden NWF-Tick weiterbauen, bis der HQ-Kreis geschlossen ist
+        else
+            nextRoadOptGF_ = gf + (pendingBypass_.has_value() ? 15u : 35u);
     }
 
-    if(gf >= nextPlanGF_)
+    // Erst den geschlossenen Wegkreis um das HQ fertigstellen, dann das erste Gebaeude bauen
+    const bool hqRingReadyOrBlocked = hqRingCompleted_ || gf < hqRingRetryAfterGF_;
+    if(gf >= nextPlanGF_ && hqRingReadyOrBlocked)
     {
         EconomyState eco = analyzeEconomy();
         planNextBuilding(eco);
@@ -893,20 +904,25 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
     }
 
-    // Holz- und Steinproduktion moderat skalieren (keinen zweiten Foerster waehrend Gold-Bauplatz-Freiraeumung)
+    // Holz- und Steinproduktion dynamisch skalieren (keinen zweiten Foerster waehrend Gold-Bauplatz-Freiraeumung)
     if(eco.woodcutters < 4 && canPlace(BuildingType::Woodcutter))
         return BuildRequest{BuildingType::Woodcutter};
     if(eco.sawmills < 2 && eco.woodcutters >= 3 && canPlace(BuildingType::Sawmill))
         return BuildRequest{BuildingType::Sawmill};
     if(eco.foresters < 2 && !goldInfraPending && canPlace(BuildingType::Forester))
         return BuildRequest{BuildingType::Forester};
-    if(eco.quarries < 2 && canPlace(BuildingType::Quarry))
+
+    const unsigned desiredQuarries = getDesiredQuarries(eco);
+    const unsigned earlyQuarryTarget = (eco.stones < 14u) ? desiredQuarries : std::min(desiredQuarries, 2u);
+    if(eco.quarries < earlyQuarryTarget && canPlace(BuildingType::Quarry))
         return BuildRequest{BuildingType::Quarry};
 
-    // Dezentrales Zwischenlager bei stark gestrecktem Reich (maximal 3 Lager insgesamt)
-    if(eco.boards >= 12 && eco.stones >= 10 && eco.storehouses < 3 && needsForwardStorehouse()
+    // Rechtzeitiges, regelmaessig verteiltes Zwischenlager bei Expansion (nie zwei gleichzeitig / nebeneinander)
+    if(eco.boards >= 8u && eco.stones >= 6u && eco.storehouses < MAX_STOREHOUSES && needsForwardStorehouse()
        && canPlace(BuildingType::Storehouse))
+    {
         return BuildRequest{BuildingType::Storehouse};
+    }
 
     // Stufe 4: 1:1 Verarbeitungs-Kopplung pro Eisenmine (Eisenschmelze & Waffenschmiede) + 2. Muenzpraegerei
     if(eco.ironSmelters < eco.ironMines && canPlace(BuildingType::Ironsmelter))
@@ -937,6 +953,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     // Stufe 5a: Erste Getreide- & Brotkette (Bauernhof -> Muehle -> Brunnen -> Baecker)
     if(const std::optional<BuildRequest> step = selectFarmComplexStep(1u, false, 0u))
         return step;
+
+    // Zusaetzliche Steinbrueche (3..4) auf steinreichen Karten & im Mid-/Lategame nachziehen
+    if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+        return BuildRequest{BuildingType::Quarry};
 
     const bool hasFoodForMines = (eco.fisheries >= 1 || eco.hunters >= 1 || eco.bakeries >= 1 || eco.foodTotal >= 4);
 
@@ -1164,7 +1184,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
     if(!bestSpot.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse
        && targetType != BuildingType::Fortress && targetType != BuildingType::Mint
-       && targetType != BuildingType::Catapult)
+       && targetType != BuildingType::Catapult && targetType != BuildingType::Storehouse)
     {
         // Wenn der urspruengliche Bauplatz nur voruebergehend nicht erreichbar war, naechsten Tick neu priorisieren
         // statt sofort blind eine Baracke zu bauen; nur bei Bedarf auf Expansion ausweichen
@@ -1186,6 +1206,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
             lastMilitaryBuildGF_ = currentGF_;
         if(targetType == BuildingType::Catapult)
             lastCatapultBuildGF_ = currentGF_;
+        if(targetType == BuildingType::Storehouse)
+            lastStorehouseBuildGF_ = currentGF_;
         if(targetType == BuildingType::Fortress
            && (targetRole == MilitaryRole::TrainingBackland || targetRole == MilitaryRole::TrainingFallback))
         {
@@ -1337,16 +1359,72 @@ bool SmartFairAI::hasAnyOwnedMineSpot() const
     return false;
 }
 
-bool SmartFairAI::needsForwardStorehouse() const
+unsigned SmartFairAI::getDesiredQuarries(const EconomyState& eco) const
 {
-    for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
+    // Dynamische Steinbruch-Skalierung (2..4) je nach Steinbestand & Ausbaustufe
+    unsigned desired = 2u;
+    if(eco.stones < 18u || eco.militaryBuildings >= 6u || eco.farms >= 1u)
+        desired = 3u;
+    if((eco.stones < 16u && eco.militaryBuildings >= 5u) || eco.militaryBuildings >= 10u || eco.farms >= 2u
+       || eco.fortresses >= 2u)
     {
-        if(!mil)
-            continue;
-        if(distanceToNearestStorehouse(mil->getPos()) > 26)
+        desired = MAX_QUARRIES;
+    }
+    return std::min(desired, MAX_QUARRIES);
+}
+
+bool SmartFairAI::hasActiveStorehouseSite() const
+{
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::Storehouse)
             return true;
     }
     return false;
+}
+
+bool SmartFairAI::needsForwardStorehouse() const
+{
+    // Niemals zwei Lagerhaeuser gleichzeitig oder kurz hintereinander bauen
+    if(hasActiveStorehouseSite())
+        return false;
+    if(lastStorehouseBuildGF_ != 0u && currentGF_ >= lastStorehouseBuildGF_
+       && (currentGF_ - lastStorehouseBuildGF_) < STOREHOUSE_BUILD_COOLDOWN_GF)
+    {
+        return false;
+    }
+
+    unsigned farActivityCount = 0u;
+    auto checkDist = [&](MapPoint pos) -> bool {
+        const unsigned dist = distanceToNearestStorehouse(pos);
+        if(dist == std::numeric_limits<unsigned>::max())
+            return false;
+        if(dist > STOREHOUSE_TRIGGER_DIST)
+            return true;
+        if(dist >= STOREHOUSE_MIN_SPACING)
+            ++farActivityCount;
+        return false;
+    };
+
+    for(const nobBaseMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(mil && checkDist(mil->getPos()))
+            return true;
+    }
+
+    constexpr BuildingType outerTypes[] = {
+      BuildingType::CoalMine, BuildingType::IronMine, BuildingType::GoldMine,
+      BuildingType::GraniteMine, BuildingType::Farm, BuildingType::Quarry};
+    for(const BuildingType bt : outerTypes)
+    {
+        for(const nobUsual* bld : aii.getBuildings(bt))
+        {
+            if(bld && checkDist(bld->getPos()))
+                return true;
+        }
+    }
+
+    return farActivityCount >= 3u;
 }
 
 bool SmartFairAI::needsPeriodicExpansion(const EconomyState& eco) const
@@ -3643,9 +3721,16 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
     if(stoneVal <= 0)
         return -1.0;
 
-    double score = static_cast<double>(stoneVal) * 1.5;
-    if(aii.isBuildingNearby(BuildingType::Quarry, pos, 6))
-        score -= 40.0;
+    // Zu enges Stapeln auf demselben kleinen Steinvorkommen verhindern (bei sehr grossem Feld erlaubt)
+    const unsigned nearestQuarry = distanceToNearestBuildingOrSite(pos, BuildingType::Quarry);
+    if(nearestQuarry <= 4u && stoneVal < 40)
+        return -1.0;
+
+    double score = static_cast<double>(stoneVal) * 1.8;
+    if(nearestQuarry <= 6u)
+        score -= 45.0;
+    else if(nearestQuarry <= 9u)
+        score -= 15.0;
 
     return score;
 }
@@ -3692,13 +3777,22 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos) const
     if(plantSpace < 26)
         return -1.0;
 
-    double score = static_cast<double>(plantSpace) * 1.5;
+    // Grosse freie Ackerflaeche hat beim Bauernhof oberste Prioritaet (Effizienz geht vor Naehe)
+    double score = static_cast<double>(plantSpace) * 2.0;
     if(aii.isBuildingNearby(BuildingType::Farm, pos, 6))
         score -= 12.0;
     if(aii.isBuildingNearby(BuildingType::Forester, pos, 6))
         score -= 15.0;
     if(isNearCoreEconomy(pos, 24))
         score += 15.0;
+
+    // Sanfter Bonus (nur wenn genuegend Ackerflaeche vorhanden), falls Muehle/Baeckerei/Brunnen guenstig liegen
+    const unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
+    const unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
+    const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+    const unsigned nearestBreadHub = std::min(millDist, std::min(bakeryDist, wellDist));
+    if(nearestBreadHub >= 4u && nearestBreadHub <= 10u)
+        score += static_cast<double>(11u - nearestBreadHub) * 1.5;
 
     return score;
 }
@@ -3727,52 +3821,135 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type) 
     {
         const unsigned whDist = distanceToNearestStorehouse(pos);
         if(whDist <= 14)
-            score += 15.0;
+            score += 12.0;
         else if(whDist > 26)
-            score -= 15.0;
+            score -= 12.0;
     }
+
+    const unsigned infDist = std::numeric_limits<unsigned>::max();
 
     switch(type)
     {
         case BuildingType::Sawmill:
-            if(aii.isBuildingNearby(BuildingType::Woodcutter, pos, 9))
-                score += 25.0;
+        {
+            const unsigned wcDist = distanceToNearestBuildingOrSite(pos, BuildingType::Woodcutter);
+            if(wcDist <= 9u)
+                score += static_cast<double>(11u - wcDist) * 3.5;
             break;
+        }
         case BuildingType::Mill:
-            if(aii.isBuildingNearby(BuildingType::Farm, pos, 9))
-                score += 30.0;
+        {
+            // Muehle bevorzugt nahe eines noch unversorgten Bauernhofs (direkt ausserhalb der Ackerzone)
+            // sowie eng bei bestehender Baeckerei/Brunnen
+            unsigned farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm, BuildingType::Mill, 9u);
+            if(farmDist == infDist)
+                farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm);
+            if(farmDist <= 6u)
+                score += 55.0;
+            else if(farmDist <= 9u)
+                score += 40.0 - static_cast<double>(farmDist - 6u) * 5.0;
+            else if(farmDist <= 14u)
+                score += 20.0 - static_cast<double>(farmDist - 9u) * 3.0;
+            else if(farmDist < infDist)
+                score -= std::min(25.0, static_cast<double>(farmDist - 14u) * 1.5);
+
+            const unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
+            if(bakeryDist <= 8u)
+                score += static_cast<double>(10u - bakeryDist) * 7.5;
+
+            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+            if(wellDist <= 8u)
+                score += static_cast<double>(10u - wellDist) * 5.0;
             break;
+        }
         case BuildingType::Bakery:
-            if(aii.isBuildingNearby(BuildingType::Mill, pos, 8))
+        {
+            // Baeckerei zwingend moeglichst eng an Muehle UND Brunnen platzieren (kurzer Mehl- & Wasserweg)
+            unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Bakery, 6u);
+            if(millDist == infDist)
+                millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
+            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+
+            if(millDist <= 8u)
+                score += static_cast<double>(10u - millDist) * 11.0;
+            else if(millDist < infDist)
+                score -= std::min(35.0, static_cast<double>(millDist - 8u) * 3.0);
+
+            if(wellDist <= 8u)
+                score += static_cast<double>(10u - wellDist) * 10.0;
+            else if(wellDist < infDist)
+                score -= std::min(30.0, static_cast<double>(wellDist - 8u) * 2.5);
+
+            if(millDist <= 4u && wellDist <= 4u)
                 score += 25.0;
-            if(aii.isBuildingNearby(BuildingType::Well, pos, 8))
-                score += 20.0;
             break;
+        }
         case BuildingType::Well:
+        {
             if(aii.getBuildingQuality(pos) == BuildingQuality::Mine)
                 return -1.0;
-            if(aii.isBuildingNearby(BuildingType::Well, pos, 4))
+
+            const unsigned otherWellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+            if(otherWellDist <= 3u)
                 score -= 20.0;
-            if(aii.isBuildingNearby(BuildingType::Bakery, pos, 8) || aii.isBuildingNearby(BuildingType::PigFarm, pos, 8)
-               || aii.isBuildingNearby(BuildingType::Brewery, pos, 8))
-                score += 25.0;
+
+            // Brunnen eng an noch unversorgte Muehle / Baeckerei / Brauerei / Schweinezucht andocken
+            unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Well, 6u);
+            if(millDist == infDist)
+                millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
+
+            unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery, BuildingType::Well, 6u);
+            if(bakeryDist == infDist)
+                bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
+
+            unsigned breweryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Brewery, BuildingType::Well, 6u);
+            if(breweryDist == infDist)
+                breweryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Brewery);
+
+            unsigned pigDist = distanceToNearestBuildingOrSite(pos, BuildingType::PigFarm, BuildingType::Well, 6u);
+            if(pigDist == infDist)
+                pigDist = distanceToNearestBuildingOrSite(pos, BuildingType::PigFarm);
+
+            if(millDist <= 7u)
+                score += static_cast<double>(9u - millDist) * 9.0;
+            if(bakeryDist <= 7u)
+                score += static_cast<double>(9u - bakeryDist) * 10.0;
+            if(breweryDist <= 7u)
+                score += static_cast<double>(9u - breweryDist) * 7.0;
+            if(pigDist <= 7u)
+                score += static_cast<double>(9u - pigDist) * 6.0;
+
+            if(millDist > 10u && bakeryDist > 10u && breweryDist > 10u && pigDist > 10u)
+                score -= 25.0;
             break;
+        }
         case BuildingType::PigFarm:
-            if(aii.isBuildingNearby(BuildingType::Farm, pos, 9))
-                score += 25.0;
-            if(aii.isBuildingNearby(BuildingType::Well, pos, 8))
-                score += 15.0;
+        {
+            const unsigned farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm);
+            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+            if(farmDist <= 9u)
+                score += static_cast<double>(11u - farmDist) * 4.5;
+            if(wellDist <= 7u)
+                score += static_cast<double>(9u - wellDist) * 4.5;
             break;
+        }
         case BuildingType::Slaughterhouse:
-            if(aii.isBuildingNearby(BuildingType::PigFarm, pos, 8))
-                score += 30.0;
+        {
+            const unsigned pigDist = distanceToNearestBuildingOrSite(pos, BuildingType::PigFarm);
+            if(pigDist <= 8u)
+                score += static_cast<double>(10u - pigDist) * 8.0;
             break;
+        }
         case BuildingType::Brewery:
-            if(aii.isBuildingNearby(BuildingType::Farm, pos, 10))
-                score += 20.0;
-            if(aii.isBuildingNearby(BuildingType::Well, pos, 8))
-                score += 20.0;
+        {
+            const unsigned farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm);
+            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+            if(farmDist <= 10u)
+                score += static_cast<double>(12u - farmDist) * 3.0;
+            if(wellDist <= 8u)
+                score += static_cast<double>(10u - wellDist) * 5.0;
             break;
+        }
         default: break;
     }
 
@@ -3984,13 +4161,44 @@ double SmartFairAI::evaluateStorehouseSite(MapPoint pos) const
     if(isNearAnyFarm(pos, 3))
         return -1.0;
 
+    // Abstand zu allen bestehenden Lagern, HQ UND laufenden Lagerhaus-Baustellen pruefen
     const unsigned nearestWh = distanceToNearestStorehouse(pos);
-    if(nearestWh < 18u || nearestWh == std::numeric_limits<unsigned>::max())
+    if(nearestWh < STOREHOUSE_MIN_SPACING || nearestWh == std::numeric_limits<unsigned>::max())
         return -1.0;
 
-    double score = 35.0 + static_cast<double>(std::min(nearestWh, 36u));
+    // Regelmaessiger Optimalabstand (~22 Felder) statt erst ganz am Kartenrand zu bauen
+    const unsigned distDiff =
+      (nearestWh >= STOREHOUSE_IDEAL_SPACING) ? (nearestWh - STOREHOUSE_IDEAL_SPACING) : (STOREHOUSE_IDEAL_SPACING - nearestWh);
+    double score = 70.0 - static_cast<double>(distDiff) * 2.5;
+
+    // Bonus fuer echte unterversorgte Gebaeude (Militaer, Minen, Bauernhoefe) im 14-Felder-Einzugsgebiet
+    unsigned underservedNearby = 0u;
+    auto countUnderserved = [&](MapPoint bPos) {
+        if(gwb.calcDistance(pos, bPos) <= 14u && distanceToNearestStorehouse(bPos) >= STOREHOUSE_MIN_SPACING)
+            ++underservedNearby;
+    };
+
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(mil)
+            countUnderserved(mil->getPos());
+    }
+    constexpr BuildingType servedTypes[] = {
+      BuildingType::CoalMine, BuildingType::IronMine, BuildingType::GoldMine,
+      BuildingType::GraniteMine, BuildingType::Farm, BuildingType::Quarry};
+    for(const BuildingType bt : servedTypes)
+    {
+        for(const nobUsual* bld : aii.getBuildings(bt))
+        {
+            if(bld)
+                countUnderserved(bld->getPos());
+        }
+    }
+
+    score += std::min(36.0, static_cast<double>(underservedNearby) * 6.0);
+
     if(isFrontlineBuilding(pos))
-        score -= 20.0;
+        score -= 25.0;
 
     return score;
 }
@@ -4881,6 +5089,66 @@ unsigned SmartFairAI::distanceToNearestStorehouse(MapPoint pos) const
         if(dist < minDist)
             minDist = dist;
     }
+
+    // Auch laufende Lagerhaus-Baustellen einbeziehen, damit niemals zwei Lager nebeneinander gesetzt werden
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site || site->getBuildingType() != BuildingType::Storehouse)
+            continue;
+        const unsigned dist = gwb.calcDistance(pos, site->getPos());
+        if(dist < minDist)
+            minDist = dist;
+    }
+
+    return minDist;
+}
+
+unsigned SmartFairAI::distanceToNearestBuildingOrSite(MapPoint pos, BuildingType type,
+                                                      std::optional<BuildingType> excludeNearType,
+                                                      unsigned excludeRadius) const
+{
+    unsigned minDist = std::numeric_limits<unsigned>::max();
+    if(!pos.isValid())
+        return minDist;
+
+    auto isExcluded = [&](MapPoint candidatePos) -> bool {
+        if(!excludeNearType.has_value() || excludeRadius == 0u)
+            return false;
+        const BuildingType exType = *excludeNearType;
+        for(const nobUsual* ex : aii.getBuildings(exType))
+        {
+            if(ex && gwb.calcDistance(candidatePos, ex->getPos()) <= excludeRadius)
+                return true;
+        }
+        for(const noBuildingSite* exSite : aii.getBuildingSites())
+        {
+            if(exSite && exSite->getBuildingType() == exType
+               && gwb.calcDistance(candidatePos, exSite->getPos()) <= excludeRadius)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    for(const nobUsual* bld : aii.getBuildings(type))
+    {
+        if(!bld || isExcluded(bld->getPos()))
+            continue;
+        const unsigned d = gwb.calcDistance(pos, bld->getPos());
+        if(d < minDist)
+            minDist = d;
+    }
+
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site || site->getBuildingType() != type || isExcluded(site->getPos()))
+            continue;
+        const unsigned d = gwb.calcDistance(pos, site->getPos());
+        if(d < minDist)
+            minDist = d;
+    }
+
     return minDist;
 }
 
