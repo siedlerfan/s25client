@@ -953,12 +953,9 @@ bool SmartFairAI::hasDiscoveredResourceForMine(BuildingType mineType) const
         if(aii.getBuildingQuality(pt) != BuildingQuality::Mine)
             continue;
 
-        for(const MapPoint nearPt : gwb.getPointsInRadius(pt, 3))
-        {
-            unsigned foundAmount = 0;
-            if(hasExploredSignWithResource(nearPt, mineType, foundAmount) && foundAmount > 0)
-                return true;
-        }
+        unsigned foundAmount = 0u;
+        if(hasExploredSignWithResource(pt, mineType, foundAmount) && foundAmount > 0u)
+            return true;
     }
     return false;
 }
@@ -1427,21 +1424,9 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             if(!aii.isOwnTerritory(pt))
                 continue;
 
-            const bool isMineSpot = aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine;
-            if(isMineSpot && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
-            {
-                bool alreadySurveyed = false;
-                for(const MapPoint checkPt : gwb.getPointsInRadius(pt, 1))
-                {
-                    if(getSignAt(gwb, checkPt))
-                    {
-                        alreadySurveyed = true;
-                        break;
-                    }
-                }
-                if(!alreadySurveyed)
-                    ++unexploredCount;
-            }
+            const bool isMineSpot = aii.getBuildingQuality(pt) == BuildingQuality::Mine;
+            if(isMineSpot && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) && !getSignAt(gwb, pt))
+                ++unexploredCount;
         }
 
         if(unexploredCount > 0)
@@ -2462,28 +2447,11 @@ double SmartFairAI::evaluateMineSite(MapPoint pos, BuildingType mineType) const
     if(aii.isBuildingNearby(mineType, pos, 4))
         return -1.0;
 
-    unsigned bestSignAmount = 0u;
-    for(const MapPoint nearPt : gwb.getPointsInRadius(pos, 3))
-    {
-        unsigned foundAmount = 0u;
-        if(hasExploredSignWithResource(nearPt, mineType, foundAmount) && foundAmount > bestSignAmount)
-            bestSignAmount = foundAmount;
-    }
-
-    AIResource aiRes = AIResource::Coal;
-    switch(mineType)
-    {
-        case BuildingType::CoalMine: aiRes = AIResource::Coal; break;
-        case BuildingType::IronMine: aiRes = AIResource::Ironore; break;
-        case BuildingType::GoldMine: aiRes = AIResource::Gold; break;
-        case BuildingType::GraniteMine: aiRes = AIResource::Granite; break;
-        default: return -1.0;
-    }
-
-    if(bestSignAmount == 0u && !aii.isMineResourceWorkEverywhere(aiRes))
+    unsigned signAmount = 0u;
+    if(!hasExploredSignWithResource(pos, mineType, signAmount) || signAmount == 0u)
         return -1.0;
 
-    double score = (bestSignAmount > 0u) ? (45.0 + static_cast<double>(bestSignAmount) * 12.0) : 25.0;
+    double score = 45.0 + static_cast<double>(signAmount) * 12.0;
     const unsigned whDist = distanceToNearestStorehouse(pos);
     if(whDist <= 18)
         score += 10.0;
