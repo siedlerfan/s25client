@@ -10,6 +10,7 @@
 #include "gameTypes/MapCoordinates.h"
 #include "gameTypes/SettingsTypes.h"
 #include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -125,6 +126,7 @@ private:
     bool needsForwardStorehouse() const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
 
+    bool hasActiveReachableFront() const;
     unsigned getMaxCatapults() const;
     bool isCatapultDue(const EconomyState& eco) const;
     bool hasHighPriorityCatapultSite(const EconomyState& eco) const;
@@ -145,6 +147,7 @@ private:
     void dispatchGeologists(unsigned currentGF);
     void manageMinesAndQuarries(unsigned currentGF);
     void manageCatapults(const EconomyState& eco);
+    void manageArmories(const EconomyState& eco);
     void manageStorehouses();
 
     std::vector<const noFlag*> collectMainNetworkFlags() const;
@@ -153,6 +156,7 @@ private:
                                        bool strictFarmCheck);
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
+    std::optional<MapPoint> selectHqRingFlagPos(MapPoint hqPos, MapPoint hqFlagPos) const;
     void optimizeHqRoadNetwork();
     bool hasAdjacentFlag(MapPoint pos) const;
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
@@ -200,11 +204,17 @@ private:
     unsigned distanceToNearestOwnFrontline(MapPoint pos) const;
     unsigned distanceToNearestEnemyBorder(MapPoint pos, unsigned maxRadius) const;
 
+    void refreshLandReachabilityCache() const;
+    unsigned getLandDistanceFromOwnTerritory(MapPoint pos) const;
+    unsigned getLandDistanceToEnemyMilitary(MapPoint pos) const;
+    unsigned getLandDistanceToEnemyBorder(MapPoint pos) const;
+
     void refreshMapCaches() const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
     const std::vector<MapPoint>& getEnemyBorderPoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
+    std::vector<const nobMilitary*> findReachableEnemyMilitaryBuildings() const;
 
     std::unordered_map<unsigned, unsigned> geologistCallHistory_;
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
@@ -212,7 +222,6 @@ private:
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> blockedSiteCooldown_;
     std::unordered_map<unsigned, unsigned> tempUnreachableCooldown_;
-    std::unordered_map<unsigned, unsigned> hqDualRoadCooldown_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
     std::unordered_map<unsigned, unsigned> coinCmdCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
@@ -222,6 +231,11 @@ private:
     unsigned trainingFortPinnedGF_ = 0u;
     unsigned trainingHeldGeneralLimit_ = 9u;
     unsigned trainingRotationHoldUntilGF_ = 0u;
+
+    std::optional<MapPoint> hqRingFlagPos_;
+    bool hqRingCompleted_ = false;
+    unsigned hqRingRetryAfterGF_ = 0u;
+    bool armoriesPausedForCongestion_ = false;
 
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
@@ -233,7 +247,7 @@ private:
     unsigned nextConnectGF_ = 0u;
     unsigned nextPlanGF_ = 0u;
     unsigned nextStorehouseGF_ = 0u;
-    unsigned nextRoadOptGF_ = 0u;
+    unsigned nextRoadOptGF_ = 10u;
     unsigned nextMineManageGF_ = 0u;
     unsigned nextMilitaryManageGF_ = 0u;
     unsigned nextAttackGF_ = 0u;
@@ -243,4 +257,10 @@ private:
     mutable std::vector<MapPoint> unclaimedMountainCache_;
     mutable std::vector<MapPoint> enemyBorderCache_;
     mutable bool candidateCacheValid_ = false;
+
+    mutable std::vector<uint8_t> ownLandDistCache_;
+    mutable std::vector<uint8_t> enemyMilLandDistCache_;
+    mutable std::vector<uint8_t> enemyBorderLandDistCache_;
+    mutable unsigned lastLandBfsGF_ = 0u;
+    mutable bool landBfsCacheValid_ = false;
 };
