@@ -107,6 +107,14 @@ private:
         std::vector<Direction> route;
     };
 
+    struct PendingCongestionBypass
+    {
+        MapPoint flagA;
+        MapPoint flagB;
+        MapPoint midFlag;
+        unsigned createdGF = 0u;
+    };
+
     EconomyState analyzeEconomy() const;
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines) const;
@@ -156,6 +164,7 @@ private:
                                        bool strictFarmCheck);
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
+    void relieveCongestedRoadSegments();
     std::optional<MapPoint> selectHqRingFlagPos(MapPoint hqPos, MapPoint hqFlagPos, bool westSide,
                                                 std::optional<MapPoint> otherRingFlag = std::nullopt) const;
     void optimizeHqRoadNetwork();
@@ -225,7 +234,11 @@ private:
     std::unordered_map<unsigned, unsigned> tempUnreachableCooldown_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
     std::unordered_map<unsigned, unsigned> coinCmdCooldown_;
+    std::unordered_map<uint64_t, unsigned> congestedEdgeTicks_;
+    std::unordered_map<uint64_t, unsigned> congestionBypassCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
+
+    std::optional<PendingCongestionBypass> pendingBypass_;
 
     std::optional<MapPoint> trainingFortPos_;
     bool trainingFortIsFallback_ = false;
