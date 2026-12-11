@@ -156,7 +156,8 @@ private:
                                        bool strictFarmCheck);
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
-    std::optional<MapPoint> selectHqRingFlagPos(MapPoint hqPos, MapPoint hqFlagPos) const;
+    std::optional<MapPoint> selectHqRingFlagPos(MapPoint hqPos, MapPoint hqFlagPos, bool westSide,
+                                                std::optional<MapPoint> otherRingFlag = std::nullopt) const;
     void optimizeHqRoadNetwork();
     bool hasAdjacentFlag(MapPoint pos) const;
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
@@ -232,7 +233,8 @@ private:
     unsigned trainingHeldGeneralLimit_ = 9u;
     unsigned trainingRotationHoldUntilGF_ = 0u;
 
-    std::optional<MapPoint> hqRingFlagPos_;
+    std::optional<MapPoint> hqRingFlagWestPos_;
+    std::optional<MapPoint> hqRingFlagEastPos_;
     bool hqRingCompleted_ = false;
     unsigned hqRingRetryAfterGF_ = 0u;
     bool armoriesPausedForCongestion_ = false;
@@ -245,9 +247,9 @@ private:
     bool militarySettingsApplied_ = false;
 
     unsigned nextConnectGF_ = 0u;
-    unsigned nextPlanGF_ = 0u;
+    unsigned nextPlanGF_ = 45u;
     unsigned nextStorehouseGF_ = 0u;
-    unsigned nextRoadOptGF_ = 10u;
+    unsigned nextRoadOptGF_ = 0u;
     unsigned nextMineManageGF_ = 0u;
     unsigned nextMilitaryManageGF_ = 0u;
     unsigned nextAttackGF_ = 0u;
