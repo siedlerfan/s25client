@@ -105,6 +105,7 @@ private:
     {
         MapPoint targetFlag;
         std::vector<Direction> route;
+        bool needsTargetFlag = false;
     };
 
     struct PendingCongestionBypass
@@ -167,8 +168,6 @@ private:
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
     void relieveCongestedRoadSegments();
-    std::optional<MapPoint> selectHqRingFlagPos(MapPoint hqPos, MapPoint hqFlagPos, bool westSide,
-                                                std::optional<MapPoint> otherRingFlag = std::nullopt) const;
     void optimizeHqRoadNetwork();
     bool hasAdjacentFlag(MapPoint pos) const;
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
@@ -179,7 +178,8 @@ private:
     bool connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback = false);
     std::optional<RoadPathResult>
     findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck,
-                              MapPoint forbiddenPoint = MapPoint::invalid()) const;
+                              MapPoint forbiddenPoint = MapPoint::invalid(), bool allowRoadSplits = false) const;
+    std::optional<MapPoint> findCloserRoadSplitPoint(MapPoint startFlagPos, unsigned maxDistExclusive) const;
 
     double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco,
                              MilitaryRole role = MilitaryRole::Any) const;
@@ -242,6 +242,7 @@ private:
     std::unordered_map<uint64_t, unsigned> congestedEdgeTicks_;
     std::unordered_map<uint64_t, unsigned> congestionBypassCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
+    std::unordered_set<unsigned> roadSplitAttempted_;
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 
@@ -251,10 +252,6 @@ private:
     unsigned trainingHeldGeneralLimit_ = 9u;
     unsigned trainingRotationHoldUntilGF_ = 0u;
 
-    std::optional<MapPoint> hqRingFlagWestPos_;
-    std::optional<MapPoint> hqRingFlagEastPos_;
-    bool hqRingCompleted_ = false;
-    unsigned hqRingRetryAfterGF_ = 0u;
     bool armoriesPausedForCongestion_ = false;
 
     unsigned currentGF_ = 0u;
