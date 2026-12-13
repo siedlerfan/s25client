@@ -18,6 +18,7 @@
 #include <vector>
 
 class noFlag;
+class nobBaseWarehouse;
 class nobMilitary;
 
 class SmartFairAI : public AIPlayer
@@ -211,6 +212,7 @@ private:
     void evaluateTacticalAttacks();
     unsigned countAvailableGenerals(MapPoint dest) const;
     double scoreAttackTarget(const nobMilitary* enemyMil) const;
+    double scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary) const;
 
     double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
@@ -237,6 +239,7 @@ private:
     const std::vector<MapPoint>& getEnemyBorderPoints() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
     std::vector<const nobMilitary*> findReachableEnemyMilitaryBuildings() const;
+    std::vector<const nobBaseWarehouse*> findVisibleEnemyAttackableWarehouses() const;
 
     std::unordered_map<unsigned, unsigned> geologistCallHistory_;
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
