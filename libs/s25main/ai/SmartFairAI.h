@@ -55,6 +55,7 @@ private:
         unsigned gold = 0;
         unsigned coins = 0;
         unsigned beer = 0;
+        unsigned grain = 0;
         unsigned foodTotal = 0;
 
         unsigned hqSwords = 0;
@@ -133,6 +134,8 @@ private:
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
     unsigned getDesiredQuarries(const EconomyState& eco) const;
+    unsigned getDesiredFisheries(const EconomyState& eco) const;
+    unsigned getDesiredHunters(const EconomyState& eco) const;
     bool hasActiveStorehouseSite() const;
     bool needsForwardStorehouse() const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
@@ -188,7 +191,7 @@ private:
     double evaluateQuarrySite(MapPoint pos) const;
     double evaluateFisherySite(MapPoint pos) const;
     double evaluateHunterSite(MapPoint pos) const;
-    double evaluateFarmSite(MapPoint pos) const;
+    double evaluateFarmSite(MapPoint pos, const EconomyState& eco) const;
     double evaluateFoodProcessingSite(MapPoint pos, BuildingType type) const;
     double evaluateMineSite(MapPoint pos, BuildingType mineType) const;
     double evaluateIndustrySite(MapPoint pos, BuildingType type) const;
@@ -209,6 +212,7 @@ private:
     double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
+    unsigned countFarmableTilesInRadius2(MapPoint pos) const;
     bool isFrontlineBuilding(MapPoint pos) const;
     bool isNearCoreEconomy(MapPoint pos, unsigned radius) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
