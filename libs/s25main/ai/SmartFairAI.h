@@ -144,12 +144,15 @@ private:
     unsigned getMaxCatapults() const;
     bool isCatapultDue(const EconomyState& eco) const;
     bool hasHighPriorityCatapultSite(const EconomyState& eco) const;
-    bool hasUrgentUnfortifiedFrontline() const;
 
     unsigned countBacklandFortresses() const;
+    unsigned countFrontFortresses() const;
+    bool hasActiveFrontFortressSite() const;
+    unsigned getMaxFrontFortresses(const EconomyState& eco) const;
     unsigned countOwnFrontFortressesNear(MapPoint center, unsigned radius) const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
-    bool needsBorderFortress() const;
+    bool hasUrgentUnfortifiedFrontline(const EconomyState& eco) const;
+    bool needsBorderFortress(const EconomyState& eco) const;
     bool needsBorderWatchtower() const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
 
@@ -260,6 +263,7 @@ private:
 
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
+    unsigned lastBorderFortressBuildGF_ = 0u;
     unsigned lastCatapultBuildGF_ = 0u;
     unsigned lastStorehouseBuildGF_ = 0u;
     unsigned lastMilitarySettingsGF_ = 0u;
