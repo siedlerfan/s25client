@@ -5183,42 +5183,65 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
 
 void SmartFairAI::evaluateTacticalAttacks()
 {
-    const std::vector<const nobMilitary*> enemies = findVisibleEnemyMilitaryBuildings();
-    if(enemies.empty())
+    const std::vector<const nobMilitary*> enemyMils = findVisibleEnemyMilitaryBuildings();
+    const std::vector<const nobBaseWarehouse*> enemyWhs = findVisibleEnemyAttackableWarehouses();
+    if(enemyMils.empty() && enemyWhs.empty())
         return;
 
-    const nobMilitary* bestTarget = nullptr;
+    MapPoint bestTargetPos = MapPoint::invalid();
     double bestScore = 0.0;
+    unsigned bestAttackCount = 0u;
 
-    for(const nobMilitary* enemyMil : enemies)
+    // 1. Sichtbare feindliche Militaergebaeude bewerten
+    for(const nobMilitary* enemyMil : enemyMils)
     {
         if(!enemyMil)
             continue;
         const double score = scoreAttackTarget(enemyMil);
         if(score > bestScore)
         {
+            const MapPoint pos = enemyMil->getPos();
+            const unsigned availableGenerals = countAvailableGenerals(pos);
+            const unsigned defenders = enemyMil->getNumTroops();
             bestScore = score;
-            bestTarget = enemyMil;
+            bestTargetPos = pos;
+            bestAttackCount = std::min(availableGenerals, defenders * 2u + 3u);
         }
     }
 
-    if(!bestTarget || bestScore < 15.0)
+    // 2. Sichtbare feindliche HQs und Haefen bewerten (sonst kann die KI keinen Gegner final besiegen)
+    constexpr std::array<Job, 5> soldierJobs = {
+      Job::Private, Job::PrivateFirstClass, Job::Sergeant, Job::Officer, Job::General};
+
+    for(const nobBaseWarehouse* enemyWh : enemyWhs)
+    {
+        if(!enemyWh)
+            continue;
+
+        const MapPoint pos = enemyWh->getPos();
+        const uint8_t owner = gwb.getNode(pos).owner;
+        bool enemyStillHasMilitary = false;
+        if(owner > 0u && static_cast<unsigned>(owner - 1u) < aii.getNumPlayers())
+            enemyStillHasMilitary = !gwb.getPlayer(static_cast<unsigned>(owner - 1u)).getBuildingRegister().getMilitaryBuildings().empty();
+
+        const double score = scoreWarehouseAttackTarget(enemyWh, enemyStillHasMilitary);
+        if(score > bestScore)
+        {
+            const unsigned availableGenerals = countAvailableGenerals(pos);
+            unsigned totalDefenders = 0u;
+            for(unsigned r = 0u; r < 5u; ++r)
+                totalDefenders += enemyWh->getNumRealFigures(soldierJobs[r]);
+
+            bestScore = score;
+            bestTargetPos = pos;
+            bestAttackCount = std::min(availableGenerals, std::max(8u, totalDefenders + 6u));
+        }
+    }
+
+    if(!bestTargetPos.isValid() || bestScore < 15.0 || bestAttackCount == 0u)
         return;
 
-    const MapPoint targetPos = bestTarget->getPos();
-    const unsigned availableGenerals = countAvailableGenerals(targetPos);
-    const unsigned defenders = bestTarget->getNumTroops();
-    const bool isLargeTarget =
-      (bestTarget->getBuildingType() == BuildingType::Fortress || bestTarget->getBuildingType() == BuildingType::Watchtower);
-    const unsigned minBaseGenerals = isLargeTarget ? 5u : 4u;
-    const unsigned requiredGenerals = std::max(minBaseGenerals, defenders + 2u);
-
-    // Erst angreifen, wenn genuegend Generaele bereitstehen (keine fruehen Gefreiten-Angriffe)
-    if(availableGenerals >= requiredGenerals)
-    {
-        const unsigned attackCount = std::min(availableGenerals, defenders * 2u + 3u);
-        aii.Attack(targetPos, attackCount, true);
-    }
+    aii.Attack(bestTargetPos, bestAttackCount, true);
 }
 
 unsigned SmartFairAI::countAvailableGenerals(MapPoint dest) const
@@ -5278,6 +5301,50 @@ double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil) const
     }
 
     score += static_cast<double>(availableGenerals - defenders) * 3.0;
+    const unsigned whDist = distanceToNearestStorehouse(pos);
+    if(whDist < 30u)
+        score += static_cast<double>(30u - whDist);
+
+    return score;
+}
+
+double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary) const
+{
+    if(!enemyWh)
+        return 0.0;
+
+    const BuildingType bt = enemyWh->getBuildingType();
+    if(bt == BuildingType::Storehouse)
+        return 0.0;
+
+    const bool isHq = (bt == BuildingType::Headquarters);
+    const MapPoint pos = enemyWh->getPos();
+    const unsigned availableGenerals = countAvailableGenerals(pos);
+    if(availableGenerals == 0u)
+        return 0.0;
+
+    // Verteidiger im gegnerischen HQ/Hafen nach Rang gewichten (Gefreite wiegen deutlich leichter als Generaele)
+    constexpr std::array<Job, 5> soldierJobs = {
+      Job::Private, Job::PrivateFirstClass, Job::Sergeant, Job::Officer, Job::General};
+    constexpr std::array<double, 5> rankWeights = {0.35, 0.50, 0.65, 0.85, 1.00};
+
+    double weightedDefenders = 0.0;
+    for(unsigned r = 0u; r < 5u; ++r)
+        weightedDefenders += static_cast<double>(enemyWh->getNumRealFigures(soldierJobs[r])) * rankWeights[r];
+
+    const unsigned effectiveDefenders = static_cast<unsigned>(std::ceil(weightedDefenders));
+    const unsigned minBaseGenerals = isHq ? 6u : 5u;
+    unsigned requiredGenerals = std::max(minBaseGenerals, effectiveDefenders + 2u);
+
+    // Wenn der Gegner keine Militaergebaeude mehr hat, ab >= 12 bereiten Generaelen trotzdem final angreifen
+    if(!enemyHasMilitary && availableGenerals >= 12u)
+        requiredGenerals = std::min(requiredGenerals, 12u);
+
+    if(availableGenerals < requiredGenerals)
+        return 0.0;
+
+    double score = isHq ? (enemyHasMilitary ? 75.0 : 105.0) : 50.0;
+    score += static_cast<double>(availableGenerals - std::min(availableGenerals, effectiveDefenders)) * 3.0;
     const unsigned whDist = distanceToNearestStorehouse(pos);
     if(whDist < 30u)
         score += static_cast<double>(30u - whDist);
@@ -5720,33 +5787,39 @@ void SmartFairAI::refreshLandReachabilityCache() const
             addOwnSeedPoint(se);
     }
 
-    // 4. Sichtbare feindliche Militaergebaeude als Seeds fuer die Rueckwaerts-BFS aufnehmen
-    for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
-    {
-        if(!enemyMil)
-            continue;
-        const MapPoint ePos = enemyMil->getPos();
-        if(ePos.isValid())
+    // 4. Sichtbare feindliche Militaergebaeude (inkl. HQs/Haefen) als Seeds fuer die Rueckwaerts-BFS aufnehmen
+    auto addEnemyMilSeed = [&](MapPoint ePos) {
+        if(!ePos.isValid())
+            return;
+        const size_t i = toIdx(ePos);
+        walkable[i] = 1u;
+        if(enemyMilLandDistCache_[i] != 0u)
         {
-            const size_t i = toIdx(ePos);
-            walkable[i] = 1u;
-            if(enemyMilLandDistCache_[i] != 0u)
+            enemyMilLandDistCache_[i] = 0u;
+            enemyMilSeeds.push_back(ePos);
+        }
+        const MapPoint se = gwb.getNeighbour(ePos, Direction::SouthEast);
+        if(se.isValid() && gwb.calcVisiblityWithAllies(se, myId) != Visibility::Invisible)
+        {
+            const size_t seIdx = toIdx(se);
+            walkable[seIdx] = 1u;
+            if(enemyMilLandDistCache_[seIdx] != 0u)
             {
-                enemyMilLandDistCache_[i] = 0u;
-                enemyMilSeeds.push_back(ePos);
-            }
-            const MapPoint se = gwb.getNeighbour(ePos, Direction::SouthEast);
-            if(se.isValid() && gwb.calcVisiblityWithAllies(se, myId) != Visibility::Invisible)
-            {
-                const size_t seIdx = toIdx(se);
-                walkable[seIdx] = 1u;
-                if(enemyMilLandDistCache_[seIdx] != 0u)
-                {
-                    enemyMilLandDistCache_[seIdx] = 0u;
-                    enemyMilSeeds.push_back(se);
-                }
+                enemyMilLandDistCache_[seIdx] = 0u;
+                enemyMilSeeds.push_back(se);
             }
         }
+    };
+
+    for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
+    {
+        if(enemyMil)
+            addEnemyMilSeed(enemyMil->getPos());
+    }
+    for(const nobBaseWarehouse* enemyWh : findVisibleEnemyAttackableWarehouses())
+    {
+        if(enemyWh)
+            addEnemyMilSeed(enemyWh->getPos());
     }
 
     // 5. Begrenzte Multi-Source-Breitensuche (max. LAND_BFS_MAX_DEPTH = 30 Schritte) ueber begehbares Land
@@ -5962,6 +6035,32 @@ std::vector<const nobMilitary*> SmartFairAI::findReachableEnemyMilitaryBuildings
     {
         if(mil && getLandDistanceFromOwnTerritory(mil->getPos()) <= ENEMY_MILITARY_MAX_LAND_DIST)
             result.push_back(mil);
+    }
+    return result;
+}
+
+std::vector<const nobBaseWarehouse*> SmartFairAI::findVisibleEnemyAttackableWarehouses() const
+{
+    std::vector<const nobBaseWarehouse*> result;
+    const unsigned numPlayers = aii.getNumPlayers();
+    const unsigned char myId = aii.getPlayerId();
+
+    for(unsigned pid = 0u; pid < numPlayers; ++pid)
+    {
+        if(pid == myId || !aii.isPlayerAttackable(static_cast<unsigned char>(pid)))
+            continue;
+
+        const GamePlayer& enemy = gwb.getPlayer(pid);
+        if(enemy.isDefeated())
+            continue;
+
+        for(const nobBaseWarehouse* wh : enemy.getBuildingRegister().getStorehouses())
+        {
+            if(!wh || wh->getBuildingType() == BuildingType::Storehouse)
+                continue;
+            if(gwb.calcVisiblityWithAllies(wh->getPos(), myId) != Visibility::Invisible)
+                result.push_back(wh);
+        }
     }
     return result;
 }
