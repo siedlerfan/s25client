@@ -57,8 +57,6 @@ constexpr unsigned TEMP_UNREACHABLE_COOLDOWN_GF = 350u;
 constexpr unsigned MOUNTAIN_PROBE_COOLDOWN_GF = 300u;
 constexpr unsigned HQ_STAR_TARGET_ROUTES = 4u;
 constexpr unsigned HQ_STAR_ROAD_RADIUS = 15u;
-constexpr unsigned HQ_RING_MAX_ARM_LENGTH = 8u;
-constexpr unsigned HQ_RING_RETRY_COOLDOWN_GF = 600u;
 constexpr unsigned CONGESTION_FLAG_WARE_THRESHOLD = 5u;
 constexpr unsigned CONGESTION_PAIR_WARE_SUM = 6u;
 constexpr unsigned CONGESTION_CRITICAL_WARES = 7u;
@@ -362,46 +360,6 @@ bool routesShareIntermediateTile(const GameWorldBase& gwb, MapPoint startA, cons
     return false;
 }
 
-/// Prueft, ob zwei Fahnen ueber hoechstens maxHops Strassensegmente verbunden sind, ohne forbidden zu passieren
-bool areFlagsConnectedWithout(const noFlag* start, const noFlag* goal, const noFlag* forbidden, unsigned maxHops)
-{
-    if(!start || !goal || start == forbidden || goal == forbidden)
-        return false;
-    if(start == goal)
-        return true;
-
-    std::vector<std::pair<const noFlag*, unsigned>> queue;
-    std::unordered_set<const noFlag*> visited;
-    queue.reserve(16u);
-    queue.emplace_back(start, 0u);
-    visited.insert(start);
-
-    for(size_t head = 0u; head < queue.size(); ++head)
-    {
-        const auto [cur, dist] = queue[head];
-        if(dist >= maxHops)
-            continue;
-
-        for(const Direction dir : helpers::EnumRange<Direction>{})
-        {
-            const RoadSegment* seg = cur->getRoute(dir);
-            if(!isRoadToFlag(seg))
-                continue;
-            const noRoadNode* otherNode = (seg->getF1() == cur) ? seg->getF2() : seg->getF1();
-            if(!otherNode || otherNode->getGOT() != GO_Type::Flag)
-                continue;
-            const noFlag* next = static_cast<const noFlag*>(otherNode);
-            if(next == forbidden)
-                continue;
-            if(next == goal)
-                return true;
-            if(visited.insert(next).second)
-                queue.emplace_back(next, dist + 1u);
-        }
-    }
-    return false;
-}
-
 /// Berechnet die minimale Anzahl Strassensegmente (Hops) zwischen zwei Fahnen (gekappt bei maxHops)
 unsigned getRoadHopsBetweenFlags(const noFlag* start, const noFlag* goal, unsigned maxHops)
 {
@@ -531,22 +489,17 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     if(gf >= nextConnectGF_)
     {
         ensureBuildingSitesConnected(gf);
-        nextConnectGF_ = gf + 15u;
+        if(nextConnectGF_ <= gf)
+            nextConnectGF_ = gf + 15u;
     }
 
     if(gf >= nextRoadOptGF_)
     {
         optimizeRoadFlags();
-        const bool ringStillBuilding = !hqRingCompleted_ && gf >= hqRingRetryAfterGF_;
-        if(ringStillBuilding)
-            nextRoadOptGF_ = gf + 1u; // Jeden NWF-Tick weiterbauen, bis der HQ-Kreis geschlossen ist
-        else
-            nextRoadOptGF_ = gf + (pendingBypass_.has_value() ? 15u : 35u);
+        nextRoadOptGF_ = gf + (pendingBypass_.has_value() ? 15u : 35u);
     }
 
-    // Erst den geschlossenen Wegkreis um das HQ fertigstellen, dann das erste Gebaeude bauen
-    const bool hqRingReadyOrBlocked = hqRingCompleted_ || gf < hqRingRetryAfterGF_;
-    if(gf >= nextPlanGF_ && hqRingReadyOrBlocked)
+    if(gf >= nextPlanGF_)
     {
         EconomyState eco = analyzeEconomy();
         planNextBuilding(eco);
@@ -1200,8 +1153,15 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(bestSpot.isValid())
     {
         aii.SetBuildingSite(bestSpot, targetType);
-        const bool allowLongConnect = isMineBuildingType(targetType) || targetType == BuildingType::Farm;
-        connectBuildingToRoadNetwork(bestSpot, allowLongConnect);
+        const MapPoint flagPos = gwb.getNeighbour(bestSpot, Direction::SouthEast);
+        if(flagPos.isValid() && aii.isOwnTerritory(flagPos) && !aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
+            aii.SetFlag(flagPos);
+
+        // Strasse am direkt naechsten NWF-Tick bauen, sobald die Baustelle real auf der Karte liegt:
+        // Dadurch sieht das Engine-Pathfinding die Baustelle selbst und findet garantiert den kuerzesten Weg
+        // (auch um die Baustelle herum zur direkt nordwestlich gelegenen Nachbarfahne).
+        nextConnectGF_ = currentGF_ + 1u;
+
         if(isMilitaryBuildingType(targetType))
             lastMilitaryBuildGF_ = currentGF_;
         if(targetType == BuildingType::Catapult)
@@ -2030,12 +1990,13 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
     for(size_t i = 0u; i < checkLimit; ++i)
     {
         const MapPoint probePos = probeCandidates[i].pos;
-        std::optional<RoadPathResult> road = findShortestRoadToNetwork(probePos, 22u, true);
-        if(!road.has_value())
-            road = findShortestRoadToNetwork(probePos, 26u, false);
+        const std::optional<RoadPathResult> road =
+          findShortestRoadToNetwork(probePos, 26u, false, MapPoint::invalid(), true);
 
         if(road.has_value() && !road->route.empty())
         {
+            if(road->needsTargetFlag)
+                aii.SetFlag(road->targetFlag);
             if(aii.SetFlag(probePos))
             {
                 aii.BuildRoad(probePos, false, road->route);
@@ -2381,7 +2342,7 @@ bool SmartFairAI::connectFlagComponentToNetwork(const std::vector<const noFlag*>
     if(pairs.empty())
         return false;
 
-    const size_t checkLimit = std::min<size_t>(pairs.size(), 16u);
+    const size_t checkLimit = std::min<size_t>(pairs.size(), 48u);
     std::partial_sort(pairs.begin(), pairs.begin() + static_cast<std::ptrdiff_t>(checkLimit), pairs.end(),
                       [](const FlagPair& a, const FlagPair& b) { return a.approxDist < b.approxDist; });
 
@@ -2396,19 +2357,21 @@ bool SmartFairAI::connectFlagComponentToNetwork(const std::vector<const noFlag*>
             break;
 
         std::vector<Direction> route;
-        unsigned length = 0u;
-        if(!aii.findFreePathForNewRoad(pairs[i].startPos, pairs[i].endPos, &route, &length))
+        unsigned rawLength = 0u;
+        if(!aii.findFreePathForNewRoad(pairs[i].startPos, pairs[i].endPos, &route, &rawLength))
             continue;
-        if(route.empty() || length > maxLength || length > bestLength)
+
+        const unsigned stepLen = static_cast<unsigned>(route.size());
+        if(stepLen == 0u || stepLen > maxLength || stepLen > bestLength)
             continue;
 
         const bool farmSafe = isRoadPathSafeForFarms(pairs[i].startPos, pairs[i].endPos, route);
         if(strictFarmCheck && !farmSafe)
             continue;
-        if(length == bestLength && (!farmSafe || bestFarmSafe))
+        if(stepLen == bestLength && (!farmSafe || bestFarmSafe))
             continue;
 
-        bestLength = length;
+        bestLength = stepLen;
         bestFarmSafe = farmSafe;
         bestStart = pairs[i].startPos;
         bestRoute = std::move(route);
@@ -2539,11 +2502,27 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
         const noFlag* siteFlag =
           (flagObj && flagObj->getGOT() == GO_Type::Flag) ? static_cast<const noFlag*>(flagObj) : nullptr;
 
-        if(siteFlag && tryBridgeFlagComponent(siteFlag, 40u))
+        if(siteFlag && reconnectAttempts < maxReconnectAttemptsPerTick)
         {
-            activeUnconnectedSites.erase(siteKey);
-            unconnectedSiteFirstSeenGF_.erase(siteKey);
-            continue;
+            bool connected = false;
+            if(countFlagRoadConnections(siteFlag) == 0u)
+            {
+                ++reconnectAttempts;
+                connected = connectBuildingToRoadNetwork(sitePos, true);
+            } else
+            {
+                connected = tryBridgeFlagComponent(siteFlag, 40u);
+            }
+
+            if(connected)
+            {
+                if(mainFlagKeys.insert(flagKey).second)
+                    mainFlags.push_back(siteFlag);
+                activeUnconnectedSites.erase(siteKey);
+                unconnectedSiteFirstSeenGF_.erase(siteKey);
+                roadSplitAttempted_.erase(siteKey);
+                continue;
+            }
         }
 
         // Verbindung blockiert (oft frisch gepflanzte Baeume) -> Foerster in der Naehe deaktivieren, bis gebaut wird
@@ -2653,9 +2632,13 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
     for(auto it = unconnectedSiteFirstSeenGF_.begin(); it != unconnectedSiteFirstSeenGF_.end();)
     {
         if(activeUnconnectedSites.find(it->first) == activeUnconnectedSites.end())
+        {
+            roadSplitAttempted_.erase(it->first);
             it = unconnectedSiteFirstSeenGF_.erase(it);
-        else
+        } else
+        {
             ++it;
+        }
     }
 
     for(auto it = blockedSiteCooldown_.begin(); it != blockedSiteCooldown_.end();)
@@ -2683,156 +2666,6 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
     }
 }
 
-std::optional<MapPoint> SmartFairAI::selectHqRingFlagPos(MapPoint hqPos, MapPoint hqFlagPos, bool westSide,
-                                                         std::optional<MapPoint> otherRingFlag) const
-{
-    const nobHQ* hq = aii.getHeadquarter();
-    const noFlag* hqFlag = hq ? hq->getFlag() : nullptr;
-    if(!hqFlag)
-        return std::nullopt;
-
-    auto isCandidateUsable = [&](MapPoint cand) -> bool {
-        if(!cand.isValid() || cand == hqPos || cand == hqFlagPos || !aii.isOwnTerritory(cand))
-            return false;
-        if(gwb.calcDistance(cand, hqFlagPos) < 2u)
-            return false;
-        if(otherRingFlag.has_value() && gwb.calcDistance(cand, *otherRingFlag) < 2u)
-            return false;
-
-        const bool alreadyFlag = aii.isObjectTypeOnNode(cand, NodalObjectType::Flag);
-        if(!alreadyFlag)
-        {
-            if(!aii.isObjectTypeOnNode(cand, NodalObjectType::Nothing))
-                return false;
-            if(aii.getBuildingQuality(cand) == BuildingQuality::Nothing)
-                return false;
-            if(hasAdjacentFlag(cand) || isNearAnyFarm(cand, 2))
-                return false;
-        }
-
-        // Weg von der HQ-Fahne zur Ring-Fahne ueber einen freien HQ-Ausgang pruefen
-        std::vector<Direction> routeFromHq;
-        unsigned lenFromHq = 0u;
-        if(!aii.findFreePathForNewRoad(hqFlagPos, cand, &routeFromHq, &lenFromHq))
-            return false;
-        if(routeFromHq.empty() || lenFromHq > HQ_RING_MAX_ARM_LENGTH)
-            return false;
-
-        const Direction firstDir = routeFromHq.front();
-        if(firstDir == Direction::NorthWest || hqFlag->getRoute(firstDir) != nullptr)
-            return false;
-        if(!isRoadPathSafeForFarms(hqFlagPos, cand, routeFromHq))
-            return false;
-
-        // Bei Auswahl der zweiten Ring-Fahne direkt sicherstellen, dass der Schlussweg zur ersten Ring-Fahne existiert
-        if(otherRingFlag.has_value())
-        {
-            std::vector<Direction> closeRoute;
-            unsigned closeLen = 0u;
-            if(!aii.findFreePathForNewRoad(*otherRingFlag, cand, &closeRoute, &closeLen))
-                return false;
-            if(closeRoute.empty() || closeLen > HQ_RING_MAX_ARM_LENGTH)
-                return false;
-            if(routePassesThrough(*otherRingFlag, closeRoute, hqFlagPos))
-                return false;
-        }
-
-        return true;
-    };
-
-    // Idealpunkte fuer geschlossenen 3-Fahnen-Kreis direkt um das HQ (0 Bauplatzverlust):
-    // - West-Fahne: W(hqPos)   -> SE(W(hqPos)) = SW(hqPos) grenzt an HQ-Fahne -> kein Gebaeude moeglich
-    // - Ost-Fahne:  NE(hqPos)  -> SE(NE(hqPos)) = E(hqPos) grenzt an HQ-Fahne -> kein Gebaeude moeglich
-    // - Schlussweg: W(hqPos) -> NW(hqPos) -> NE(hqPos) -> genau 6-Felder-Hex-Ring um das HQ (je Kantenlaenge 2)
-    if(westSide)
-    {
-        const MapPoint idealW = gwb.getNeighbour(hqPos, Direction::West);
-        const std::array<MapPoint, 4> preferred = {
-          idealW,
-          idealW.isValid() ? gwb.getNeighbour(idealW, Direction::West) : MapPoint::invalid(),
-          idealW.isValid() ? gwb.getNeighbour(idealW, Direction::NorthWest) : MapPoint::invalid(),
-          idealW.isValid() ? gwb.getNeighbour(idealW, Direction::SouthWest) : MapPoint::invalid(),
-        };
-        for(const MapPoint cand : preferred)
-        {
-            if(isCandidateUsable(cand))
-                return cand;
-        }
-    } else
-    {
-        const MapPoint idealNE = gwb.getNeighbour(hqPos, Direction::NorthEast);
-        const std::array<MapPoint, 4> preferred = {
-          idealNE,
-          idealNE.isValid() ? gwb.getNeighbour(idealNE, Direction::East) : MapPoint::invalid(),
-          idealNE.isValid() ? gwb.getNeighbour(idealNE, Direction::NorthEast) : MapPoint::invalid(),
-          idealNE.isValid() ? gwb.getNeighbour(idealNE, Direction::NorthWest) : MapPoint::invalid(),
-        };
-        for(const MapPoint cand : preferred)
-        {
-            if(isCandidateUsable(cand))
-                return cand;
-        }
-    }
-
-    // Fallback: naechster gueltiger Punkt im Abstand 1-3 auf der jeweiligen HQ-Seite mit niedrigster Bauplatzqualitaet
-    auto bqRank = [](BuildingQuality bq) -> unsigned {
-        switch(bq)
-        {
-            case BuildingQuality::Flag: return 0u;
-            case BuildingQuality::Hut: return 1u;
-            case BuildingQuality::House: return 2u;
-            case BuildingQuality::Mine: return 3u;
-            case BuildingQuality::Castle: return 4u;
-            case BuildingQuality::Harbor: return 5u;
-            default: return 6u;
-        }
-    };
-
-    const int mapW = static_cast<int>(gwb.getWidth());
-    const int mapH = static_cast<int>(gwb.getHeight());
-    std::optional<MapPoint> bestFallback;
-    unsigned bestDist = std::numeric_limits<unsigned>::max();
-    unsigned bestBqRank = std::numeric_limits<unsigned>::max();
-
-    for(const MapPoint cand : gwb.getPointsInRadius(hqPos, 3))
-    {
-        const unsigned distToHq = gwb.calcDistance(cand, hqPos);
-        if(distToHq < 1u || distToHq > 3u)
-            continue;
-
-        int dx = static_cast<int>(cand.x) - static_cast<int>(hqPos.x);
-        if(dx > mapW / 2)
-            dx -= mapW;
-        else if(dx < -mapW / 2)
-            dx += mapW;
-
-        int dy = static_cast<int>(cand.y) - static_cast<int>(hqPos.y);
-        if(dy > mapH / 2)
-            dy -= mapH;
-        else if(dy < -mapH / 2)
-            dy += mapH;
-
-        if(westSide && dx > 0)
-            continue;
-        if(!westSide && dx < 0 && dy > 0)
-            continue;
-
-        if(!isCandidateUsable(cand))
-            continue;
-
-        const unsigned rank =
-          aii.isObjectTypeOnNode(cand, NodalObjectType::Flag) ? 0u : bqRank(aii.getBuildingQuality(cand));
-        if(distToHq < bestDist || (distToHq == bestDist && rank < bestBqRank))
-        {
-            bestDist = distToHq;
-            bestBqRank = rank;
-            bestFallback = cand;
-        }
-    }
-
-    return bestFallback;
-}
-
 void SmartFairAI::optimizeHqRoadNetwork()
 {
     const nobHQ* hq = aii.getHeadquarter();
@@ -2842,157 +2675,12 @@ void SmartFairAI::optimizeHqRoadNetwork()
     if(!hqFlag)
         return;
 
-    const MapPoint hqPos = hq->getPos();
     const MapPoint hqFlagPos = hqFlag->getPos();
-
-    auto getFlagAt = [&](MapPoint p) -> const noFlag* {
-        if(!p.isValid() || !aii.isOwnTerritory(p))
-            return nullptr;
-        const noBase* obj = gwb.getNO(p);
-        return (obj && obj->getGOT() == GO_Type::Flag) ? static_cast<const noFlag*>(obj) : nullptr;
-    };
-
-    auto isRingClosed = [&]() -> bool {
-        if(!hqRingFlagWestPos_.has_value() || !hqRingFlagEastPos_.has_value())
-            return false;
-        const noFlag* westFlag = getFlagAt(*hqRingFlagWestPos_);
-        const noFlag* eastFlag = getFlagAt(*hqRingFlagEastPos_);
-        if(!westFlag || !eastFlag || westFlag == eastFlag)
-            return false;
-
-        // Ein echter geschlossener Kreis um das HQ liegt genau dann vor, wenn alle 3 Kanten
-        // (hqFlag <-> westFlag, hqFlag <-> eastFlag, westFlag <-> eastFlag) unabhaengig bestehen
-        return areFlagsConnectedWithout(hqFlag, westFlag, eastFlag, 3u)
-               && areFlagsConnectedWithout(hqFlag, eastFlag, westFlag, 3u)
-               && areFlagsConnectedWithout(westFlag, eastFlag, hqFlag, 3u);
-    };
-
-    // ------------------------------------------------------------------------
-    // Phase 0: Geschlossener 3-Fahnen-Ring direkt um das HQ
-    //          (hqFlag <-> W(hqPos) <-> NE(hqPos) <-> hqFlag)
-    //          Da Siedler 2 / RTTR keine zwei direkten Strassen zwischen denselben
-    //          2 Fahnen erlaubt, schliesst der 3-Fahnen-Kreis den kleinstmoeglichen
-    //          6-Felder-Ring (Kantenlaenge 2-2-2) kollisionsfrei in 3 Ticks.
-    // ------------------------------------------------------------------------
-    if(isRingClosed())
-    {
-        hqRingCompleted_ = true;
-    } else
-    {
-        hqRingCompleted_ = false;
-    }
-
-    if(!hqRingCompleted_ && currentGF_ >= hqRingRetryAfterGF_)
-    {
-        auto isSavedPosStillValid = [&](MapPoint p) -> bool {
-            return p.isValid() && aii.isOwnTerritory(p)
-                   && (aii.isObjectTypeOnNode(p, NodalObjectType::Flag)
-                       || (aii.isObjectTypeOnNode(p, NodalObjectType::Nothing)
-                           && aii.getBuildingQuality(p) != BuildingQuality::Nothing && !hasAdjacentFlag(p)));
-        };
-
-        if(hqRingFlagWestPos_.has_value() && !isSavedPosStillValid(*hqRingFlagWestPos_))
-            hqRingFlagWestPos_.reset();
-        if(hqRingFlagEastPos_.has_value() && !isSavedPosStillValid(*hqRingFlagEastPos_))
-            hqRingFlagEastPos_.reset();
-
-        // Schritt 1: West-Ringfahne waehlen und mit HQ-Fahne verbinden
-        if(!hqRingFlagWestPos_.has_value())
-            hqRingFlagWestPos_ = selectHqRingFlagPos(hqPos, hqFlagPos, true);
-
-        if(hqRingFlagWestPos_.has_value())
-        {
-            const MapPoint westPos = *hqRingFlagWestPos_;
-            const noFlag* westFlag = getFlagAt(westPos);
-            const noFlag* eastFlag = hqRingFlagEastPos_.has_value() ? getFlagAt(*hqRingFlagEastPos_) : nullptr;
-            const bool westLinked = (westFlag != nullptr) && areFlagsConnectedWithout(hqFlag, westFlag, eastFlag, 3u);
-
-            if(!westLinked)
-            {
-                std::vector<Direction> route;
-                unsigned length = 0u;
-                if(aii.findFreePathForNewRoad(hqFlagPos, westPos, &route, &length) && !route.empty()
-                   && length <= HQ_RING_MAX_ARM_LENGTH)
-                {
-                    const Direction firstDir = route.front();
-                    if(firstDir != Direction::NorthWest && hqFlag->getRoute(firstDir) == nullptr)
-                    {
-                        bool flagReady = (westFlag != nullptr) || aii.SetFlag(westPos);
-                        if(flagReady && aii.BuildRoad(hqFlagPos, false, route))
-                            return; // Schritt 1 erledigt, naechster Tick baut Schritt 2
-                    }
-                }
-                hqRingFlagWestPos_.reset();
-                hqRingRetryAfterGF_ = currentGF_ + HQ_RING_RETRY_COOLDOWN_GF;
-            } else
-            {
-                // Schritt 2: Ost-Ringfahne waehlen und ueber zweiten freien HQ-Ausgang verbinden
-                if(!hqRingFlagEastPos_.has_value())
-                    hqRingFlagEastPos_ = selectHqRingFlagPos(hqPos, hqFlagPos, false, westPos);
-
-                if(hqRingFlagEastPos_.has_value())
-                {
-                    const MapPoint eastPos = *hqRingFlagEastPos_;
-                    eastFlag = getFlagAt(eastPos);
-                    const bool eastLinked =
-                      (eastFlag != nullptr) && areFlagsConnectedWithout(hqFlag, eastFlag, westFlag, 3u);
-
-                    if(!eastLinked)
-                    {
-                        std::vector<Direction> route;
-                        unsigned length = 0u;
-                        if(aii.findFreePathForNewRoad(hqFlagPos, eastPos, &route, &length) && !route.empty()
-                           && length <= HQ_RING_MAX_ARM_LENGTH)
-                        {
-                            const Direction firstDir = route.front();
-                            if(firstDir != Direction::NorthWest && hqFlag->getRoute(firstDir) == nullptr)
-                            {
-                                bool flagReady = (eastFlag != nullptr) || aii.SetFlag(eastPos);
-                                if(flagReady && aii.BuildRoad(hqFlagPos, false, route))
-                                    return; // Schritt 2 erledigt, naechster Tick schliesst den Kreis
-                            }
-                        }
-                        hqRingFlagEastPos_.reset();
-                        hqRingRetryAfterGF_ = currentGF_ + HQ_RING_RETRY_COOLDOWN_GF;
-                    } else
-                    {
-                        // Schritt 3: Kreis schliessen (West-Ringfahne <-> Ost-Ringfahne noerdlich um das HQ)
-                        if(!areFlagsConnectedWithout(westFlag, eastFlag, hqFlag, 3u))
-                        {
-                            std::vector<Direction> closeRoute;
-                            unsigned closeLen = 0u;
-                            if(aii.findFreePathForNewRoad(westPos, eastPos, &closeRoute, &closeLen)
-                               && !closeRoute.empty() && closeLen <= HQ_RING_MAX_ARM_LENGTH
-                               && !routePassesThrough(westPos, closeRoute, hqFlagPos))
-                            {
-                                if(aii.BuildRoad(westPos, false, closeRoute))
-                                    return; // Schritt 3 erledigt: HQ-Kreis ist geschlossen!
-                            }
-                            hqRingRetryAfterGF_ = currentGF_ + HQ_RING_RETRY_COOLDOWN_GF;
-                        } else
-                        {
-                            hqRingCompleted_ = true;
-                        }
-                    }
-                } else
-                {
-                    hqRingRetryAfterGF_ = currentGF_ + HQ_RING_RETRY_COOLDOWN_GF;
-                }
-            }
-        } else
-        {
-            hqRingRetryAfterGF_ = currentGF_ + HQ_RING_RETRY_COOLDOWN_GF;
-        }
-    }
-
     const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
     if(mainFlags.size() < 2u)
         return;
 
-    // ------------------------------------------------------------------------
-    // Phase 1: Sternfoermige Ausgaenge direkt am Hauptquartier ausbauen
-    //          (Phase 2 fuer doppelte Querstrassen im HQ-Umfeld bewusst entfernt)
-    // ------------------------------------------------------------------------
+    // Sternfoermige Ausgaenge direkt am Hauptquartier ueber moeglichst kurze, gerade Direktwege ausbauen
     const unsigned hqRoadCount = countFlagRoadConnections(hqFlag);
     if(hqRoadCount < HQ_STAR_TARGET_ROUTES)
     {
@@ -3014,7 +2702,7 @@ void SmartFairAI::optimizeHqRoadNetwork()
 
         if(!starTargets.empty())
         {
-            const size_t checkLimit = std::min<size_t>(starTargets.size(), 20u);
+            const size_t checkLimit = std::min<size_t>(starTargets.size(), 24u);
             std::partial_sort(starTargets.begin(), starTargets.begin() + static_cast<std::ptrdiff_t>(checkLimit),
                               starTargets.end(),
                               [](const StarTarget& a, const StarTarget& b) { return a.dist < b.dist; });
@@ -3026,11 +2714,16 @@ void SmartFairAI::optimizeHqRoadNetwork()
             {
                 const noFlag* target = starTargets[i].flag;
                 const MapPoint targetPos = target->getPos();
+                const unsigned approxDist = starTargets[i].dist;
+
                 std::vector<Direction> route;
-                unsigned length = 0u;
-                if(!aii.findFreePathForNewRoad(hqFlagPos, targetPos, &route, &length))
+                unsigned rawLength = 0u;
+                if(!aii.findFreePathForNewRoad(hqFlagPos, targetPos, &route, &rawLength))
                     continue;
-                if(route.empty() || length > HQ_STAR_ROAD_RADIUS + 1u)
+
+                const unsigned stepLen = static_cast<unsigned>(route.size());
+                // Nur kurze, moeglichst gerade Stern-Strahlen bauen (keine verwundenen Umwege)
+                if(stepLen == 0u || stepLen > 12u || stepLen > approxDist + 2u)
                     continue;
 
                 // Zwingend einen noch freien Strassenausgang der HQ-Fahne nutzen
@@ -3042,12 +2735,15 @@ void SmartFairAI::optimizeHqRoadNetwork()
                     continue;
 
                 const unsigned hops = getRoadHopsBetweenFlags(hqFlag, target, 6u);
+                if(hops < 2u)
+                    continue;
+
                 const unsigned castleCrossings = countCastleSpotsOnRoad(gwb, aii, hqFlagPos, targetPos, route);
 
-                double score = 60.0 + static_cast<double>(hops) * 12.0 - static_cast<double>(length) * 3.5
-                               - static_cast<double>(castleCrossings) * 10.0;
+                double score = 70.0 + static_cast<double>(hops) * 10.0 - static_cast<double>(stepLen) * 7.5
+                               - static_cast<double>(castleCrossings) * 6.0;
                 if(countFlagRoadConnections(target) < 2u)
-                    score += 20.0;
+                    score += 12.0;
 
                 if(score > bestScore)
                 {
@@ -3376,8 +3072,8 @@ void SmartFairAI::optimizeRoadFlags()
 
     std::unordered_set<const RoadSegment*> visitedSegments;
 
-    unsigned flagsPlacedThisTick = 0;
-    constexpr unsigned maxFlagsPerTick = 3;
+    unsigned flagsPlacedThisTick = 0u;
+    constexpr unsigned maxFlagsPerTick = 6u;
 
     for(const noFlag* flag : collectFlags(aii))
     {
@@ -3391,24 +3087,47 @@ void SmartFairAI::optimizeRoadFlags()
                 continue;
 
             const unsigned length = seg->getLength();
-            if(length < 4)
+            if(length < 4u)
                 continue;
 
-            const unsigned targetStep = length / 2;
+            // Alle Zwischenpunkte der Strasse sammeln und moeglichst mittig splitten
+            // (so hat jede Strasse alle 2-3 Felder eine Fahne -> schnelle Traeger & kurze Andockwege)
+            std::vector<MapPoint> segTiles;
+            segTiles.reserve(length);
             MapPoint curPos = flag->getPos();
-
-            for(unsigned step = 0; step < targetStep; ++step)
-                curPos = gwb.getNeighbour(curPos, seg->getRoute(step));
-
-            if(canSafelyPlaceSplitFlag(curPos))
+            for(unsigned step = 0u; step + 1u < length; ++step)
             {
-                if(aii.SetFlag(curPos))
+                curPos = gwb.getNeighbour(curPos, seg->getRoute(step));
+                if(!curPos.isValid())
+                    break;
+                segTiles.push_back(curPos);
+            }
+            if(segTiles.size() < 3u)
+                continue;
+
+            const unsigned midIdx = static_cast<unsigned>(segTiles.size() / 2u);
+            const std::array<unsigned, 3> tryOrder = {
+              midIdx,
+              (midIdx > 1u) ? (midIdx - 1u) : midIdx,
+              (midIdx + 2u < segTiles.size()) ? (midIdx + 1u) : midIdx,
+            };
+
+            for(const unsigned idx : tryOrder)
+            {
+                if(idx == 0u || idx + 1u >= segTiles.size())
+                    continue;
+                if(canSafelyPlaceSplitFlag(segTiles[idx]))
                 {
-                    ++flagsPlacedThisTick;
-                    if(flagsPlacedThisTick >= maxFlagsPerTick)
+                    if(aii.SetFlag(segTiles[idx]))
+                    {
+                        ++flagsPlacedThisTick;
                         break;
+                    }
                 }
             }
+
+            if(flagsPlacedThisTick >= maxFlagsPerTick)
+                break;
         }
     }
 }
@@ -3498,15 +3217,57 @@ bool SmartFairAI::canSafelyPlaceSplitFlag(MapPoint pos) const
     if(isNearAnyFarm(pos, 2))
         return false;
 
-    const MapPoint nwNeighbour = gwb.getNeighbour(pos, Direction::NorthWest);
-    if(nwNeighbour.isValid())
+    // Hinweis: Eine Fahne auf pos blockiert NICHT einen Burg-Bauplatz auf NW(pos) -
+    // im Gegenteil, ein Gebaeude auf NW(pos) wuerde pos direkt als eigene Fahne mitnutzen.
+    return true;
+}
+
+std::optional<MapPoint> SmartFairAI::findCloserRoadSplitPoint(MapPoint startFlagPos, unsigned maxDistExclusive) const
+{
+    if(!startFlagPos.isValid() || maxDistExclusive <= 2u)
+        return std::nullopt;
+
+    std::unordered_set<const RoadSegment*> visitedSegs;
+    std::optional<MapPoint> bestSplit;
+    unsigned bestDist = maxDistExclusive;
+
+    for(const noFlag* flag : collectMainNetworkFlags())
     {
-        const BuildingQuality bq = aii.getBuildingQuality(nwNeighbour);
-        if(bq == BuildingQuality::Castle || bq == BuildingQuality::Harbor)
-            return false;
+        if(!flag)
+            continue;
+        for(const Direction dir : helpers::EnumRange<Direction>{})
+        {
+            const RoadSegment* seg = flag->getRoute(dir);
+            if(!isRoadToFlag(seg) || seg->getF1() != flag || !visitedSegs.insert(seg).second)
+                continue;
+
+            const unsigned len = seg->getLength();
+            if(len < 4u)
+                continue;
+
+            MapPoint cur = flag->getPos();
+            for(unsigned step = 0u; step + 1u < len; ++step)
+            {
+                cur = gwb.getNeighbour(cur, seg->getRoute(step));
+                if(!cur.isValid())
+                    break;
+                // Mindestens 2 Schritte Abstand zu beiden Endfahnen der Strasse
+                if(step < 1u || step + 2u >= len)
+                    continue;
+                if(!canSafelyPlaceSplitFlag(cur))
+                    continue;
+
+                const unsigned d = gwb.calcDistance(startFlagPos, cur);
+                if(d >= 2u && d < bestDist)
+                {
+                    bestDist = d;
+                    bestSplit = cur;
+                }
+            }
+        }
     }
 
-    return true;
+    return bestSplit;
 }
 
 bool SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback)
@@ -3527,33 +3288,57 @@ bool SmartFairAI::connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowF
             return true;
     }
 
-    // Baustellenweg strikt an der naechstmoeglichen erreichbaren Fahne im Hauptnetz andocken
-    // (bauernhofschonende Route nur bei identischer minimaler Weglaenge bevorzugen, kein Umweg zum HQ)
-    const unsigned maxLen = allowFallback ? 32u : 24u;
-    std::optional<RoadPathResult> shortestAny = findShortestRoadToNetwork(flagPos, maxLen, false, buildingPos);
-    if(!shortestAny.has_value() || shortestAny->route.empty())
+    // Generell den global kuerzesten Weg (minimale Feldanzahl) zur naechstmoeglichen Fahne oder Strassen-T-Kreuzung
+    // waehlen; Bauernhof-Schonung greift nur noch als Tie-Breaker bei exakt gleicher kuerzester Weglaenge
+    const unsigned maxLen = allowFallback ? 36u : 26u;
+    const std::optional<RoadPathResult> best =
+      findShortestRoadToNetwork(flagPos, maxLen, false, buildingPos, true);
+
+    const unsigned bestLen =
+      (best.has_value() && !best->route.empty()) ? static_cast<unsigned>(best->route.size()) : (maxLen + 1u);
+
+    // Falls eine noch ungesplittete Hauptstrasse deutlich naeher vorbeilaueft als die beste bestehende Fahne,
+    // einmalig direkt eine T-Kreuzungsfahne auf dieser Strasse setzen und am naechsten NWF-Tick andocken
+    const unsigned siteKey = static_cast<unsigned>(buildingPos.y) * gwb.getWidth() + buildingPos.x;
+    if((!best.has_value() || !best->needsTargetFlag) && bestLen > 4u
+       && roadSplitAttempted_.find(siteKey) == roadSplitAttempted_.end())
+    {
+        if(const std::optional<MapPoint> splitPt = findCloserRoadSplitPoint(flagPos, bestLen - 2u))
+        {
+            if(aii.SetFlag(*splitPt))
+            {
+                roadSplitAttempted_.insert(siteKey);
+                nextConnectGF_ = currentGF_ + 1u;
+                return false;
+            }
+        }
+    }
+
+    if(!best.has_value() || best->route.empty())
         return false;
 
-    const unsigned shortestLen = static_cast<unsigned>(shortestAny->route.size());
-    std::optional<RoadPathResult> best = findShortestRoadToNetwork(flagPos, shortestLen, true, buildingPos);
-    if(!best.has_value() || best->route.size() > shortestAny->route.size())
-        best = std::move(shortestAny);
+    if(best->needsTargetFlag)
+        aii.SetFlag(best->targetFlag);
 
     return aii.BuildRoad(flagPos, false, best->route);
 }
 
 std::optional<SmartFairAI::RoadPathResult>
 SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck,
-                                       MapPoint forbiddenPoint) const
+                                       MapPoint forbiddenPoint, bool allowRoadSplits) const
 {
-    struct FlagCandidate
+    struct TargetCandidate
     {
         unsigned approxDist;
         MapPoint pos;
+        bool needsFlag;
     };
 
-    std::vector<FlagCandidate> candidates;
-    for(const noFlag* netFlag : collectMainNetworkFlags())
+    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    std::vector<TargetCandidate> candidates;
+    candidates.reserve(mainFlags.size() * 2u);
+
+    for(const noFlag* netFlag : mainFlags)
     {
         if(!netFlag)
             continue;
@@ -3566,36 +3351,142 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
         if(approxDist == 0u || approxDist > maxLength)
             continue;
 
-        candidates.push_back({approxDist, targetPos});
+        candidates.push_back({approxDist, targetPos, false});
     }
 
-    std::sort(candidates.begin(), candidates.end(),
-              [](const FlagCandidate& a, const FlagCandidate& b) { return a.approxDist < b.approxDist; });
+    // Optional auch gueltige T-Kreuzungspunkte auf noch ungesplitteten Hauptstrassen als Ziel aufnehmen
+    if(allowRoadSplits)
+    {
+        std::unordered_set<const RoadSegment*> visitedSegs;
+        for(const noFlag* netFlag : mainFlags)
+        {
+            if(!netFlag)
+                continue;
+            for(const Direction dir : helpers::EnumRange<Direction>{})
+            {
+                const RoadSegment* seg = netFlag->getRoute(dir);
+                if(!isRoadToFlag(seg) || seg->getF1() != netFlag || !visitedSegs.insert(seg).second)
+                    continue;
+
+                const unsigned segLen = seg->getLength();
+                if(segLen < 4u)
+                    continue;
+
+                MapPoint cur = netFlag->getPos();
+                for(unsigned step = 0u; step + 1u < segLen; ++step)
+                {
+                    cur = gwb.getNeighbour(cur, seg->getRoute(step));
+                    if(!cur.isValid())
+                        break;
+                    if(step < 1u || step + 2u >= segLen)
+                        continue;
+
+                    const unsigned approxDist = gwb.calcDistance(startFlagPos, cur);
+                    if(approxDist < 2u || approxDist > maxLength)
+                        continue;
+                    if(!canSafelyPlaceSplitFlag(cur))
+                        continue;
+
+                    candidates.push_back({approxDist, cur, true});
+                }
+            }
+        }
+    }
+
+    std::sort(candidates.begin(), candidates.end(), [](const TargetCandidate& a, const TargetCandidate& b) {
+        if(a.approxDist != b.approxDist)
+            return a.approxDist < b.approxDist;
+        return a.needsFlag < b.needsFlag;
+    });
+
+    auto findRouteAvoidingForbidden = [&](MapPoint targetPos, std::vector<Direction>& outRoute) -> bool {
+        std::vector<Direction> directRoute;
+        unsigned rawLen = 0u;
+        if(aii.findFreePathForNewRoad(startFlagPos, targetPos, &directRoute, &rawLen) && !directRoute.empty())
+        {
+            if(!routePassesThrough(startFlagPos, directRoute, forbiddenPoint))
+            {
+                outRoute = std::move(directRoute);
+                return true;
+            }
+        }
+
+        // Falls der direkte Weg durch eine noch nicht gesetzte Baustelle (forbiddenPoint) fuehrte:
+        // kuerzesten 1-Feld-Umweg ueber die freien Nachbarfelder von startFlagPos suchen
+        if(!forbiddenPoint.isValid())
+            return false;
+
+        unsigned bestDetourLen = std::numeric_limits<unsigned>::max();
+        std::vector<Direction> bestDetour;
+
+        for(const Direction firstDir : helpers::EnumRange<Direction>{})
+        {
+            const MapPoint nb = gwb.getNeighbour(startFlagPos, firstDir);
+            if(!nb.isValid() || nb == forbiddenPoint || !aii.isOwnTerritory(nb))
+                continue;
+            if(!aii.isObjectTypeOnNode(nb, NodalObjectType::Nothing))
+                continue;
+
+            std::vector<Direction> subRoute;
+            unsigned subRawLen = 0u;
+            if(!aii.findFreePathForNewRoad(nb, targetPos, &subRoute, &subRawLen) || subRoute.empty())
+                continue;
+            if(routePassesThrough(nb, subRoute, forbiddenPoint) || routePassesThrough(nb, subRoute, startFlagPos))
+                continue;
+
+            const unsigned totalLen = static_cast<unsigned>(subRoute.size()) + 1u;
+            if(totalLen < bestDetourLen)
+            {
+                bestDetourLen = totalLen;
+                bestDetour.clear();
+                bestDetour.reserve(totalLen);
+                bestDetour.push_back(firstDir);
+                bestDetour.insert(bestDetour.end(), subRoute.begin(), subRoute.end());
+            }
+        }
+
+        if(bestDetour.empty())
+            return false;
+
+        outRoute = std::move(bestDetour);
+        return true;
+    };
 
     std::optional<RoadPathResult> bestResult;
     unsigned bestLength = std::numeric_limits<unsigned>::max();
+    bool bestFarmSafe = false;
+    bool bestNeedsFlag = true;
 
-    for(const FlagCandidate& cand : candidates)
+    for(const TargetCandidate& cand : candidates)
     {
-        if(cand.approxDist >= bestLength)
+        if(cand.approxDist > bestLength)
             break;
 
         std::vector<Direction> route;
-        unsigned length = 0u;
-        if(!aii.findFreePathForNewRoad(startFlagPos, cand.pos, &route, &length))
+        if(!findRouteAvoidingForbidden(cand.pos, route))
             continue;
 
-        if(route.empty() || length > maxLength || length >= bestLength)
+        const unsigned stepLen = static_cast<unsigned>(route.size());
+        if(stepLen == 0u || stepLen > maxLength || stepLen > bestLength)
             continue;
 
-        if(routePassesThrough(startFlagPos, route, forbiddenPoint))
+        const bool farmSafe = isRoadPathSafeForFarms(startFlagPos, cand.pos, route);
+        if(strictFarmCheck && !farmSafe)
             continue;
 
-        if(strictFarmCheck && !isRoadPathSafeForFarms(startFlagPos, cand.pos, route))
-            continue;
+        // Bei gleicher minimaler Weglaenge: bestehende Fahne vor neuem Split und bauernhofschonend bevorzugen
+        if(stepLen == bestLength)
+        {
+            if(cand.needsFlag && !bestNeedsFlag)
+                continue;
+            if(cand.needsFlag == bestNeedsFlag && (!farmSafe || bestFarmSafe))
+                continue;
+        }
 
-        bestLength = length;
-        bestResult = RoadPathResult{cand.pos, std::move(route)};
+        bestLength = stepLen;
+        bestFarmSafe = farmSafe;
+        bestNeedsFlag = cand.needsFlag;
+        bestResult = RoadPathResult{cand.pos, std::move(route), cand.needsFlag};
     }
 
     return bestResult;
