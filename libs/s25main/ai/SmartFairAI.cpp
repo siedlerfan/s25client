@@ -33,6 +33,11 @@
 namespace {
 constexpr unsigned MAX_TOTAL_MINES = 10u;
 constexpr unsigned MAX_QUARRIES = 4u;
+constexpr unsigned MAX_FISHERIES = 6u;
+constexpr unsigned MAX_HUNTERS = 4u;
+constexpr unsigned MAX_FARMS = 7u;
+constexpr unsigned FARM_MIN_TILES_NORMAL = 7u;
+constexpr unsigned FARM_MIN_TILES_EMERGENCY = 4u;
 constexpr unsigned MAX_STOREHOUSES = 6u;
 constexpr unsigned STOREHOUSE_MIN_SPACING = 18u;
 constexpr unsigned STOREHOUSE_IDEAL_SPACING = 22u;
@@ -283,6 +288,103 @@ template<typename FlagT>
 unsigned queryFlagWareCountImpl(const FlagT*, ApiPriorityTag<0>)
 {
     return 0u;
+}
+
+/// Prueft, ob eine TerrainDesc-Instanz fruchtbares Gruenland (Vital) repraesentiert
+template<typename DescT>
+auto isTerrainDescVitalImpl(const DescT& desc, ApiPriorityTag<3>) -> decltype(static_cast<bool>(desc.isVital()))
+{
+    return static_cast<bool>(desc.isVital());
+}
+template<typename DescT>
+auto isTerrainDescVitalImpl(const DescT& desc, ApiPriorityTag<2>) -> decltype(static_cast<bool>(desc.IsVital()))
+{
+    return static_cast<bool>(desc.IsVital());
+}
+template<typename DescT>
+auto isTerrainDescVitalImpl(const DescT& desc, ApiPriorityTag<1>) -> decltype(static_cast<bool>(desc.humidity > 0))
+{
+    return desc.humidity > 0;
+}
+
+/// Prueft ueber Engine-Terrain-API (SFINAE-sicher), ob ein einzelner Kartenpunkt echtes Gruenland (kein Sand/Wueste) ist.
+/// Rueckgabe: {konnteExaktGeprueftWerden, istGruenland}
+template<typename WorldT, typename AiT>
+auto queryExactVitalTileImpl(const WorldT& world, const AiT&, MapPoint pt, ApiPriorityTag<5>)
+  -> decltype(static_cast<bool>(world.isVital(pt)), std::pair<bool, bool>{})
+{
+    return {true, static_cast<bool>(world.isVital(pt))};
+}
+template<typename WorldT, typename AiT>
+auto queryExactVitalTileImpl(const WorldT& world, const AiT&, MapPoint pt, ApiPriorityTag<4>)
+  -> decltype(static_cast<bool>(world.IsVital(pt)), std::pair<bool, bool>{})
+{
+    return {true, static_cast<bool>(world.IsVital(pt))};
+}
+template<typename WorldT, typename AiT>
+auto queryExactVitalTileImpl(const WorldT& world, const AiT&, MapPoint pt, ApiPriorityTag<3>)
+  -> decltype(isTerrainDescVitalImpl(world.getDescription().get(world.getNode(pt).t1), ApiPriorityTag<3>{}),
+              std::pair<bool, bool>{})
+{
+    const auto& desc = world.getDescription();
+    auto triVital = [&](MapPoint p, bool second) -> bool {
+        if(!p.isValid())
+            return false;
+        const auto& n = world.getNode(p);
+        return isTerrainDescVitalImpl(desc.get(second ? n.t2 : n.t1), ApiPriorityTag<3>{});
+    };
+
+    // Alle 6 angrenzenden Dreiecke um den Knoten pt muessen fruchtbares Gruenland sein (wie bei nofFarmhand)
+    const MapPoint w = world.getNeighbour(pt, Direction::West);
+    const MapPoint nw = world.getNeighbour(pt, Direction::NorthWest);
+    const MapPoint ne = world.getNeighbour(pt, Direction::NorthEast);
+    const bool allSixVital = triVital(pt, false) && triVital(pt, true) && triVital(w, true) && triVital(nw, false)
+                             && triVital(nw, true) && triVital(ne, false);
+    return {true, allSixVital};
+}
+template<typename WorldT, typename AiT>
+auto queryExactVitalTileImpl(const WorldT& world, const AiT&, MapPoint pt, ApiPriorityTag<2>)
+  -> decltype(isTerrainDescVitalImpl(world.GetDescription().get(world.getNode(pt).t1), ApiPriorityTag<3>{}),
+              std::pair<bool, bool>{})
+{
+    const auto& desc = world.GetDescription();
+    auto triVital = [&](MapPoint p, bool second) -> bool {
+        if(!p.isValid())
+            return false;
+        const auto& n = world.getNode(p);
+        return isTerrainDescVitalImpl(desc.get(second ? n.t2 : n.t1), ApiPriorityTag<3>{});
+    };
+
+    const MapPoint w = world.getNeighbour(pt, Direction::West);
+    const MapPoint nw = world.getNeighbour(pt, Direction::NorthWest);
+    const MapPoint ne = world.getNeighbour(pt, Direction::NorthEast);
+    const bool allSixVital = triVital(pt, false) && triVital(pt, true) && triVital(w, true) && triVital(nw, false)
+                             && triVital(nw, true) && triVital(ne, false);
+    return {true, allSixVital};
+}
+template<typename WorldT, typename AiT,
+         typename ResT = decltype(std::declval<const AiT&>().getSurfaceResource(std::declval<MapPoint>()))>
+auto queryExactVitalTileImpl(const WorldT&, const AiT& aii, MapPoint pt, ApiPriorityTag<1>)
+  -> decltype(ResT::Plantspace, std::pair<bool, bool>{})
+{
+    return {true, aii.getSurfaceResource(pt) == ResT::Plantspace};
+}
+template<typename WorldT, typename AiT>
+std::pair<bool, bool> queryExactVitalTileImpl(const WorldT&, const AiT&, MapPoint, ApiPriorityTag<0>)
+{
+    return {false, false};
+}
+
+/// Prueft, ob ein einzelnes Feld echtes bepflanzbares Gruenland ist (kein Sand/Wueste/Strand/Berg)
+bool isVitalMeadowTile(const GameWorldBase& gwb, const AIInterface& aii, MapPoint pt)
+{
+    if(!pt.isValid())
+        return false;
+    const auto [exactAvailable, isVital] = queryExactVitalTileImpl(gwb, aii, pt, ApiPriorityTag<5>{});
+    if(exactAvailable)
+        return isVital;
+    // Fallback, falls keine direkte Terrain-API verfuegbar ist
+    return aii.calcResourceValue(pt, AIResource::Plantspace) >= 24;
 }
 
 /// Liefert die Anzahl der aktuell auf einer Fahne wartenden Waren (0..8)
@@ -557,6 +659,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     eco.gold = inv.goods[GoodType::Gold];
     eco.coins = inv.goods[GoodType::Coins];
     eco.beer = inv.goods[GoodType::Beer];
+    eco.grain = inv.goods[GoodType::Grain];
     eco.foodTotal = inv.goods[GoodType::Bread] + inv.goods[GoodType::Fish] + inv.goods[GoodType::Meat];
 
     // Echte freie Soldaten sowie Waffen direkt ueber alle Lagerhaeuser/HQ summieren
@@ -711,10 +814,12 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
     const auto selectFarmComplexStep = [&](unsigned targetFarms, bool wantMeat,
                                            unsigned targetMeatChains) -> std::optional<BuildRequest> {
-        if(eco.farms < targetFarms && canPlace(BuildingType::Farm))
+        // Bei hohem Getreide-Ueberschuss keinen weiteren Hof erzwingen, sondern erst Verarbeiter bauen
+        const bool grainSurplus = (eco.farms >= 2u && eco.grain >= 16u);
+        if(eco.farms < targetFarms && !grainSurplus && canPlace(BuildingType::Farm))
             return BuildRequest{BuildingType::Farm};
 
-        if(eco.farms >= targetFarms)
+        if(eco.farms >= targetFarms || grainSurplus)
         {
             if(eco.mills < targetFarms && canPlace(BuildingType::Mill))
                 return BuildRequest{BuildingType::Mill};
@@ -911,6 +1016,17 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
         return BuildRequest{BuildingType::Quarry};
 
+    // Fischer & Jaeger dynamisch nach Kuesten-/Wildangebot, Reichsgroesse & Nahrungsbedarf skalieren
+    const unsigned desiredFisheries = getDesiredFisheries(eco);
+    const unsigned desiredHunters = getDesiredHunters(eco);
+    if(eco.foodTotal < 12u)
+    {
+        if(eco.fisheries < desiredFisheries && canPlace(BuildingType::Fishery))
+            return BuildRequest{BuildingType::Fishery};
+        if(eco.hunters < desiredHunters && canPlace(BuildingType::Hunter))
+            return BuildRequest{BuildingType::Hunter};
+    }
+
     const bool hasFoodForMines = (eco.fisheries >= 1 || eco.hunters >= 1 || eco.bakeries >= 1 || eco.foodTotal >= 4);
 
     // Stufe 5b: Basis-Bergbau bis 4 Minen (typisch: 1 Gold, 2 Kohle, 1 Eisen)
@@ -920,9 +1036,24 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{*nextMine};
     }
 
+    // Bedarfssteuerung Getreide: Wenn Verbraucher (Muehlen/Schweinezucht/Brauerei) trockenlaufen
+    // (z.B. auf kargen Karten mit kleineren Wiesen), flexibel zusaetzliche Bauernhoefe nachbauen
+    const unsigned grainConsumers = eco.mills + eco.pigFarms + eco.breweries;
+    if(eco.farms >= 1u && eco.farms < MAX_FARMS && grainConsumers >= 2u && eco.grain < 4u
+       && eco.farms < grainConsumers + 1u && canPlace(BuildingType::Farm))
+    {
+        return BuildRequest{BuildingType::Farm};
+    }
+
     // Stufe 5c: Zweiter Bauernhof-Komplex + erste Fleischversorgung (verzahnt vor weiterem Minenausbau)
     if(const std::optional<BuildRequest> step = selectFarmComplexStep(2u, true, 1u))
         return step;
+
+    // Weitere Fischer & Jaeger an freien Kuesten-/Waldabschnitten nachziehen
+    if(eco.fisheries < desiredFisheries && canPlace(BuildingType::Fishery))
+        return BuildRequest{BuildingType::Fishery};
+    if(eco.hunters < desiredHunters && canPlace(BuildingType::Hunter))
+        return BuildRequest{BuildingType::Hunter};
 
     // Stufe 6a: Mittlerer Bergbau bis 7 Minen (typisch: 2 Gold, 3 Kohle, 2 Eisen)
     if(eco.getTotalMines() < 7u)
@@ -951,6 +1082,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(const std::optional<BuildRequest> step = selectFarmComplexStep(5u, true, 2u))
             return step;
     }
+
+    // Lategame-Getreidebedarf: bei knappem Getreidebestand weitere Hoefe bis MAX_FARMS zulassen
+    if(eco.farms < MAX_FARMS && eco.grain < 4u && grainConsumers >= eco.farms && canPlace(BuildingType::Farm))
+        return BuildRequest{BuildingType::Farm};
 
     // Zusaetzliche Front-Katapulte, falls oben fuer den Wirtschaftsaufbau zurueckgestellt
     if(wantsExtraFrontCatapult)
@@ -1331,6 +1466,47 @@ unsigned SmartFairAI::getDesiredQuarries(const EconomyState& eco) const
         desired = MAX_QUARRIES;
     }
     return std::min(desired, MAX_QUARRIES);
+}
+
+unsigned SmartFairAI::getDesiredFisheries(const EconomyState& eco) const
+{
+    // Dynamische Fischer-Skalierung (2..6) entlang langer Kuesten je nach Ausbaustufe & Nahrungsbedarf
+    unsigned desired = 2u;
+    if(eco.militaryBuildings >= 5u || eco.getTotalMines() >= 2u)
+        desired = 3u;
+    if(eco.militaryBuildings >= 8u || eco.getTotalMines() >= 4u || eco.foodTotal < 12u)
+        desired = 4u;
+    if(eco.militaryBuildings >= 12u || eco.getTotalMines() >= 7u || eco.foodTotal < 16u)
+        desired = 5u;
+    if(eco.getTotalMines() >= 8u && eco.foodTotal < 20u)
+        desired = MAX_FISHERIES;
+
+    // Ohne Schlosserei/Eisen nur so weit skalieren, wie Angeln/Fischer vorhanden sind (Basis 2 bleibt immer erlaubt)
+    const Inventory& inv = aii.getInventory();
+    const bool canForgeTools = (eco.metalworks >= 1u || eco.ironSmelters >= 1u);
+    const unsigned maxStaffable =
+      inv.people[Job::Fisher] + inv.goods[GoodType::RodAndLine] + (canForgeTools ? MAX_FISHERIES : 0u);
+    desired = std::min(desired, std::max(2u, maxStaffable));
+    return std::min(desired, MAX_FISHERIES);
+}
+
+unsigned SmartFairAI::getDesiredHunters(const EconomyState& eco) const
+{
+    // Dynamische Jaeger-Skalierung (1..4) je nach Reichsgroesse & Nahrungsbedarf
+    unsigned desired = 1u;
+    if(eco.militaryBuildings >= 6u || eco.getTotalMines() >= 3u)
+        desired = 2u;
+    if(eco.militaryBuildings >= 10u || eco.getTotalMines() >= 6u)
+        desired = 3u;
+    if(eco.militaryBuildings >= 15u || (eco.getTotalMines() >= 8u && eco.foodTotal < 18u))
+        desired = MAX_HUNTERS;
+
+    const Inventory& inv = aii.getInventory();
+    const bool canForgeTools = (eco.metalworks >= 1u || eco.ironSmelters >= 1u);
+    const unsigned maxStaffable =
+      inv.people[Job::Hunter] + inv.goods[GoodType::Bow] + (canForgeTools ? MAX_HUNTERS : 0u);
+    desired = std::min(desired, std::max(1u, maxStaffable));
+    return std::min(desired, MAX_HUNTERS);
 }
 
 bool SmartFairAI::hasActiveStorehouseSite() const
@@ -2088,6 +2264,71 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         {
             demolishWithStubFlag(quarry, key);
             activeTrackedKeys.erase(key);
+        }
+    }
+
+    // 2b. Leergefischte Fischerhuetten (kein Fisch mehr im Wasser oder dauerhaft 0% Produktivitaet) abreissen,
+    //     damit der Fischer an einem frischen Kuestenabschnitt neu gebaut wird
+    for(const nobUsual* fishery : aii.getBuildings(BuildingType::Fishery))
+    {
+        if(!fishery)
+            continue;
+
+        const MapPoint pos = fishery->getPos();
+        const unsigned key = encode(pos);
+        activeTrackedKeys.insert(key);
+
+        const auto [it, inserted] = buildingFirstSeenGF_.emplace(key, currentGF);
+        const unsigned age = currentGF - it->second;
+        if(inserted || age < 250u)
+            continue;
+
+        const bool noFishLeft = (aii.calcResourceValue(pos, AIResource::Fish) <= 0);
+        if(noFishLeft)
+        {
+            demolishWithStubFlag(fishery, key);
+            activeTrackedKeys.erase(key);
+            continue;
+        }
+
+        if(!fishery->isProductionDisabled())
+        {
+            if(fishery->getProductivity() > 0)
+            {
+                mineExhaustionTicks_.erase(key);
+            } else if(++mineExhaustionTicks_[key] >= 12u)
+            {
+                demolishWithStubFlag(fishery, key);
+                activeTrackedKeys.erase(key);
+            }
+        }
+    }
+
+    // 2c. Dauerhaft unproduktive Jaeger (leergejagtes Revier: 0% ueber ~900 GF) abreissen/umsetzen
+    for(const nobUsual* hunter : aii.getBuildings(BuildingType::Hunter))
+    {
+        if(!hunter)
+            continue;
+
+        const MapPoint pos = hunter->getPos();
+        const unsigned key = encode(pos);
+        activeTrackedKeys.insert(key);
+
+        const auto [it, inserted] = buildingFirstSeenGF_.emplace(key, currentGF);
+        const unsigned age = currentGF - it->second;
+        if(inserted || age < 600u)
+            continue;
+
+        if(!hunter->isProductionDisabled())
+        {
+            if(hunter->getProductivity() > 0)
+            {
+                mineExhaustionTicks_.erase(key);
+            } else if(++mineExhaustionTicks_[key] >= 20u)
+            {
+                demolishWithStubFlag(hunter, key);
+                activeTrackedKeys.erase(key);
+            }
         }
     }
 
@@ -3527,7 +3768,7 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
         case BuildingType::Quarry: baseScore = evaluateQuarrySite(pos); break;
         case BuildingType::Fishery: baseScore = evaluateFisherySite(pos); break;
         case BuildingType::Hunter: baseScore = evaluateHunterSite(pos); break;
-        case BuildingType::Farm: baseScore = evaluateFarmSite(pos); break;
+        case BuildingType::Farm: baseScore = evaluateFarmSite(pos, eco); break;
 
         case BuildingType::Sawmill:
         case BuildingType::Mill:
@@ -3629,55 +3870,74 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
 double SmartFairAI::evaluateFisherySite(MapPoint pos) const
 {
     const int fishVal = aii.calcResourceValue(pos, AIResource::Fish);
-    if(fishVal <= 0)
+    if(fishVal < 4)
         return -1.0;
 
-    double score = static_cast<double>(fishVal) * 2.0;
-    if(aii.isBuildingNearby(BuildingType::Fishery, pos, 6))
-        score -= 45.0;
+    // Gleichmaessig entlang der Kueste verteilen (inkl. Baustellen pruefen)
+    const unsigned nearestFishery = distanceToNearestBuildingOrSite(pos, BuildingType::Fishery);
+    if(nearestFishery <= 5u)
+        return -1.0;
+
+    double score = static_cast<double>(fishVal) * 2.5;
+    if(nearestFishery <= 7u)
+        score -= 25.0;
 
     return score;
 }
 
 double SmartFairAI::evaluateHunterSite(MapPoint pos) const
 {
-    if(aii.isBuildingNearby(BuildingType::Hunter, pos, 10))
+    // Genuegend Revierabstand (inkl. Baustellen) fuer mehrere Jaeger auf grossen Wild-Karten
+    if(distanceToNearestBuildingOrSite(pos, BuildingType::Hunter) < 12u)
         return -1.0;
 
     const int woodVal = aii.calcResourceValue(pos, AIResource::Wood);
     const int plantVal = aii.calcResourceValue(pos, AIResource::Plantspace);
     const int habitat = woodVal + plantVal;
-    if(habitat < 40)
+    if(habitat < 45)
         return -1.0;
 
-    double score = static_cast<double>(habitat) * 0.6;
-    if(isNearCoreEconomy(pos, 18))
+    // Ausgewogenes Wald-/Wiesen-Revier (Wildtiere streifen an Waldraendern & offenen Flaechen) bevorzugen
+    double score = static_cast<double>(habitat) * 0.65 + static_cast<double>(std::min(woodVal, plantVal)) * 0.4;
+    if(isNearCoreEconomy(pos, 22))
         score += 10.0;
 
     return score;
 }
 
-double SmartFairAI::evaluateFarmSite(MapPoint pos) const
+double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) const
 {
     if(aii.isBuildingNearby(BuildingType::Farm, pos, 5))
         return -1.0;
     if(aii.isBuildingNearby(BuildingType::Forester, pos, 5))
         return -1.0;
 
-    const int plantSpace = aii.calcResourceValue(pos, AIResource::Plantspace);
-    if(plantSpace < 26)
+    // Echte bestellbare Gruenland-Felder im realen Bauern-Arbeitsradius (Radius 2, max. 17 Felder) zaehlen.
+    // Verhindert zuverlaessig Bauernhoefe auf Sand/Wueste mit nur 1-3 bestellbaren Feldern.
+    const unsigned farmableTiles = countFarmableTilesInRadius2(pos);
+    const unsigned minRequiredTiles = (eco.farms == 0u) ? FARM_MIN_TILES_EMERGENCY : FARM_MIN_TILES_NORMAL;
+    if(farmableTiles < minRequiredTiles)
         return -1.0;
 
-    // Grosse freie Ackerflaeche hat beim Bauernhof oberste Prioritaet (Effizienz geht vor Naehe)
-    double score = static_cast<double>(plantSpace) * 2.0;
+    // Real bestellbare Radius-2-Gruenflaeche dominiert das Scoring klar vor allen anderen Faktoren
+    double score = static_cast<double>(farmableTiles) * 14.0;
+    if(farmableTiles >= FARM_MIN_TILES_NORMAL)
+        score += 50.0;
+    if(isVitalMeadowTile(gwb, aii, pos))
+        score += 18.0;
+
+    // Zusatzbonus fuer offenes Umfeld (z.B. keine direkte Wald-/Fels-Enge)
+    const int plantSpace = aii.calcResourceValue(pos, AIResource::Plantspace);
+    score += std::min(25.0, static_cast<double>(std::max(0, plantSpace)) * 0.4);
+
     if(aii.isBuildingNearby(BuildingType::Farm, pos, 6))
         score -= 12.0;
     if(aii.isBuildingNearby(BuildingType::Forester, pos, 6))
         score -= 15.0;
     if(isNearCoreEconomy(pos, 24))
-        score += 15.0;
+        score += 12.0;
 
-    // Sanfter Bonus (nur wenn genuegend Ackerflaeche vorhanden), falls Muehle/Baeckerei/Brunnen guenstig liegen
+    // Sanfter Bonus (nur wenn genuegend Gruenland vorhanden), falls Muehle/Baeckerei/Brunnen guenstig liegen
     const unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
     const unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
     const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
@@ -4934,6 +5194,41 @@ bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, BuildingType desired
         return true;
     }
     return false;
+}
+
+unsigned SmartFairAI::countFarmableTilesInRadius2(MapPoint pos) const
+{
+    if(!pos.isValid())
+        return 0u;
+
+    const MapPoint farmFlag = gwb.getNeighbour(pos, Direction::SouthEast);
+    unsigned farmable = 0u;
+
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 2))
+    {
+        if(!pt.isValid() || pt == pos || pt == farmFlag)
+            continue;
+        if(!aii.isOwnTerritory(pt))
+            continue;
+        if(!aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
+            continue;
+
+        // Strassen, steile Haenge, Minen und benachbarte Fahnen ueber Bauqualitaet ausschliessen
+        const BuildingQuality bq = aii.getBuildingQuality(pt);
+        if(bq != BuildingQuality::Hut && bq != BuildingQuality::House && bq != BuildingQuality::Castle
+           && bq != BuildingQuality::Harbor)
+        {
+            continue;
+        }
+
+        // Echter Gruenland-Check (alle 6 Dreiecke Vital -> schliesst Sand, Wueste, Strand, Berg aus)
+        if(!isVitalMeadowTile(gwb, aii, pt))
+            continue;
+
+        ++farmable;
+    }
+
+    return farmable;
 }
 
 bool SmartFairAI::isFrontlineBuilding(MapPoint pos) const
