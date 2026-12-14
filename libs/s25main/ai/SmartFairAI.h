@@ -118,6 +118,15 @@ private:
         unsigned createdGF = 0u;
     };
 
+    struct AttackForceSummary
+    {
+        unsigned totalSoldiers = 0u;
+        unsigned strongSoldiers = 0u;
+        unsigned generals = 0u;
+        double totalPower = 0.0;
+        std::vector<double> powersDescending;
+    };
+
     EconomyState analyzeEconomy() const;
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines) const;
@@ -142,6 +151,7 @@ private:
     bool needsPeriodicExpansion(const EconomyState& eco) const;
 
     bool hasActiveReachableFront() const;
+    unsigned countActiveFrontCatapults() const;
     unsigned getMaxCatapults() const;
     bool isCatapultDue(const EconomyState& eco) const;
     bool hasHighPriorityCatapultSite(const EconomyState& eco) const;
@@ -210,9 +220,12 @@ private:
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
     void manageMilitaryAndCoins(unsigned currentGF, const EconomyState& eco);
     void evaluateTacticalAttacks();
-    unsigned countAvailableGenerals(MapPoint dest) const;
-    double scoreAttackTarget(const nobMilitary* enemyMil) const;
-    double scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary) const;
+    AttackForceSummary evaluateAvailableAttackForce(MapPoint dest) const;
+    double computeStrategicTargetBonus(MapPoint targetPos, uint8_t enemyOwner) const;
+    double scoreAttackTarget(const nobMilitary* enemyMil, double requiredRatio, unsigned stagnationGF,
+                             unsigned& outAttackCount) const;
+    double scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary, double requiredRatio,
+                                      unsigned stagnationGF, unsigned& outAttackCount) const;
 
     double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
@@ -249,6 +262,7 @@ private:
     std::unordered_map<unsigned, unsigned> tempUnreachableCooldown_;
     std::unordered_map<unsigned, unsigned> frontRotationCooldown_;
     std::unordered_map<unsigned, unsigned> coinCmdCooldown_;
+    std::unordered_map<unsigned, unsigned> attackTargetCooldown_;
     std::unordered_map<uint64_t, unsigned> congestedEdgeTicks_;
     std::unordered_map<uint64_t, unsigned> congestionBypassCooldown_;
     std::unordered_set<unsigned> pausedForesters_;
@@ -271,6 +285,8 @@ private:
     unsigned lastStorehouseBuildGF_ = 0u;
     unsigned lastMilitarySettingsGF_ = 0u;
     unsigned lastMountainProbeGF_ = 0u;
+    unsigned lastAttackGF_ = 0u;
+    unsigned frontContactStartGF_ = 0u;
     bool militarySettingsApplied_ = false;
 
     unsigned nextConnectGF_ = 0u;
