@@ -37,6 +37,7 @@ private:
         TrainingFallback,
         BorderStronghold,
         MountainExpansion,
+        OffensiveExpansion,
         AllDirectionExpansion
     };
 
@@ -82,6 +83,7 @@ private:
         unsigned pigFarms = 0;
         unsigned slaughterhouses = 0;
         unsigned breweries = 0;
+        unsigned donkeyBreeders = 0;
 
         unsigned coalMines = 0;
         unsigned ironMines = 0;
@@ -101,6 +103,7 @@ private:
         unsigned activeMilitaryExpansionSites = 0;
 
         unsigned getTotalMines() const { return coalMines + ironMines + graniteMines + goldMines; }
+        unsigned getOreMines() const { return coalMines + ironMines + goldMines; }
     };
 
     struct RoadPathResult
@@ -149,6 +152,9 @@ private:
     bool hasActiveStorehouseSite() const;
     bool needsForwardStorehouse() const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
+    bool hasActiveGoldEconomy() const;
+    bool hasEnemyTargetInSoldierAttackRange() const;
+    bool needsOffensiveExpansion(const EconomyState& eco) const;
 
     bool hasActiveReachableFront() const;
     unsigned countActiveFrontCatapults() const;
@@ -176,6 +182,8 @@ private:
     void manageMinesAndQuarries(unsigned currentGF);
     void manageCatapults(const EconomyState& eco);
     void manageArmories(const EconomyState& eco);
+    void manageToolProduction(const EconomyState& eco);
+    void manageCoalAndSurplusConsumers(const EconomyState& eco);
     void manageStorehouses();
 
     std::vector<const noFlag*> collectMainNetworkFlags() const;
@@ -213,6 +221,7 @@ private:
     double evaluateStorehouseSite(MapPoint pos) const;
     double evaluateMilitarySite(MapPoint pos, BuildingType type, const EconomyState& eco, MilitaryRole role) const;
     double evaluateMountainExpansionBonus(MapPoint pos, const EconomyState& eco) const;
+    double evaluateOffensiveExpansionBonus(MapPoint pos) const;
     double evaluateDirectionalExpansionBonus(MapPoint pos) const;
 
     void applyMilitarySettingsIfNeeded(unsigned currentGF);
@@ -250,6 +259,8 @@ private:
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
     const std::vector<MapPoint>& getEnemyBorderPoints() const;
+    const std::vector<MapPoint>& getMainNetworkFlagPositions() const;
+    const std::vector<const noFlag*>& getOwnedFlags() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
     std::vector<const nobMilitary*> findReachableEnemyMilitaryBuildings() const;
     std::vector<const nobBaseWarehouse*> findVisibleEnemyAttackableWarehouses() const;
@@ -265,6 +276,8 @@ private:
     std::unordered_map<unsigned, unsigned> attackTargetCooldown_;
     std::unordered_map<uint64_t, unsigned> congestedEdgeTicks_;
     std::unordered_map<uint64_t, unsigned> congestionBypassCooldown_;
+    std::unordered_map<unsigned, unsigned> deadEndFlagTicks_;
+    std::unordered_set<unsigned> depletedMineSpots_;
     std::unordered_set<unsigned> pausedForesters_;
     std::unordered_set<unsigned> roadSplitAttempted_;
 
@@ -277,6 +290,15 @@ private:
     unsigned trainingRotationHoldUntilGF_ = 0u;
 
     bool armoriesPausedForCongestion_ = false;
+    bool ironsmeltersPaused_ = false;
+    bool mintsPaused_ = false;
+    bool sawmillsPaused_ = false;
+    bool donkeyBreedersPaused_ = false;
+    bool toolSettingsApplied_ = false;
+    std::array<uint8_t, 12> lastToolWeights_ = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+
+    MapPoint lastPlannedSitePos_ = MapPoint::invalid();
+    unsigned lastPlannedSiteGF_ = 0u;
 
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
@@ -301,6 +323,8 @@ private:
     mutable std::vector<MapPoint> candidateCache_;
     mutable std::vector<MapPoint> unclaimedMountainCache_;
     mutable std::vector<MapPoint> enemyBorderCache_;
+    mutable std::vector<MapPoint> mainFlagPosCache_;
+    mutable std::vector<const noFlag*> ownedFlagsCache_;
     mutable bool candidateCacheValid_ = false;
 
     mutable std::vector<uint8_t> ownLandDistCache_;
