@@ -138,6 +138,7 @@ private:
     void planNextBuilding(const EconomyState& eco);
 
     bool isGoldDiscovered() const;
+    bool hasClaimableGoldForInfra() const;
     bool hasMintOrSite() const;
     bool hasDedicatedTrainingFortressOrSite() const;
     bool isBacklandBeingClearedForFortress() const;
@@ -146,12 +147,15 @@ private:
 
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
+    unsigned getAccessibleGraniteCount() const;
     unsigned getDesiredQuarries(const EconomyState& eco) const;
     unsigned getDesiredFisheries(const EconomyState& eco) const;
     unsigned getDesiredHunters(const EconomyState& eco) const;
     bool hasActiveStorehouseSite() const;
     bool needsForwardStorehouse() const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
+    bool needsGoldMountainExpansion(const EconomyState& eco) const;
+    bool needsMountainExpansion(const EconomyState& eco) const;
     bool hasActiveGoldEconomy() const;
     bool hasEnemyTargetInSoldierAttackRange() const;
     bool needsOffensiveExpansion(const EconomyState& eco) const;
@@ -258,6 +262,8 @@ private:
     void refreshMapCaches() const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
+    const std::vector<MapPoint>& getVisibleGoldSignPoints() const;
+    const std::vector<MapPoint>& getUnclaimedOreSignPoints() const;
     const std::vector<MapPoint>& getEnemyBorderPoints() const;
     const std::vector<MapPoint>& getMainNetworkFlagPositions() const;
     const std::vector<const noFlag*>& getOwnedFlags() const;
@@ -322,9 +328,12 @@ private:
 
     mutable std::vector<MapPoint> candidateCache_;
     mutable std::vector<MapPoint> unclaimedMountainCache_;
+    mutable std::vector<MapPoint> visibleGoldSignCache_;
+    mutable std::vector<MapPoint> unclaimedOreSignCache_;
     mutable std::vector<MapPoint> enemyBorderCache_;
     mutable std::vector<MapPoint> mainFlagPosCache_;
     mutable std::vector<const noFlag*> ownedFlagsCache_;
+    mutable unsigned accessibleGraniteCache_ = 0u;
     mutable bool candidateCacheValid_ = false;
 
     mutable std::vector<uint8_t> ownLandDistCache_;
