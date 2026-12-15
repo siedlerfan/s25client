@@ -32,8 +32,12 @@
 #include <utility>
 
 namespace {
-constexpr unsigned MAX_TOTAL_MINES = 10u;
-constexpr unsigned MAX_GRANITE_MINES = 2u;
+constexpr unsigned TARGET_GOLD_MINES = 2u;
+constexpr unsigned TARGET_COAL_MINES = 5u;
+constexpr unsigned TARGET_IRON_MINES = 2u;
+constexpr unsigned MAX_ORE_MINES = TARGET_GOLD_MINES + TARGET_COAL_MINES + TARGET_IRON_MINES; // 9 Erzminen
+constexpr unsigned MAX_GRANITE_MINES = 1u;                                                    // + 1 Granit-Reserve
+constexpr unsigned MAX_TOTAL_MINES = MAX_ORE_MINES + MAX_GRANITE_MINES;                       // = 10 Minen gesamt
 constexpr unsigned MAX_QUARRIES = 7u;
 constexpr unsigned MAX_FISHERIES = 6u;
 constexpr unsigned MAX_HUNTERS = 4u;
@@ -1095,11 +1099,11 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     }
 
     // 1. Goldmine hat hoechste Bergbau-Prioritaet, sobald ein Goldplatz im eigenen Gebiet baubar ist
-    if(eco.getOreMines() < MAX_TOTAL_MINES && eco.goldMines < 1u && canPlace(BuildingType::GoldMine))
+    if(eco.getOreMines() < MAX_ORE_MINES && eco.goldMines < 1u && canPlace(BuildingType::GoldMine))
         return BuildRequest{BuildingType::GoldMine};
 
     // Direkt zur Goldmine/Muenzpraegerei die erste Kohlemine hochziehen, damit die Anfangskohle nicht ausgeht
-    if(eco.getOreMines() < MAX_TOTAL_MINES && claimableGold && eco.coalMines < 1u && canPlace(BuildingType::CoalMine))
+    if(eco.getOreMines() < MAX_ORE_MINES && claimableGold && eco.coalMines < 1u && canPlace(BuildingType::CoalMine))
         return BuildRequest{BuildingType::CoalMine};
 
     // Muenzpraegerei erst bauen, sobald Gold real im Gebiet abbaubar oder im Bestand ist
@@ -1233,12 +1237,19 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const bool hasFoodForMines =
       (eco.fisheries >= 1u || eco.hunters >= 1u || eco.bakeries >= 1u || eco.foodTotal >= 3u);
 
-    // Stufe 4a: Frueher Basis-Bergbau ZUERST (Goldmine -> Kohleminen -> Eisenmine), BEVOR Schmelze, Schmiede oder
-    //           Brauerei gebaut werden - sichert die Kohleversorgung der Muenzpraegerei von Beginn an
-    if(eco.getOreMines() < 4u)
+    // Stufe 4a: Frueher Basis-Bergbau (1. Goldmine -> 1. Kohlemine -> 1. Eisenmine) ZUERST,
+    //           BEVOR Schmelze, Schmiede oder Brauerei gebaut werden
+    if(eco.getOreMines() < 3u)
     {
         if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines))
             return BuildRequest{*nextMine};
+    }
+
+    // Notfall-Ersatz-Granitmine (Slot 10): sofort einschieben, falls Oberflaechen-Steine frueh erschoepft sind
+    if(eco.graniteMines < MAX_GRANITE_MINES && eco.getTotalMines() < MAX_TOTAL_MINES && eco.stones < 12u
+       && !canPlace(BuildingType::Quarry) && canPlace(BuildingType::GraniteMine))
+    {
+        return BuildRequest{BuildingType::GraniteMine};
     }
 
     // Schlosserei ausschliesslich bei echtem Werkzeugmangel bauen (verbraucht keine Kohle, schuetzt Spitzhacken/Sensen)
@@ -1264,9 +1275,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
     if(finishedIronMines >= 1u && coalSupplyReadyForIron)
     {
-        if(eco.ironSmelters < finishedIronMines && canPlace(BuildingType::Ironsmelter))
+        const unsigned cappedIronChain = std::min(finishedIronMines, TARGET_IRON_MINES);
+        if(eco.ironSmelters < cappedIronChain && canPlace(BuildingType::Ironsmelter))
             return BuildRequest{BuildingType::Ironsmelter};
-        if(eco.armories < finishedIronMines && eco.ironSmelters >= 1u && canPlace(BuildingType::Armory))
+        if(eco.armories < cappedIronChain && eco.ironSmelters >= 1u && canPlace(BuildingType::Armory))
             return BuildRequest{BuildingType::Armory};
     }
 
@@ -1331,8 +1343,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.hunters < desiredHunters && canPlace(BuildingType::Hunter))
         return BuildRequest{BuildingType::Hunter};
 
-    // Stufe 6a: Mittlerer Bergbau bis 7 Minen (typisch: 2 Gold, 3 Kohle, 2 Eisen)
-    if(eco.getTotalMines() < 7u)
+    // Stufe 6a: Mittlerer Bergbau bis 6 Erzminen (2. Kohlemine -> 2. Goldmine -> 3. Kohlemine)
+    if(eco.getOreMines() < 6u)
     {
         if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines))
             return BuildRequest{*nextMine};
@@ -1342,7 +1354,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(const std::optional<BuildRequest> step = selectFarmComplexStep(3u, true, 1u))
         return step;
 
-    // Stufe 6c: Voller Bergbau-Ausbau bis zum Zielprofil (5 Kohle, 3 Eisen, 2 Gold = 10 Erzminen + ggf. Granitminen)
+    // Stufe 6c: Voller Bergbau-Ausbau auf festes Zielprofil (2 Gold, 5 Kohle, 2 Eisen + 1 Granit-Reserve bei Bedarf)
     if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines))
         return BuildRequest{*nextMine};
 
@@ -1372,7 +1384,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.farms >= 3u && eco.armories >= 2u && eco.breweries < 2u && eco.beer < 6u && canPlace(BuildingType::Brewery))
         return BuildRequest{BuildingType::Brewery};
 
-    if(eco.getTotalMines() >= 8u && eco.foodTotal < 12u)
+    if(eco.getTotalMines() >= 7u && eco.foodTotal < 12u)
     {
         if(const std::optional<BuildRequest> step = selectFarmComplexStep(5u, true, 2u))
             return step;
@@ -1420,72 +1432,48 @@ std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& e
     const auto canPlaceMine = [&](BuildingType mineType) { return hasValidSiteForBuilding(mineType, eco); };
     const unsigned oreMines = eco.getOreMines();
 
-    if(oreMines < MAX_TOTAL_MINES)
+    // Festes Erzminen-Zielprofil: 2 Goldminen, 5 Kohleminen, 2 Eisenminen (= 9 Erzminen)
+    if(oreMines < MAX_ORE_MINES && eco.getTotalMines() < MAX_TOTAL_MINES)
     {
-        // 1. Goldmine hat immer hoechste Prioritaet (auch vor Nahrungsgebaeuden)
+        // Stufe 1 (Basis-Dreieck): 1. Goldmine -> 1. Kohlemine -> 1. Eisenmine
         if(eco.goldMines < 1u && canPlaceMine(BuildingType::GoldMine))
             return BuildingType::GoldMine;
 
-        // 2. Erste Kohlemine sofort nachziehen (schuetzt Anfangskohle & versorgt Muenzpraegerei fruehzeitig)
         if(eco.coalMines < 1u && (hasFoodForMines || eco.foodTotal >= 2u) && canPlaceMine(BuildingType::CoalMine))
             return BuildingType::CoalMine;
 
         if(hasFoodForMines)
         {
-            // Bei aktivem Gold/Muenzpraegerei zuerst Gold- & Kohlebasis sichern, bevor Eisen Kohle abzieht
-            if((eco.goldMines >= 1u || eco.mints >= 1u) && eco.goldMines < 2u && eco.coalMines >= 1u
-               && canPlaceMine(BuildingType::GoldMine))
-            {
-                return BuildingType::GoldMine;
-            }
-            if((eco.goldMines >= 1u || eco.mints >= 1u) && eco.coalMines < 2u && canPlaceMine(BuildingType::CoalMine))
-                return BuildingType::CoalMine;
-
-            // Erste Eisenmine aufbauen, sobald Kohlebasis steht (oder noch kein weiterer Kohleplatz frei ist)
             if(eco.ironMines < 1u && canPlaceMine(BuildingType::IronMine))
                 return BuildingType::IronMine;
 
-            // Zweite Kohlemine auch ohne Gold zeitnah sicherstellen (fuer Schmelze + Schmiede)
+            // Akuter Kohle-Engpassschutz vor weiterem Gold-/Eisenausbau
+            if(eco.coal < 5u && eco.coalMines < TARGET_COAL_MINES && canPlaceMine(BuildingType::CoalMine))
+                return BuildingType::CoalMine;
+
+            // Stufe 2 (Kohle- & Gold-Absicherung): 2. Kohlemine -> 2. Goldmine -> 3. Kohlemine
             if(eco.coalMines < 2u && canPlaceMine(BuildingType::CoalMine))
                 return BuildingType::CoalMine;
-
-            // Kohle-Engpassschutz: Schmelzen, Schmieden und Muenzpraegereien verbrauchen dauerhaft Kohle
-            if(eco.coal < 8u && eco.coalMines < 5u && canPlaceMine(BuildingType::CoalMine))
-                return BuildingType::CoalMine;
-
-            // Konsequentes Zielprofil bei 10 Erzminen: 5 Kohle, 3 Eisen, 2 Gold
-            const unsigned targetGold = (oreMines >= 2u) ? 2u : 1u;
-            const unsigned targetIron = (oreMines >= 5u) ? 3u : 2u;
-            const unsigned targetCoal = std::min(5u, std::max(2u, eco.ironMines + eco.goldMines + 1u));
-
-            if(eco.goldMines < targetGold && eco.goldMines < 2u && canPlaceMine(BuildingType::GoldMine))
+            if(eco.goldMines < TARGET_GOLD_MINES && canPlaceMine(BuildingType::GoldMine))
                 return BuildingType::GoldMine;
-            if(eco.coalMines < targetCoal && eco.coalMines < 5u && canPlaceMine(BuildingType::CoalMine))
+            if(eco.coalMines < 3u && canPlaceMine(BuildingType::CoalMine))
                 return BuildingType::CoalMine;
-            if(eco.ironMines < targetIron && eco.ironMines < 3u && canPlaceMine(BuildingType::IronMine))
-                return BuildingType::IronMine;
 
-            // Fallback bis 10 Erzminen voll sind (z.B. auf goldlosen Karten mehr Kohle/Eisen zulassen)
-            if(eco.coalMines < 5u && canPlaceMine(BuildingType::CoalMine))
-                return BuildingType::CoalMine;
-            if(eco.ironMines < 3u && canPlaceMine(BuildingType::IronMine))
+            // Stufe 3 (Vollausbau): 2. Eisenmine -> 4. Kohlemine -> 5. Kohlemine
+            if(eco.ironMines < TARGET_IRON_MINES && canPlaceMine(BuildingType::IronMine))
                 return BuildingType::IronMine;
-            if(eco.goldMines < 2u && canPlaceMine(BuildingType::GoldMine))
-                return BuildingType::GoldMine;
+            if(eco.coalMines < TARGET_COAL_MINES && canPlaceMine(BuildingType::CoalMine))
+                return BuildingType::CoalMine;
         }
     }
 
-    // Granitminen (bis zu 2 unabhaengig vom 10er-Erzminen-Cap), sobald keine Oberflaechen-Steinbrueche mehr baubar sind:
-    // Sichert im Lategame dauerhaft Steine fuer Front-Burgen und stehende Katapulte
-    if(eco.graniteMines < MAX_GRANITE_MINES && !hasValidSiteForBuilding(BuildingType::Quarry, eco))
+    // Slot 10 (1 Ersatz-Granitmine): nur wenn keine Oberflaechen-Steinbrueche mehr baubar sind und Steine knapp werden
+    if(eco.graniteMines < MAX_GRANITE_MINES && eco.getTotalMines() < MAX_TOTAL_MINES
+       && !hasValidSiteForBuilding(BuildingType::Quarry, eco))
     {
-        const bool needFirstGranite =
-          (eco.graniteMines == 0u) && (eco.stones < 14u || (eco.quarries == 0u && eco.stones < 18u));
-        const bool needSecondGranite =
-          (eco.graniteMines == 1u) && hasFoodForMines && eco.quarries == 0u && eco.stones < 16u
-          && (eco.catapults >= 1u || eco.fortresses >= 2u || eco.militaryBuildings >= 10u);
-
-        if((needFirstGranite || needSecondGranite) && canPlaceMine(BuildingType::GraniteMine))
+        const bool needGraniteReplacement =
+          (eco.stones < 14u) || (eco.quarries == 0u && eco.stones < 20u);
+        if(needGraniteReplacement && canPlaceMine(BuildingType::GraniteMine))
             return BuildingType::GraniteMine;
     }
 
@@ -1857,9 +1845,9 @@ unsigned SmartFairAI::getDesiredFisheries(const EconomyState& eco) const
         desired = 3u;
     if(eco.militaryBuildings >= 8u || eco.getTotalMines() >= 4u || eco.foodTotal < 12u)
         desired = 4u;
-    if(eco.militaryBuildings >= 12u || eco.getTotalMines() >= 7u || eco.foodTotal < 16u)
+    if(eco.militaryBuildings >= 12u || eco.getTotalMines() >= 6u || eco.foodTotal < 16u)
         desired = 5u;
-    if(eco.getTotalMines() >= 8u && eco.foodTotal < 20u)
+    if(eco.getTotalMines() >= 7u && eco.foodTotal < 20u)
         desired = MAX_FISHERIES;
 
     // Ohne Schlosserei/Eisen nur so weit skalieren, wie Angeln/Fischer vorhanden sind (Basis 2 bleibt immer erlaubt)
@@ -1879,7 +1867,7 @@ unsigned SmartFairAI::getDesiredHunters(const EconomyState& eco) const
         desired = 2u;
     if(eco.militaryBuildings >= 10u || eco.getTotalMines() >= 6u)
         desired = 3u;
-    if(eco.militaryBuildings >= 15u || (eco.getTotalMines() >= 8u && eco.foodTotal < 18u))
+    if(eco.militaryBuildings >= 15u || (eco.getTotalMines() >= 7u && eco.foodTotal < 18u))
         desired = MAX_HUNTERS;
 
     const Inventory& inv = aii.getInventory();
@@ -1997,7 +1985,7 @@ bool SmartFairAI::needsGoldMountainExpansion(const EconomyState& eco) const
     }
 
     // 2. Gold wurde am Berg entdeckt und angrenzende neutrale Bergfelder (Rest der Gold-/Erzader) sind noch frei
-    if(eco.goldMines < 3u && eco.getOreMines() < MAX_TOTAL_MINES)
+    if(eco.goldMines < TARGET_GOLD_MINES && eco.getOreMines() < MAX_ORE_MINES)
     {
         for(const MapPoint mPt : getUnclaimedMountainPoints())
         {
@@ -2027,11 +2015,11 @@ bool SmartFairAI::needsMountainExpansion(const EconomyState& eco) const
     }
 
     // 1. Geologen haben Kohle-/Eisenschilder knapp ausserhalb der eigenen Grenze entdeckt
-    if(eco.getOreMines() < MAX_TOTAL_MINES && !getUnclaimedOreSignPoints().empty())
+    if(eco.getOreMines() < MAX_ORE_MINES && !getUnclaimedOreSignPoints().empty())
         return true;
 
     // 2. Noch kein Berg im Gebiet oder Basis-Bergbau/Goldsuche noch unvollstaendig bei nahem neutralem Berg
-    if(!hasAnyOwnedMineSpot() || eco.getOreMines() < 4u || (!isGoldDiscovered() && eco.militaryBuildings < 12u))
+    if(!hasAnyOwnedMineSpot() || eco.getOreMines() < 3u || (!isGoldDiscovered() && eco.militaryBuildings < 12u))
     {
         for(const MapPoint mPt : getUnclaimedMountainPoints())
         {
@@ -5391,7 +5379,7 @@ double SmartFairAI::evaluateMountainExpansionBonus(MapPoint pos, const EconomySt
             goldTargets.push_back(gSign);
     }
 
-    if(!goldRefs.empty() && eco.goldMines < 3u && eco.getOreMines() < MAX_TOTAL_MINES)
+    if(!goldRefs.empty() && eco.goldMines < TARGET_GOLD_MINES && eco.getOreMines() < MAX_ORE_MINES)
     {
         for(const MapPoint mPt : mountainPoints)
         {
@@ -5456,20 +5444,20 @@ double SmartFairAI::evaluateMountainExpansionBonus(MapPoint pos, const EconomySt
     // B) Allgemeine Berg- & Erzader-Erschliessung (unerschlossene Kohle-/Eisenschilder & Bergflanken)
     // ------------------------------------------------------------------------
     double priorityFactor = 0.0;
-    if(!unclaimedOreSigns.empty() && eco.getOreMines() < MAX_TOTAL_MINES)
+    if(!unclaimedOreSigns.empty() && eco.getOreMines() < MAX_ORE_MINES)
         priorityFactor = 1.15;
     else if(eco.goldMines == 0u && !hasClaimableGoldForInfra())
         priorityFactor = 1.0;
-    else if(eco.coalMines < 3u || eco.ironMines < 2u || eco.goldMines < 2u)
+    else if(eco.coalMines < 3u || eco.ironMines < TARGET_IRON_MINES || eco.goldMines < TARGET_GOLD_MINES)
         priorityFactor = 0.85;
-    else if(eco.getOreMines() < MAX_TOTAL_MINES)
+    else if(eco.getOreMines() < MAX_ORE_MINES)
         priorityFactor = 0.45;
 
     double generalMountainBonus = 0.0;
     if(priorityFactor > 0.0)
     {
         const std::vector<MapPoint>& targetPool =
-          (!unclaimedOreSigns.empty() && eco.getOreMines() < MAX_TOTAL_MINES) ? unclaimedOreSigns : mountainPoints;
+          (!unclaimedOreSigns.empty() && eco.getOreMines() < MAX_ORE_MINES) ? unclaimedOreSigns : mountainPoints;
 
         unsigned nearbyMountainTiles = 0u;
         unsigned nearestDist = std::numeric_limits<unsigned>::max();
