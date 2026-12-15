@@ -34,7 +34,7 @@
 namespace {
 constexpr unsigned MAX_TOTAL_MINES = 10u;
 constexpr unsigned MAX_GRANITE_MINES = 2u;
-constexpr unsigned MAX_QUARRIES = 4u;
+constexpr unsigned MAX_QUARRIES = 7u;
 constexpr unsigned MAX_FISHERIES = 6u;
 constexpr unsigned MAX_HUNTERS = 4u;
 constexpr unsigned MAX_FARMS = 7u;
@@ -1079,19 +1079,35 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Stufe 2: Frueher Gold-Fokus (Goldmine -> Muenzpraegerei -> dedizierte Ausbildungsburg)
+    // Stufe 2: Frueher Gold-Fokus & gezielte Berg-Erschliessung bei Goldfund
     const bool goldDiscovered = isGoldDiscovered();
-    const bool goldInfraPending = goldDiscovered && !(hasMintOrSite() && hasDedicatedTrainingFortressOrSite());
+    const bool claimableGold = hasClaimableGoldForInfra();
+    const bool goldInfraPending = claimableGold && !(hasMintOrSite() && hasDedicatedTrainingFortressOrSite());
 
-    if(eco.getTotalMines() < MAX_TOTAL_MINES && eco.goldMines < 1 && canPlace(BuildingType::GoldMine))
+    // Falls ein Goldschild entdeckt wurde, das noch knapp ausserhalb der Grenze liegt (oder dessen Fahnenfeld neutral ist):
+    // sofort so nah wie moeglich ein Militaergebaeude an den Gold-Berg setzen, um die Ader einzunehmen
+    if(!claimableGold && needsGoldMountainExpansion(eco))
+    {
+        if(eco.stones >= 4u && eco.boards >= 3u && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
+            return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
+        if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
+            return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
+    }
+
+    // 1. Goldmine hat hoechste Bergbau-Prioritaet, sobald ein Goldplatz im eigenen Gebiet baubar ist
+    if(eco.getOreMines() < MAX_TOTAL_MINES && eco.goldMines < 1u && canPlace(BuildingType::GoldMine))
         return BuildRequest{BuildingType::GoldMine};
 
-    // Muenzpraegerei bei Goldentdeckung direkt vor der Ausbildungsburg bauen
-    if(goldDiscovered && eco.mints < 1 && canPlace(BuildingType::Mint))
+    // Direkt zur Goldmine/Muenzpraegerei die erste Kohlemine hochziehen, damit die Anfangskohle nicht ausgeht
+    if(eco.getOreMines() < MAX_TOTAL_MINES && claimableGold && eco.coalMines < 1u && canPlace(BuildingType::CoalMine))
+        return BuildRequest{BuildingType::CoalMine};
+
+    // Muenzpraegerei erst bauen, sobald Gold real im Gebiet abbaubar oder im Bestand ist
+    if(claimableGold && eco.mints < 1u && canPlace(BuildingType::Mint))
         return BuildRequest{BuildingType::Mint};
 
     // Dedizierte Ausbildungsburg direkt nach der Muenzpraegerei setzen
-    if(goldDiscovered && !hasDedicatedTrainingFortressOrSite())
+    if(claimableGold && !hasDedicatedTrainingFortressOrSite())
     {
         const bool canPlaceBackland = hasValidBacklandFortressSite(eco);
         const bool canPlaceFallback = !canPlaceBackland && canUseFallbackTrainingFortress(eco);
@@ -1166,20 +1182,29 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Stufe 3: Schnelle Protein-Nahrung (2 Fischerhuetten + 1 Jaeger, falls moeglich)
+    // Stufe 3: Schnelle Protein-Nahrung fuer fruehe Minen (2 Fischerhuetten + 1 Jaeger, falls moeglich)
     if(eco.fisheries < 2 && canPlace(BuildingType::Fishery))
         return BuildRequest{BuildingType::Fishery};
     if(eco.hunters < 1 && canPlace(BuildingType::Hunter))
         return BuildRequest{BuildingType::Hunter};
 
-    // Fruehe Berg-Expansion: falls noch kein Berg im eigenen Gebiet liegt, zielstrebig zum Berg vorbauen
-    if(!hasAnyOwnedMineSpot() && !getUnclaimedMountainPoints().empty() && eco.militaryBuildings < 7
-       && eco.activeMilitaryExpansionSites == 0u)
+    // Gold-Berg-Expansion besonders vorantreiben: sobald Gold entdeckt wurde und angrenzende Berg-/Goldfelder
+    // noch ausserhalb unserer Grenze liegen, sofort so nah wie moeglich ein Militaergebaeude an den Berg setzen
+    if(needsGoldMountainExpansion(eco))
     {
+        if(eco.stones >= 4u && eco.boards >= 3u && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
+            return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
-        if(canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
+    }
+
+    // Allgemeine Berg-Expansion: zum Berg vorbauen, solange noch Minenplaetze / entdeckte Erzadern erschlossen werden muessen
+    if(needsMountainExpansion(eco))
+    {
+        if(eco.stones >= 5u && eco.boards >= 4u && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
+        if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
+            return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
     }
 
     // Holz- und Steinproduktion dynamisch skalieren (keinen zweiten Foerster waehrend Gold-Bauplatz-Freiraeumung)
@@ -1191,7 +1216,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Forester};
 
     const unsigned desiredQuarries = getDesiredQuarries(eco);
-    const unsigned earlyQuarryTarget = (eco.stones < 14u) ? desiredQuarries : std::min(desiredQuarries, 2u);
+    const unsigned accessibleGranite = getAccessibleGraniteCount();
+    const unsigned earlyQuarryCap = (accessibleGranite >= 32u) ? 5u : ((accessibleGranite >= 18u) ? 4u : 2u);
+    const unsigned earlyQuarryTarget =
+      (eco.stones < 14u) ? desiredQuarries : std::min(desiredQuarries, earlyQuarryCap);
     if(eco.quarries < earlyQuarryTarget && canPlace(BuildingType::Quarry))
         return BuildRequest{BuildingType::Quarry};
 
@@ -1202,47 +1230,64 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Storehouse};
     }
 
-    // Stufe 4: 1:1 Verarbeitungs-Kopplung pro Eisenmine (inkl. Startwaren-Unterstuetzung) + 2. Muenzpraegerei
-    const unsigned desiredSmelters = std::max(eco.ironMines, (eco.ironOre >= 8u && eco.coal >= 8u) ? 1u : 0u);
-    if(eco.ironSmelters < desiredSmelters && canPlace(BuildingType::Ironsmelter))
-        return BuildRequest{BuildingType::Ironsmelter};
+    const bool hasFoodForMines =
+      (eco.fisheries >= 1u || eco.hunters >= 1u || eco.bakeries >= 1u || eco.foodTotal >= 3u);
 
-    const unsigned desiredArmories =
-      std::max(eco.ironMines,
-               ((eco.ironSmelters >= 1u || eco.iron >= 6u) && (eco.iron >= 6u || eco.ironOre >= 8u) && eco.coal >= 6u)
-                 ? 1u
-                 : 0u);
-    if(eco.armories < desiredArmories && (eco.ironSmelters >= 1u || eco.iron >= 6u) && canPlace(BuildingType::Armory))
-        return BuildRequest{BuildingType::Armory};
+    // Stufe 4a: Frueher Basis-Bergbau ZUERST (Goldmine -> Kohleminen -> Eisenmine), BEVOR Schmelze, Schmiede oder
+    //           Brauerei gebaut werden - sichert die Kohleversorgung der Muenzpraegerei von Beginn an
+    if(eco.getOreMines() < 4u)
+    {
+        if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines))
+            return BuildRequest{*nextMine};
+    }
 
-    if(eco.goldMines >= 2u && eco.mints < 2u && (eco.gold >= 2u || eco.coins < 6u) && canPlace(BuildingType::Mint))
+    // Schlosserei ausschliesslich bei echtem Werkzeugmangel bauen (verbraucht keine Kohle, schuetzt Spitzhacken/Sensen)
+    if(eco.metalworks < 1 && eco.toolShortage && (eco.ironSmelters >= 1 || eco.iron >= 1) && eco.boards >= 6
+       && canPlace(BuildingType::Metalworks))
+    {
+        return BuildRequest{BuildingType::Metalworks};
+    }
+
+    // Stufe 4b: Erste Getreide- & Brotkette (Bauernhof -> Muehle -> Brunnen -> Baecker) fuer stabile Minennahrung
+    if(const std::optional<BuildRequest> step = selectFarmComplexStep(1u, false, 0u))
+        return step;
+
+    // Zusaetzliche Steinbrueche auf steinreichen Karten & im Mid-/Lategame zuegig nachziehen
+    if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+        return BuildRequest{BuildingType::Quarry};
+
+    // Stufe 5a: Eisenschmelze & Waffenschmiede ERST bauen, wenn mindestens eine Eisenmine fertiggestellt steht
+    //           und die Kohleversorgung anlaeuft (kein Vorab-Bau auf Startkohle!)
+    const unsigned finishedIronMines = static_cast<unsigned>(aii.getBuildings(BuildingType::IronMine).size());
+    const unsigned finishedArmories = static_cast<unsigned>(aii.getBuildings(BuildingType::Armory).size());
+    const bool coalSupplyReadyForIron = (eco.coalMines >= 1u) || !canPlace(BuildingType::CoalMine);
+
+    if(finishedIronMines >= 1u && coalSupplyReadyForIron)
+    {
+        if(eco.ironSmelters < finishedIronMines && canPlace(BuildingType::Ironsmelter))
+            return BuildRequest{BuildingType::Ironsmelter};
+        if(eco.armories < finishedIronMines && eco.ironSmelters >= 1u && canPlace(BuildingType::Armory))
+            return BuildRequest{BuildingType::Armory};
+    }
+
+    if(eco.goldMines >= 2u && eco.coalMines >= 2u && eco.mints < 2u && (eco.gold >= 2u || eco.coins < 6u)
+       && canPlace(BuildingType::Mint))
+    {
         return BuildRequest{BuildingType::Mint};
+    }
 
-    // Brauerei proaktiv bauen, sobald eine Waffenschmiede steht, Waffen warten oder das Start-Bier knapp wird
+    // Brauerei erst bauen, nachdem die erste Brotkette steht UND eine Waffenschmiede (mit fertiger Eisenmine) arbeitet
     const bool wantsBrewery =
-      (eco.armories >= 1u) || (eco.hqSwords >= 1u && eco.hqShields >= 1u) || (eco.farms >= 1u && eco.beer <= 6u);
+      (eco.farms >= 1u && eco.bakeries >= 1u)
+      && ((finishedArmories >= 1u) || (eco.armories >= 1u && finishedIronMines >= 1u)
+          || (eco.hqSwords >= 5u && eco.hqShields >= 5u && eco.beer <= 2u));
     if(wantsBrewery && eco.breweries < 1u)
     {
-        if(eco.farms < 1u && canPlace(BuildingType::Farm))
-            return BuildRequest{BuildingType::Farm};
         if(eco.wells < eco.bakeries + 1u && canPlace(BuildingType::Well))
             return BuildRequest{BuildingType::Well};
         if(canPlace(BuildingType::Brewery))
             return BuildRequest{BuildingType::Brewery};
     }
-
-    // Schlosserei ausschliesslich bei echtem Werkzeugmangel bauen (kein passendes Werkzeug im Bestand & Bedarf offen)
-    if(eco.metalworks < 1 && eco.toolShortage && (eco.ironSmelters >= 1 || eco.iron >= 1) && eco.boards >= 6
-       && canPlace(BuildingType::Metalworks))
-        return BuildRequest{BuildingType::Metalworks};
-
-    // Stufe 5a: Erste Getreide- & Brotkette (Bauernhof -> Muehle -> Brunnen -> Baecker)
-    if(const std::optional<BuildRequest> step = selectFarmComplexStep(1u, false, 0u))
-        return step;
-
-    // Zusaetzliche Steinbrueche (3..4) auf steinreichen Karten & im Mid-/Lategame nachziehen
-    if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
-        return BuildRequest{BuildingType::Quarry};
 
     // Fischer & Jaeger dynamisch nach Kuesten-/Wildangebot, Reichsgroesse & Nahrungsbedarf skalieren
     const unsigned desiredFisheries = getDesiredFisheries(eco);
@@ -1253,15 +1298,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Fishery};
         if(eco.hunters < desiredHunters && canPlace(BuildingType::Hunter))
             return BuildRequest{BuildingType::Hunter};
-    }
-
-    const bool hasFoodForMines = (eco.fisheries >= 1 || eco.hunters >= 1 || eco.bakeries >= 1 || eco.foodTotal >= 4);
-
-    // Stufe 5b: Basis-Bergbau bis 4 Minen (typisch: 1 Gold, 2 Kohle, 1 Eisen)
-    if(eco.getTotalMines() < 4u)
-    {
-        if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines))
-            return BuildRequest{*nextMine};
     }
 
     // Gezielter Offensiv-Vormarsch zum Gegner, wenn ein sichtbarer Feind noch knapp ausserhalb der Soldaten-Reichweite liegt
@@ -1386,24 +1422,39 @@ std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& e
 
     if(oreMines < MAX_TOTAL_MINES)
     {
-        // Erste Goldmine hat immer hoechste Prioritaet (auch ohne Nahrungsgebaeude)
+        // 1. Goldmine hat immer hoechste Prioritaet (auch vor Nahrungsgebaeuden)
         if(eco.goldMines < 1u && canPlaceMine(BuildingType::GoldMine))
             return BuildingType::GoldMine;
 
+        // 2. Erste Kohlemine sofort nachziehen (schuetzt Anfangskohle & versorgt Muenzpraegerei fruehzeitig)
+        if(eco.coalMines < 1u && (hasFoodForMines || eco.foodTotal >= 2u) && canPlaceMine(BuildingType::CoalMine))
+            return BuildingType::CoalMine;
+
         if(hasFoodForMines)
         {
-            // Basisversorgung: 1 Kohlemine + 1 Eisenmine aufbauen
-            if(eco.coalMines < 1u && canPlaceMine(BuildingType::CoalMine))
+            // Bei aktivem Gold/Muenzpraegerei zuerst Gold- & Kohlebasis sichern, bevor Eisen Kohle abzieht
+            if((eco.goldMines >= 1u || eco.mints >= 1u) && eco.goldMines < 2u && eco.coalMines >= 1u
+               && canPlaceMine(BuildingType::GoldMine))
+            {
+                return BuildingType::GoldMine;
+            }
+            if((eco.goldMines >= 1u || eco.mints >= 1u) && eco.coalMines < 2u && canPlaceMine(BuildingType::CoalMine))
                 return BuildingType::CoalMine;
+
+            // Erste Eisenmine aufbauen, sobald Kohlebasis steht (oder noch kein weiterer Kohleplatz frei ist)
             if(eco.ironMines < 1u && canPlaceMine(BuildingType::IronMine))
                 return BuildingType::IronMine;
 
+            // Zweite Kohlemine auch ohne Gold zeitnah sicherstellen (fuer Schmelze + Schmiede)
+            if(eco.coalMines < 2u && canPlaceMine(BuildingType::CoalMine))
+                return BuildingType::CoalMine;
+
             // Kohle-Engpassschutz: Schmelzen, Schmieden und Muenzpraegereien verbrauchen dauerhaft Kohle
-            if(eco.coal < 5u && eco.coalMines < 5u && canPlaceMine(BuildingType::CoalMine))
+            if(eco.coal < 8u && eco.coalMines < 5u && canPlaceMine(BuildingType::CoalMine))
                 return BuildingType::CoalMine;
 
             // Konsequentes Zielprofil bei 10 Erzminen: 5 Kohle, 3 Eisen, 2 Gold
-            const unsigned targetGold = (oreMines >= 3u) ? 2u : 1u;
+            const unsigned targetGold = (oreMines >= 2u) ? 2u : 1u;
             const unsigned targetIron = (oreMines >= 5u) ? 3u : 2u;
             const unsigned targetCoal = std::min(5u, std::max(2u, eco.ironMines + eco.goldMines + 1u));
 
@@ -1602,7 +1653,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     }
 }
 
-bool SmartFairAI::isGoldDiscovered() const
+bool SmartFairAI::hasClaimableGoldForInfra() const
 {
     const Inventory& inv = aii.getInventory();
     if(inv.goods[GoodType::Gold] > 0u || inv.goods[GoodType::Coins] > 0u)
@@ -1618,6 +1669,14 @@ bool SmartFairAI::isGoldDiscovered() const
     }
 
     return hasDiscoveredResourceForMine(BuildingType::GoldMine);
+}
+
+bool SmartFairAI::isGoldDiscovered() const
+{
+    if(hasClaimableGoldForInfra())
+        return true;
+
+    return !getVisibleGoldSignPoints().empty();
 }
 
 bool SmartFairAI::hasMintOrSite() const
@@ -1678,7 +1737,7 @@ bool SmartFairAI::canUseFallbackTrainingFortress(const EconomyState& eco) const
 
 bool SmartFairAI::shouldPauseForestersForGoldInfra() const
 {
-    if(!isGoldDiscovered())
+    if(!hasClaimableGoldForInfra())
         return false;
 
     // Pause erst beenden, wenn Muenzpraegerei UND eine dedizierte Ausbildungsburg (oder bewusst festgelegte
@@ -1746,17 +1805,47 @@ bool SmartFairAI::hasAnyOwnedMineSpot() const
     return false;
 }
 
+unsigned SmartFairAI::getAccessibleGraniteCount() const
+{
+    refreshMapCaches();
+    return accessibleGraniteCache_;
+}
+
 unsigned SmartFairAI::getDesiredQuarries(const EconomyState& eco) const
 {
-    // Dynamische Steinbruch-Skalierung (2..4) je nach Steinbestand & Ausbaustufe
+    // Dynamische Steinbruch-Skalierung (2..7) nach tatsaechlicher Groesse der Steinvorkommen & Reichsbedarf
+    const unsigned graniteCount = getAccessibleGraniteCount();
     unsigned desired = 2u;
-    if(eco.stones < 18u || eco.militaryBuildings >= 6u || eco.farms >= 1u)
+
+    if(eco.stones < 18u || eco.militaryBuildings >= 6u || eco.farms >= 1u || graniteCount >= 12u)
         desired = 3u;
     if((eco.stones < 16u && eco.militaryBuildings >= 5u) || eco.militaryBuildings >= 10u || eco.farms >= 2u
-       || eco.fortresses >= 2u)
+       || eco.fortresses >= 2u || graniteCount >= 20u)
     {
-        desired = MAX_QUARRIES;
+        desired = 4u;
     }
+    if(graniteCount >= 30u && (eco.stones < 32u || eco.militaryBuildings >= 6u))
+        desired = 5u;
+    if(graniteCount >= 42u && (eco.stones < 40u || eco.militaryBuildings >= 8u))
+        desired = 6u;
+    if(graniteCount >= 56u && (eco.stones < 48u || eco.militaryBuildings >= 10u))
+        desired = MAX_QUARRIES;
+
+    // Solange noch keine Schlosserei/Eisenverarbeitung existiert, genug Spitzhacken fuer die ersten 3 Erzminen
+    // (Gold, Kohle, Eisen) reservieren, damit Steinmetze den Bergleuten nicht alle Start-Spitzhacken wegnehmen
+    const Inventory& inv = aii.getInventory();
+    const bool canForgeTools = (eco.metalworks >= 1u || eco.ironSmelters >= 1u || eco.iron >= 2u);
+    if(!canForgeTools)
+    {
+        const unsigned reservedMiners = std::max(3u, eco.getTotalMines());
+        const unsigned minerPickReserve =
+          (reservedMiners > inv.people[Job::Miner]) ? (reservedMiners - inv.people[Job::Miner]) : 0u;
+        const unsigned sparePicksForQuarries =
+          (inv.goods[GoodType::PickAxe] > minerPickReserve) ? (inv.goods[GoodType::PickAxe] - minerPickReserve) : 0u;
+        const unsigned maxSafeQuarries = std::max(2u, inv.people[Job::Stonemason] + sparePicksForQuarries);
+        desired = std::min(desired, maxSafeQuarries);
+    }
+
     return std::min(desired, MAX_QUARRIES);
 }
 
@@ -1866,6 +1955,92 @@ bool SmartFairAI::needsPeriodicExpansion(const EconomyState& eco) const
 
     const unsigned interval = (eco.militaryBuildings < 6u) ? EXPANSION_INTERVAL_EARLY_GF : EXPANSION_INTERVAL_LATE_GF;
     return currentGF_ >= lastMilitaryBuildGF_ && (currentGF_ - lastMilitaryBuildGF_) >= interval;
+}
+
+bool SmartFairAI::needsGoldMountainExpansion(const EconomyState& eco) const
+{
+    if(eco.woodcutters < 1u || eco.sawmills < 1u || eco.activeMilitaryExpansionSites > 0u)
+        return false;
+    if((eco.hqNonGenerals + eco.hqGenerals) == 0u && eco.militaryBuildings >= 5u)
+        return false;
+    if(lastMilitaryBuildGF_ != 0u && currentGF_ >= lastMilitaryBuildGF_
+       && (currentGF_ - lastMilitaryBuildGF_) < 140u)
+    {
+        return false;
+    }
+
+    const std::vector<MapPoint>& goldSigns = getVisibleGoldSignPoints();
+    std::vector<MapPoint> goldRefs = goldSigns;
+    for(const nobUsual* gm : aii.getBuildings(BuildingType::GoldMine))
+    {
+        if(gm)
+            goldRefs.push_back(gm->getPos());
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::GoldMine)
+            goldRefs.push_back(site->getPos());
+    }
+    if(goldRefs.empty())
+        return false;
+
+    // 1. Entdecktes Goldschild liegt noch ausserhalb der Grenze oder sein Fahnenfeld (SE) gehoert uns noch nicht
+    for(const MapPoint gPt : goldSigns)
+    {
+        const MapPoint se = gwb.getNeighbour(gPt, Direction::SouthEast);
+        const bool readyToMine =
+          aii.isOwnTerritory(gPt) && se.isValid() && aii.isOwnTerritory(se)
+          && (!aii.isObjectTypeOnNode(gPt, NodalObjectType::Nothing)
+              || aii.getBuildingQuality(gPt) == BuildingQuality::Mine);
+        if(!readyToMine && getLandDistanceFromOwnTerritory(gPt) <= 26u)
+            return true;
+    }
+
+    // 2. Gold wurde am Berg entdeckt und angrenzende neutrale Bergfelder (Rest der Gold-/Erzader) sind noch frei
+    if(eco.goldMines < 3u && eco.getOreMines() < MAX_TOTAL_MINES)
+    {
+        for(const MapPoint mPt : getUnclaimedMountainPoints())
+        {
+            if(getLandDistanceFromOwnTerritory(mPt) > 24u)
+                continue;
+            for(const MapPoint gRef : goldRefs)
+            {
+                if(gwb.calcDistance(mPt, gRef) <= 12u)
+                    return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool SmartFairAI::needsMountainExpansion(const EconomyState& eco) const
+{
+    if(eco.woodcutters < 2u || eco.sawmills < 1u || eco.activeMilitaryExpansionSites > 0u)
+        return false;
+    if((eco.hqNonGenerals + eco.hqGenerals) == 0u && eco.militaryBuildings >= 6u)
+        return false;
+    if(lastMilitaryBuildGF_ != 0u && currentGF_ >= lastMilitaryBuildGF_
+       && (currentGF_ - lastMilitaryBuildGF_) < 220u)
+    {
+        return false;
+    }
+
+    // 1. Geologen haben Kohle-/Eisenschilder knapp ausserhalb der eigenen Grenze entdeckt
+    if(eco.getOreMines() < MAX_TOTAL_MINES && !getUnclaimedOreSignPoints().empty())
+        return true;
+
+    // 2. Noch kein Berg im Gebiet oder Basis-Bergbau/Goldsuche noch unvollstaendig bei nahem neutralem Berg
+    if(!hasAnyOwnedMineSpot() || eco.getOreMines() < 4u || (!isGoldDiscovered() && eco.militaryBuildings < 12u))
+    {
+        for(const MapPoint mPt : getUnclaimedMountainPoints())
+        {
+            if(getLandDistanceFromOwnTerritory(mPt) <= 26u)
+                return true;
+        }
+    }
+
+    return false;
 }
 
 bool SmartFairAI::hasActiveGoldEconomy() const
@@ -2441,7 +2616,7 @@ void SmartFairAI::updateTrainingFortress()
     }
 
     // 5. Bewusster Fallback fuer sehr kleine Karten: nur wenn kein Hinterland-Burgplatz moeglich/in Freiraeumung ist
-    if(!isGoldDiscovered() || isBacklandBeingClearedForFortress())
+    if(!hasClaimableGoldForInfra() || isBacklandBeingClearedForFortress())
         return;
 
     bool hasAnyBacklandCastleSpot = false;
@@ -2505,8 +2680,12 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
     struct FlagCandidate
     {
         const noFlag* flag = nullptr;
-        unsigned unexploredMines = 0;
+        unsigned priorityScore = 0;
     };
+
+    const unsigned char myId = aii.getPlayerId();
+    const uint8_t myOwner = static_cast<uint8_t>(myId + 1u);
+    const std::vector<MapPoint>& knownGoldSigns = getVisibleGoldSignPoints();
 
     const std::vector<const noFlag*> allFlags = collectFlags(aii);
     std::vector<FlagCandidate> mountainFlags;
@@ -2523,10 +2702,16 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
         unsigned unexploredCount = 0;
         for(const MapPoint pt : gwb.getPointsInRadius(flagPos, 6))
         {
-            if(!aii.isOwnTerritory(pt))
+            if(!pt.isValid())
+                continue;
+            const uint8_t owner = gwb.getNode(pt).owner;
+            if(owner != myOwner && owner != 0u)
+                continue;
+            if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
                 continue;
 
-            const bool isMineSpot = aii.getBuildingQuality(pt) == BuildingQuality::Mine;
+            // Auch neutrale Bergfelder direkt jenseits der Grenzfahne mitzaehlen (Geologen laufen ueber die Grenze!)
+            const bool isMineSpot = (aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine);
             if(isMineSpot && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) && !getSignAt(gwb, pt)
                && depletedMineSpots_.find(encode(pt)) == depletedMineSpots_.end())
             {
@@ -2535,11 +2720,22 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
         }
 
         if(unexploredCount > 0)
-            mountainFlags.push_back({flag, unexploredCount});
+        {
+            unsigned goldProximityBonus = 0u;
+            for(const MapPoint gPt : knownGoldSigns)
+            {
+                if(gwb.calcDistance(flagPos, gPt) <= 12u)
+                {
+                    goldProximityBonus = 6u;
+                    break;
+                }
+            }
+            mountainFlags.push_back({flag, unexploredCount + goldProximityBonus});
+        }
     }
 
     const auto byMostUnexploredMines = [](const FlagCandidate& a, const FlagCandidate& b) {
-        return a.unexploredMines > b.unexploredMines;
+        return a.priorityScore > b.priorityScore;
     };
     std::stable_sort(mountainFlags.begin(), mountainFlags.end(), byMostUnexploredMines);
 
@@ -2641,8 +2837,18 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             if(coveredUnexplored == 0u)
                 continue;
 
-            const double score =
-              static_cast<double>(coveredUnexplored) * 14.0 - static_cast<double>(nearestFlagDist) * 1.8;
+            double goldProbeBonus = 0.0;
+            for(const MapPoint gPt : knownGoldSigns)
+            {
+                if(gwb.calcDistance(cand, gPt) <= 14u)
+                {
+                    goldProbeBonus = 45.0;
+                    break;
+                }
+            }
+
+            const double score = static_cast<double>(coveredUnexplored) * 14.0
+                                 - static_cast<double>(nearestFlagDist) * 1.8 + goldProbeBonus;
             probeCandidates.push_back({score, cand});
         }
     }
@@ -2946,12 +3152,19 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
 
         if(roadConns == 1u)
         {
+            const unsigned char myId = aii.getPlayerId();
+            const uint8_t myOwner = static_cast<uint8_t>(myId + 1u);
             bool coversUnexploredMine = false;
             for(const MapPoint pt : gwb.getPointsInRadius(fPos, 6))
             {
-                if(!pt.isValid() || !aii.isOwnTerritory(pt))
+                if(!pt.isValid())
                     continue;
-                if(aii.getBuildingQuality(pt) == BuildingQuality::Mine
+                const uint8_t owner = gwb.getNode(pt).owner;
+                if(owner != myOwner && owner != 0u)
+                    continue;
+                if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
+                    continue;
+                if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
                    && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) && !getSignAt(gwb, pt)
                    && depletedMineSpots_.find(encode(pt)) == depletedMineSpots_.end())
                 {
@@ -3027,14 +3240,22 @@ void SmartFairAI::manageArmories(const EconomyState& eco)
     const bool largeUnusedSurplus = (eco.hqSwords >= 10u && eco.hqShields >= 10u && noRecruitmentPossible);
     const bool surplusCleared = !(eco.hqSwords >= 8u && eco.hqShields >= 8u && noRecruitmentPossible);
 
-    // Stau- & Ueberproduktionsbremse mit Hysterese gegen Fahnen-Blockaden durch liegende Schwerter/Schilde
+    // Kohle-Vorrang fuer Muenzpraegerei: Wenn Kohle knapp wird, waehrend Gold/Goldmine & Muenzpraegerei aktiv sind,
+    // Waffenschmieden kurzzeitig drosseln, damit die Muenzpraegerei nicht leer ausgeht
+    const bool hasGoldSupply = (eco.gold >= 1u || !aii.getBuildings(BuildingType::GoldMine).empty());
+    const bool hasSoldiersReserve = ((eco.hqNonGenerals + eco.hqGenerals) >= 3u || eco.militaryBuildings >= 4u);
+    const bool mintNeedsCoalUrgently =
+      (eco.mints >= 1u && hasGoldSupply && eco.coal <= 4u && eco.coins < 5u && hasSoldiersReserve);
+    const bool mintCoalSafe = !(eco.mints >= 1u && hasGoldSupply && eco.coal <= 7u && eco.coins < 6u && hasSoldiersReserve);
+
+    // Stau-, Ueberproduktions- & Muenzkohle-Bremse mit Hysterese
     if(!armoriesPausedForCongestion_)
     {
-        if(weaponsInTransit >= ARMORY_TRANSIT_PAUSE_THRESHOLD || largeUnusedSurplus)
+        if(weaponsInTransit >= ARMORY_TRANSIT_PAUSE_THRESHOLD || largeUnusedSurplus || mintNeedsCoalUrgently)
             armoriesPausedForCongestion_ = true;
     } else
     {
-        if(weaponsInTransit <= ARMORY_TRANSIT_RESUME_THRESHOLD && surplusCleared)
+        if(weaponsInTransit <= ARMORY_TRANSIT_RESUME_THRESHOLD && surplusCleared && mintCoalSafe)
             armoriesPausedForCongestion_ = false;
     }
 
@@ -3134,13 +3355,12 @@ void SmartFairAI::manageCoalAndSurplusConsumers(const EconomyState& eco)
     }
     const unsigned soldiersNeedingCoins = eco.hqNonGenerals + trainingNonGenerals;
 
-    // 1. Eisenschmelzen: bei grossem Eisenbarren-Vorrat oder akutem Kohle-Engpass zugunsten der Muenzpraegerei drosseln
+    // 1. Eisenschmelzen: bei grossem Eisenbarren-Vorrat oder knapper Kohle konsequent zugunsten der Muenzpraegerei drosseln
+    const bool hasGoldSupply = (eco.gold >= 1u || !aii.getBuildings(BuildingType::GoldMine).empty());
     const bool prioritizeMintForGenerals =
-      (eco.coal <= 3u && eco.mints >= 1u && eco.gold >= 2u && eco.coins < 3u && soldiersNeedingCoins >= 4u
-       && eco.iron >= 3u);
+      (eco.mints >= 1u && hasGoldSupply && eco.coal <= 5u && (eco.coins < 5u || soldiersNeedingCoins >= 2u));
     const bool mintPriorityCleared =
-      !(eco.coal <= 5u && eco.mints >= 1u && eco.gold >= 2u && eco.coins < 5u && soldiersNeedingCoins >= 4u
-        && eco.iron >= 2u);
+      !(eco.mints >= 1u && hasGoldSupply && eco.coal <= 8u && (eco.coins < 6u || soldiersNeedingCoins >= 2u));
 
     if(!ironsmeltersPaused_)
     {
@@ -4572,16 +4792,40 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
     if(stoneVal <= 0)
         return -1.0;
 
-    // Zu enges Stapeln auf demselben kleinen Steinvorkommen verhindern (bei sehr grossem Feld erlaubt)
+    unsigned nearbyGraniteNodes = 0u;
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
+    {
+        if(pt.isValid() && aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
+            ++nearbyGraniteNodes;
+    }
+
     const unsigned nearestQuarry = distanceToNearestBuildingOrSite(pos, BuildingType::Quarry);
-    if(nearestQuarry <= 4u && stoneVal < 40)
+    if(nearestQuarry <= 1u)
         return -1.0;
 
-    double score = static_cast<double>(stoneVal) * 1.8;
-    if(nearestQuarry <= 6u)
-        score -= 45.0;
-    else if(nearestQuarry <= 9u)
-        score -= 15.0;
+    const bool largeDeposit = (nearbyGraniteNodes >= 10u || stoneVal >= 34);
+    const bool mediumDeposit = (nearbyGraniteNodes >= 5u || stoneVal >= 20);
+
+    // Auf kleinen Steinhaufen Stapeln vermeiden; an grossen Steinfeldern mehrere Steinmetze dicht am Rand zulassen
+    if(!mediumDeposit && nearestQuarry <= 4u)
+        return -1.0;
+    if(!largeDeposit && nearestQuarry <= 2u)
+        return -1.0;
+
+    double score = static_cast<double>(stoneVal) * 1.8 + static_cast<double>(nearbyGraniteNodes) * 5.0;
+    if(largeDeposit)
+    {
+        if(nearestQuarry <= 3u)
+            score -= 14.0;
+        else if(nearestQuarry <= 5u)
+            score -= 6.0;
+    } else
+    {
+        if(nearestQuarry <= 5u)
+            score -= 28.0;
+        else if(nearestQuarry <= 8u)
+            score -= 10.0;
+    }
 
     return score;
 }
@@ -5098,68 +5342,165 @@ double SmartFairAI::evaluateStorehouseSite(MapPoint pos) const
 double SmartFairAI::evaluateMountainExpansionBonus(MapPoint pos, const EconomyState& eco) const
 {
     const std::vector<MapPoint>& mountainPoints = getUnclaimedMountainPoints();
-    if(mountainPoints.empty())
+    const std::vector<MapPoint>& unclaimedOreSigns = getUnclaimedOreSignPoints();
+    if(mountainPoints.empty() && unclaimedOreSigns.empty())
         return 0.0;
 
-    // Staerke des Berg-Fokus: hoch bis das volle Zielprofil (5 Kohle, 3 Eisen, 2 Gold) erschlossen ist
-    double priorityFactor = 0.0;
-    if(eco.goldMines == 0u && !hasDiscoveredResourceForMine(BuildingType::GoldMine))
-        priorityFactor = 1.0;
-    else if(eco.coalMines < 3u || eco.ironMines < 2u || eco.goldMines < 2u)
-        priorityFactor = 0.75;
-    else if(eco.getOreMines() < MAX_TOTAL_MINES)
-        priorityFactor = 0.40;
-    else
-        return 0.0;
-
-    unsigned nearbyMountainTiles = 0u;
-    unsigned nearestDist = std::numeric_limits<unsigned>::max();
-    MapPoint nearestMountain = MapPoint::invalid();
-
-    for(const MapPoint mPt : mountainPoints)
-    {
-        const unsigned d = gwb.calcDistance(pos, mPt);
-        if(d <= 10u)
-            ++nearbyMountainTiles;
-        if(d < nearestDist)
-        {
-            nearestDist = d;
-            nearestMountain = mPt;
-        }
-    }
-
-    double rawBonus = std::min(static_cast<double>(nearbyMountainTiles) * 9.0, 110.0);
-
-    if(nearestMountain.isValid() && nearestDist <= 32u)
-    {
-        unsigned bestExistingDist = std::numeric_limits<unsigned>::max();
+    auto calcBestExistingDist = [&](MapPoint target) -> unsigned {
+        unsigned best = std::numeric_limits<unsigned>::max();
         if(const nobHQ* hq = aii.getHeadquarter())
-            bestExistingDist = gwb.calcDistance(hq->getPos(), nearestMountain);
-
+            best = gwb.calcDistance(hq->getPos(), target);
         for(const nobMilitary* mil : aii.getMilitaryBuildings())
         {
-            if(!mil)
-                continue;
-            const unsigned d = gwb.calcDistance(mil->getPos(), nearestMountain);
-            if(d < bestExistingDist)
-                bestExistingDist = d;
+            if(mil)
+                best = std::min(best, gwb.calcDistance(mil->getPos(), target));
         }
         for(const noBuildingSite* site : aii.getBuildingSites())
         {
-            if(!site || !isMilitaryBuildingType(site->getBuildingType()))
-                continue;
-            const unsigned d = gwb.calcDistance(site->getPos(), nearestMountain);
-            if(d < bestExistingDist)
-                bestExistingDist = d;
+            if(site && isMilitaryBuildingType(site->getBuildingType()))
+                best = std::min(best, gwb.calcDistance(site->getPos(), target));
         }
+        return best;
+    };
 
-        if(bestExistingDist < std::numeric_limits<unsigned>::max() && nearestDist < bestExistingDist)
-            rawBonus += static_cast<double>(bestExistingDist - nearestDist) * 8.5;
-
-        rawBonus += static_cast<double>(32u - nearestDist) * 1.2;
+    // ------------------------------------------------------------------------
+    // A) Hoechster Fokus bei Goldfund: Militaergebaeude SO NAH WIE MOEGLICH
+    //    an unerschlossene Goldschilder und angrenzende neutrale Gold-Bergfelder bauen!
+    // ------------------------------------------------------------------------
+    std::vector<MapPoint> goldRefs = getVisibleGoldSignPoints();
+    for(const nobUsual* gm : aii.getBuildings(BuildingType::GoldMine))
+    {
+        if(gm)
+            goldRefs.push_back(gm->getPos());
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::GoldMine)
+            goldRefs.push_back(site->getPos());
     }
 
-    return rawBonus * priorityFactor;
+    std::vector<MapPoint> goldTargets;
+    for(const MapPoint gSign : getVisibleGoldSignPoints())
+    {
+        const MapPoint se = gwb.getNeighbour(gSign, Direction::SouthEast);
+        const bool readyToMine =
+          aii.isOwnTerritory(gSign) && se.isValid() && aii.isOwnTerritory(se)
+          && (!aii.isObjectTypeOnNode(gSign, NodalObjectType::Nothing)
+              || aii.getBuildingQuality(gSign) == BuildingQuality::Mine);
+        if(!readyToMine && getLandDistanceFromOwnTerritory(gSign) <= 28u)
+            goldTargets.push_back(gSign);
+    }
+
+    if(!goldRefs.empty() && eco.goldMines < 3u && eco.getOreMines() < MAX_TOTAL_MINES)
+    {
+        for(const MapPoint mPt : mountainPoints)
+        {
+            if(getLandDistanceFromOwnTerritory(mPt) > 26u)
+                continue;
+            for(const MapPoint gRef : goldRefs)
+            {
+                if(gwb.calcDistance(mPt, gRef) <= 12u)
+                {
+                    goldTargets.push_back(mPt);
+                    break;
+                }
+            }
+        }
+    }
+
+    double goldExpansionBonus = 0.0;
+    if(!goldTargets.empty())
+    {
+        unsigned nearestGoldDist = std::numeric_limits<unsigned>::max();
+        MapPoint nearestGoldTarget = MapPoint::invalid();
+        unsigned coveredGoldTiles = 0u;
+        unsigned newlyClaimedGoldTiles = 0u;
+
+        for(const MapPoint gTarget : goldTargets)
+        {
+            const unsigned d = gwb.calcDistance(pos, gTarget);
+            if(d < nearestGoldDist)
+            {
+                nearestGoldDist = d;
+                nearestGoldTarget = gTarget;
+            }
+            if(d <= 9u)
+            {
+                ++coveredGoldTiles;
+                if(calcBestExistingDist(gTarget) > 8u)
+                    ++newlyClaimedGoldTiles;
+            }
+        }
+
+        if(nearestGoldTarget.isValid() && nearestGoldDist <= 26u)
+        {
+            const unsigned bestExistingGoldDist = calcBestExistingDist(nearestGoldTarget);
+            const bool advancesCloser =
+              (bestExistingGoldDist < std::numeric_limits<unsigned>::max() && nearestGoldDist < bestExistingGoldDist);
+
+            if(advancesCloser || newlyClaimedGoldTiles > 0u)
+            {
+                // Steiler Naehe-Gradient (-15 Punkte pro Feld Abstand): erzwingt den baufaehigen Platz
+                // direkt an der Felskante des Goldvorkommens statt auf der flachen Wiese dahinter
+                goldExpansionBonus = 140.0 + static_cast<double>(newlyClaimedGoldTiles) * 22.0
+                                     + static_cast<double>(coveredGoldTiles) * 8.0;
+                if(nearestGoldDist <= 22u)
+                    goldExpansionBonus += static_cast<double>(23u - nearestGoldDist) * 15.0;
+                if(advancesCloser)
+                    goldExpansionBonus += static_cast<double>(bestExistingGoldDist - nearestGoldDist) * 22.0;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // B) Allgemeine Berg- & Erzader-Erschliessung (unerschlossene Kohle-/Eisenschilder & Bergflanken)
+    // ------------------------------------------------------------------------
+    double priorityFactor = 0.0;
+    if(!unclaimedOreSigns.empty() && eco.getOreMines() < MAX_TOTAL_MINES)
+        priorityFactor = 1.15;
+    else if(eco.goldMines == 0u && !hasClaimableGoldForInfra())
+        priorityFactor = 1.0;
+    else if(eco.coalMines < 3u || eco.ironMines < 2u || eco.goldMines < 2u)
+        priorityFactor = 0.85;
+    else if(eco.getOreMines() < MAX_TOTAL_MINES)
+        priorityFactor = 0.45;
+
+    double generalMountainBonus = 0.0;
+    if(priorityFactor > 0.0)
+    {
+        const std::vector<MapPoint>& targetPool =
+          (!unclaimedOreSigns.empty() && eco.getOreMines() < MAX_TOTAL_MINES) ? unclaimedOreSigns : mountainPoints;
+
+        unsigned nearbyMountainTiles = 0u;
+        unsigned nearestDist = std::numeric_limits<unsigned>::max();
+        MapPoint nearestMountain = MapPoint::invalid();
+
+        for(const MapPoint mPt : targetPool)
+        {
+            const unsigned d = gwb.calcDistance(pos, mPt);
+            if(d <= 9u)
+                ++nearbyMountainTiles;
+            if(d < nearestDist)
+            {
+                nearestDist = d;
+                nearestMountain = mPt;
+            }
+        }
+
+        double rawBonus = std::min(static_cast<double>(nearbyMountainTiles) * 10.0, 120.0);
+        if(nearestMountain.isValid() && nearestDist <= 30u)
+        {
+            const unsigned bestExistingDist = calcBestExistingDist(nearestMountain);
+            if(bestExistingDist < std::numeric_limits<unsigned>::max() && nearestDist < bestExistingDist)
+                rawBonus += static_cast<double>(bestExistingDist - nearestDist) * 12.0;
+
+            // Ebenfalls moeglichst dicht an den Bergfuss heranbauen
+            rawBonus += static_cast<double>(31u - nearestDist) * 5.5;
+        }
+        generalMountainBonus = rawBonus * priorityFactor;
+    }
+
+    return std::max(goldExpansionBonus, generalMountainBonus);
 }
 
 double SmartFairAI::evaluateOffensiveExpansionBonus(MapPoint pos) const
@@ -5348,14 +5689,29 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     if(role == MilitaryRole::BorderStronghold && !frontline)
         return -1.0;
 
-    if(!frontline && borderVal <= 0)
+    const double mountainBonus =
+      (role != MilitaryRole::BorderStronghold) ? evaluateMountainExpansionBonus(pos, eco) : 0.0;
+    if(role == MilitaryRole::MountainExpansion && mountainBonus <= 15.0)
         return -1.0;
 
-    // Zweistufige Abstandsregeln: hartes Minimum (Engpass-tauglich) + weicher Abzug unterhalb des Idealabstands
+    // Direkt an steilen Bergflanken kann Borderland 0 sein, obwohl unerschlossene Minenfelder im Radius liegen
+    const bool claimsMountainDirectly = (role == MilitaryRole::MountainExpansion && mountainBonus >= 80.0);
+    if(!frontline && borderVal <= 0 && !claimsMountainDirectly)
+        return -1.0;
+
+    // Zweistufige Abstandsregeln: bei hochpriorisierter Gold-/Berg-Erschliessung bis auf Mindestabstand 2 direkt
+    // an die Felskante vorruecken duerfen, damit das Vorkommen komplett ins eigene Gebiet faellt
+    const bool tightMountainPush = (role == MilitaryRole::MountainExpansion && mountainBonus >= 140.0);
     unsigned maxIdealDeficit = 0u;
     auto checkSpacing = [&](MapPoint otherPos, BuildingType otherType) -> bool {
         const unsigned dist = gwb.calcDistance(pos, otherPos);
-        const unsigned hardMin = getHardMinMilitarySpacing(type, otherType, frontline);
+        unsigned hardMin = getHardMinMilitarySpacing(type, otherType, frontline);
+        if(tightMountainPush && hardMin == 3u
+           && (type == BuildingType::Barracks || type == BuildingType::Guardhouse)
+           && (otherType == BuildingType::Barracks || otherType == BuildingType::Guardhouse))
+        {
+            hardMin = 2u;
+        }
         if(dist < hardMin)
             return false;
         const unsigned idealMin = getIdealMilitarySpacing(type, otherType, frontline);
@@ -5376,7 +5732,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
             return -1.0;
     }
 
-    const double spacingPenalty = static_cast<double>(maxIdealDeficit) * 18.0;
+    const double spacingPenalty = static_cast<double>(maxIdealDeficit) * (tightMountainPush ? 6.0 : 18.0);
 
     // Grenz-Festung gezielt an landseitig erreichbaren ungesicherten Frontabschnitten platzieren
     if(role == MilitaryRole::BorderStronghold)
@@ -5444,10 +5800,6 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
         return score;
     }
 
-    const double mountainBonus = evaluateMountainExpansionBonus(pos, eco);
-    if(role == MilitaryRole::MountainExpansion && mountainBonus <= 5.0)
-        return -1.0;
-
     const double rawOffensiveBonus =
       (role == MilitaryRole::OffensiveExpansion || role == MilitaryRole::AllDirectionExpansion
        || role == MilitaryRole::Any)
@@ -5460,7 +5812,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
       (role == MilitaryRole::OffensiveExpansion) ? rawOffensiveBonus : (rawOffensiveBonus * 0.30);
 
     // Bei engem Abstand (unterhalb Idealabstand) nur bauen, wenn nennenswertes Neuland, Bergzugang oder Frontvorstoss
-    if(maxIdealDeficit > 0u && borderVal < 15 && mountainBonus <= 10.0 && offensiveBonus < 35.0)
+    if(maxIdealDeficit > 0u && borderVal < 15 && mountainBonus <= 25.0 && offensiveBonus < 35.0)
         return -1.0;
 
     const double directionalBonus =
@@ -5481,9 +5833,10 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     {
         if(frontline || role == MilitaryRole::OffensiveExpansion)
             score += 32.0;
-    } else if(type == BuildingType::Guardhouse && role == MilitaryRole::OffensiveExpansion)
+    } else if(type == BuildingType::Guardhouse
+              && (role == MilitaryRole::OffensiveExpansion || role == MilitaryRole::MountainExpansion))
     {
-        score += 14.0;
+        score += 16.0;
     } else if(frontline)
     {
         score -= 10.0;
@@ -6928,9 +7281,12 @@ void SmartFairAI::refreshMapCaches() const
 
     candidateCache_.clear();
     unclaimedMountainCache_.clear();
+    visibleGoldSignCache_.clear();
+    unclaimedOreSignCache_.clear();
     enemyBorderCache_.clear();
     mainFlagPosCache_.clear();
     ownedFlagsCache_.clear();
+    accessibleGraniteCache_ = 0u;
 
     const unsigned width = gwb.getWidth();
     const unsigned height = gwb.getHeight();
@@ -6944,6 +7300,35 @@ void SmartFairAI::refreshMapCaches() const
         {
             const MapPoint pt(static_cast<MapCoord>(x), static_cast<MapCoord>(y));
             const uint8_t owner = gwb.getNode(pt).owner;
+            const bool isVisible = (gwb.calcVisiblityWithAllies(pt, myId) != Visibility::Invisible);
+
+            if((owner == myOwner || (owner == 0u && getLandDistanceFromOwnTerritory(pt) <= 6u)) && isVisible
+               && aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
+            {
+                ++accessibleGraniteCache_;
+            }
+
+            if((owner == myOwner || owner == 0u) && isVisible && getSignAt(gwb, pt) != nullptr)
+            {
+                const Resource res = gwb.getNode(pt).resources;
+                if(res.getAmount() > 0u)
+                {
+                    const ResourceType rType = res.getType();
+                    if(rType == ResourceType::Gold)
+                        visibleGoldSignCache_.push_back(pt);
+
+                    if(rType == ResourceType::Gold || rType == ResourceType::Coal || rType == ResourceType::Iron)
+                    {
+                        const MapPoint se = gwb.getNeighbour(pt, Direction::SouthEast);
+                        const bool readyToMine =
+                          (owner == myOwner) && se.isValid() && aii.isOwnTerritory(se)
+                          && (!aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing)
+                              || aii.getBuildingQuality(pt) == BuildingQuality::Mine);
+                        if(!readyToMine && getLandDistanceFromOwnTerritory(pt) <= 28u)
+                            unclaimedOreSignCache_.push_back(pt);
+                    }
+                }
+            }
 
             if(owner == myOwner)
             {
@@ -6955,8 +7340,7 @@ void SmartFairAI::refreshMapCaches() const
                     candidateCache_.push_back(pt);
             } else if(owner == 0u)
             {
-                if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
-                   && gwb.calcVisiblityWithAllies(pt, myId) != Visibility::Invisible)
+                if(isVisible && aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine)
                 {
                     unclaimedMountainCache_.push_back(pt);
                 }
@@ -6964,8 +7348,7 @@ void SmartFairAI::refreshMapCaches() const
             {
                 const unsigned pid = static_cast<unsigned>(owner - 1u);
                 if(pid < numPlayers && aii.isPlayerAttackable(static_cast<unsigned char>(pid))
-                   && !gwb.getPlayer(pid).isDefeated()
-                   && gwb.calcVisiblityWithAllies(pt, myId) != Visibility::Invisible
+                   && !gwb.getPlayer(pid).isDefeated() && isVisible
                    && getLandDistanceFromOwnTerritory(pt) <= ENEMY_BORDER_MAX_LAND_DIST)
                 {
                     for(const Direction dir : helpers::EnumRange<Direction>{})
@@ -7003,6 +7386,18 @@ const std::vector<MapPoint>& SmartFairAI::getUnclaimedMountainPoints() const
 {
     refreshMapCaches();
     return unclaimedMountainCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getVisibleGoldSignPoints() const
+{
+    refreshMapCaches();
+    return visibleGoldSignCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getUnclaimedOreSignPoints() const
+{
+    refreshMapCaches();
+    return unclaimedOreSignCache_;
 }
 
 const std::vector<MapPoint>& SmartFairAI::getEnemyBorderPoints() const
