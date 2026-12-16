@@ -132,7 +132,10 @@ private:
 
     EconomyState analyzeEconomy() const;
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
-    std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines) const;
+    unsigned getFoodProductionCapacity(const EconomyState& eco) const;
+    unsigned getAllowedOreMines(const EconomyState& eco) const;
+    std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
+                                                  unsigned maxOreMines = 9u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
                                  MilitaryRole role = MilitaryRole::Any) const;
     void planNextBuilding(const EconomyState& eco);
@@ -158,6 +161,7 @@ private:
     bool needsMountainExpansion(const EconomyState& eco) const;
     bool hasActiveGoldEconomy() const;
     bool hasEnemyTargetInSoldierAttackRange() const;
+    bool hasVisibleUnreachableEnemyHq() const;
     bool needsOffensiveExpansion(const EconomyState& eco) const;
 
     bool hasActiveReachableFront() const;
@@ -167,15 +171,17 @@ private:
     bool hasHighPriorityCatapultSite(const EconomyState& eco) const;
 
     unsigned countBacklandFortresses() const;
-    unsigned countFrontFortresses() const;
+    unsigned countFrontFortresses(bool includeBeingCaptured = false) const;
     bool hasActiveFrontFortressSite() const;
     unsigned getMaxFrontFortresses(const EconomyState& eco) const;
-    unsigned countOwnFrontFortressesNear(MapPoint center, unsigned radius) const;
+    unsigned countOwnFrontFortressesNear(MapPoint center, unsigned radius, bool includeBeingCaptured = false) const;
+    bool hasTroopReserveForNewStronghold(const EconomyState& eco, BuildingType type) const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
     bool hasUrgentUnfortifiedFrontline(const EconomyState& eco) const;
     bool needsBorderFortress(const EconomyState& eco) const;
-    bool needsBorderWatchtower() const;
+    bool needsBorderWatchtower(const EconomyState& eco) const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
+    bool canSafelyDemolishMilitary(const nobMilitary* mil) const;
 
     const nobMilitary* findMilitaryFortressAt(MapPoint pos) const;
     bool hasFortressSiteAt(MapPoint pos) const;
@@ -233,7 +239,7 @@ private:
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
     void manageMilitaryAndCoins(unsigned currentGF, const EconomyState& eco);
     void evaluateTacticalAttacks();
-    AttackForceSummary evaluateAvailableAttackForce(MapPoint dest) const;
+    AttackForceSummary evaluateAvailableAttackForce(MapPoint dest, bool isHqTarget = false) const;
     double computeStrategicTargetBonus(MapPoint targetPos, uint8_t enemyOwner) const;
     double scoreAttackTarget(const nobMilitary* enemyMil, double requiredRatio, unsigned stagnationGF,
                              unsigned& outAttackCount) const;
