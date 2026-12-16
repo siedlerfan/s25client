@@ -134,6 +134,7 @@ private:
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     unsigned getFoodProductionCapacity(const EconomyState& eco) const;
     unsigned getAllowedOreMines(const EconomyState& eco) const;
+    std::optional<BuildingType> selectUrgentMineReplacement(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
                                                   unsigned maxOreMines = 9u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
@@ -292,6 +293,8 @@ private:
     std::unordered_set<unsigned> depletedMineSpots_;
     std::unordered_set<unsigned> pausedForesters_;
     std::unordered_set<unsigned> roadSplitAttempted_;
+    std::array<unsigned, 4> pendingMineReplacements_ = {0u, 0u, 0u, 0u};
+    std::array<unsigned, 4> pendingMineReplacementGF_ = {0u, 0u, 0u, 0u};
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 
@@ -339,6 +342,7 @@ private:
     mutable std::vector<MapPoint> enemyBorderCache_;
     mutable std::vector<MapPoint> mainFlagPosCache_;
     mutable std::vector<const noFlag*> ownedFlagsCache_;
+    mutable std::unordered_map<unsigned, BuildingType> knownOreSpots_;
     mutable unsigned accessibleGraniteCache_ = 0u;
     mutable bool candidateCacheValid_ = false;
 
