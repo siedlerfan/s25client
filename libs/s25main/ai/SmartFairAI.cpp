@@ -41,7 +41,11 @@ constexpr unsigned MAX_TOTAL_MINES = MAX_ORE_MINES + MAX_GRANITE_MINES;         
 constexpr unsigned MAX_QUARRIES = 7u;
 constexpr unsigned MAX_FISHERIES = 6u;
 constexpr unsigned MAX_HUNTERS = 4u;
-constexpr unsigned MAX_FARMS = 7u;
+constexpr unsigned MAX_FARMS = 8u;
+constexpr unsigned TARGET_BREAD_CHAINS = 2u;
+constexpr unsigned TARGET_MEAT_CHAINS = 2u;
+constexpr unsigned TARGET_BREWERIES = 1u;
+constexpr unsigned TARGET_DONKEY_BREEDERS = 1u;
 constexpr unsigned FARM_MIN_TILES_NORMAL = 7u;
 constexpr unsigned FARM_MIN_TILES_FALLBACK = 5u;
 constexpr unsigned FARM_MIN_TILES_EMERGENCY = 4u;
@@ -133,6 +137,45 @@ bool isMineBuildingType(BuildingType bt)
 {
     return bt == BuildingType::CoalMine || bt == BuildingType::IronMine || bt == BuildingType::GoldMine
            || bt == BuildingType::GraniteMine;
+}
+
+/// Bildet einen Minentyp auf den Index 0..3 ab (Kohle, Eisen, Gold, Granit)
+size_t mineTypeToIndex(BuildingType bt)
+{
+    switch(bt)
+    {
+        case BuildingType::CoalMine: return 0u;
+        case BuildingType::IronMine: return 1u;
+        case BuildingType::GoldMine: return 2u;
+        case BuildingType::GraniteMine: return 3u;
+        default: return 4u;
+    }
+}
+
+/// Liefert die Zielanzahl je Minentyp
+unsigned getTargetCountForMine(BuildingType bt)
+{
+    switch(bt)
+    {
+        case BuildingType::CoalMine: return TARGET_COAL_MINES;
+        case BuildingType::IronMine: return TARGET_IRON_MINES;
+        case BuildingType::GoldMine: return TARGET_GOLD_MINES;
+        case BuildingType::GraniteMine: return MAX_GRANITE_MINES;
+        default: return 0u;
+    }
+}
+
+/// Ordnet einem Berg-Ressourcentyp das passende Minengebaeude zu
+std::optional<BuildingType> resourceTypeToMineBuilding(ResourceType rt)
+{
+    switch(rt)
+    {
+        case ResourceType::Coal: return BuildingType::CoalMine;
+        case ResourceType::Iron: return BuildingType::IronMine;
+        case ResourceType::Gold: return BuildingType::GoldMine;
+        case ResourceType::Granite: return BuildingType::GraniteMine;
+        default: return std::nullopt;
+    }
 }
 
 /// Maximale Soldatenkapazitaet je Militaergebaeudetyp
@@ -1069,19 +1112,24 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
     const auto selectFarmComplexStep = [&](unsigned targetFarms, unsigned targetBreadChains,
                                            unsigned targetMeatChains) -> std::optional<BuildRequest> {
-        // Bei Getreide-Ueberschuss Verarbeiter sofort vor weiteren Hoefen priorisieren
+        const unsigned cappedFarms = std::min(targetFarms, MAX_FARMS);
+        const unsigned cappedBread = std::min(targetBreadChains, TARGET_BREAD_CHAINS);
+        const unsigned cappedMeat = std::min(targetMeatChains, TARGET_MEAT_CHAINS);
+
+        // Bei Getreide-Ueberschuss Verarbeiter zuerst priorisieren, aber niemals den Hof-Ausbau blockieren,
+        // sobald die gewuenschten Verarbeiter dieser Stufe bereits stehen
         const bool grainSurplus = (eco.farms >= 1u && eco.grain >= 8u);
-        if(eco.farms < targetFarms && !grainSurplus && canPlace(BuildingType::Farm))
+        if(eco.farms < cappedFarms && !grainSurplus && canPlace(BuildingType::Farm))
             return BuildRequest{BuildingType::Farm};
 
         // Verarbeiter immer an die real vorhandenen Hoefe koppeln (kein Deadlock, falls kein weiterer Hofplatz frei ist)
         if(eco.farms > 0u)
         {
-            const unsigned desiredMills = std::min(targetBreadChains, eco.farms);
+            const unsigned desiredMills = std::min(cappedBread, eco.farms);
             const unsigned desiredBakeries =
-              std::min(targetBreadChains, std::max(eco.mills, grainSurplus ? eco.farms : 0u));
+              std::min(cappedBread, std::max(eco.mills, grainSurplus ? eco.farms : 0u));
             const unsigned desiredPigs =
-              (eco.farms >= 2u || grainSurplus) ? std::min(targetMeatChains, eco.farms) : 0u;
+              (eco.farms >= 2u || grainSurplus) ? std::min(cappedMeat, eco.farms) : 0u;
 
             if(eco.mills < desiredMills && canPlace(BuildingType::Mill))
                 return BuildRequest{BuildingType::Mill};
@@ -1099,10 +1147,16 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                 return BuildRequest{BuildingType::PigFarm};
 
             // Metzgerei direkt 1:1 pro vorhandener Schweinezucht nachziehen
-            const unsigned desiredSlaughter = std::min(targetMeatChains, eco.pigFarms);
+            const unsigned desiredSlaughter = std::min(cappedMeat, eco.pigFarms);
             if(eco.slaughterhouses < desiredSlaughter && canPlace(BuildingType::Slaughterhouse))
                 return BuildRequest{BuildingType::Slaughterhouse};
         }
+
+        // Fallback bei Getreide-Ueberschuss: Sobald alle Verarbeiter dieser Stufe stehen (max. 2 Brot + 2 Fleisch),
+        // trotzdem weitere Bauernhoefe bis zur Zielgroesse (8 Hoefe / 8 Start-Sensen) bauen
+        if(eco.farms < cappedFarms && canPlace(BuildingType::Farm))
+            return BuildRequest{BuildingType::Farm};
+
         return std::nullopt;
     };
 
@@ -1181,6 +1235,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(countFrontFortresses(true) == 0u && canProduceBoards && canProduceStones)
             return std::nullopt;
     }
+
+    // Sofort-Ersatz fuer kuerzlich abgerissene, erschoepfte Minen (hoechste Wirtschafts-Prioritaet)
+    if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
+        return BuildRequest{*replMine};
 
     // Regelmaessiger Katapult-Bau-Takt (3-Zonen-Modell: im Frieden stark gedrosselt, an aktiver Front gezielt)
     if(isCatapultDue(eco) && canPlace(BuildingType::Catapult))
@@ -1285,15 +1343,19 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const bool coalSupplyReadyForIron = (eco.coalMines >= 1u) || !canPlace(BuildingType::CoalMine);
     const unsigned desiredIronChain = std::min(TARGET_IRON_MINES, std::max(eco.ironMines, ironDiscovered ? 1u : 0u));
 
-    // Stufe 4a: Erste 4 Erzminen (1. Gold -> 1. Kohle -> bei Eisenfund 2. Kohle + 1. Eisen)
-    //           sowie direkt gekoppelte Eisenverarbeitung (je 1 Eisenschmelze & Waffenschmiede pro Eisenmine)
-    if(eco.getOreMines() < std::min(4u, allowedOreMines))
+    // Stufe 4a: Erste 4 Erzminen (Variante B: 1. Gold -> 1. Kohle -> 1. Eisen -> 2. Kohle)
+    //           sowie direkt gekoppelte Eisenverarbeitung (je 1 Eisenschmelze & Waffenschmiede pro Eisenmine).
+    //           Falls 2 Gold + 2 Kohle schon vor dem Eisenfund standen, 1. Eisenmine trotzdem sofort einschieben!
+    const bool needFirstIronNow =
+      (eco.ironMines < 1u && hasFoodForMines && eco.getOreMines() < MAX_ORE_MINES
+       && eco.getTotalMines() < MAX_TOTAL_MINES && canPlace(BuildingType::IronMine));
+    if(eco.getOreMines() < std::min(4u, allowedOreMines) || needFirstIronNow)
     {
-        if(const std::optional<BuildingType> nextMine =
-             selectMineToBuild(eco, hasFoodForMines, std::min(4u, allowedOreMines)))
-        {
+        const unsigned stage4Cap = needFirstIronNow
+                                     ? std::max(std::min(4u, allowedOreMines), eco.getOreMines() + 1u)
+                                     : std::min(4u, allowedOreMines);
+        if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines, stage4Cap))
             return BuildRequest{*nextMine};
-        }
     }
 
     if(ironDiscovered && coalSupplyReadyForIron && (eco.ironMines >= 1u || !canPlace(BuildingType::IronMine)))
@@ -1318,21 +1380,21 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Metalworks};
     }
 
-    // Stufe 4b: Schneller Nahrungs-Grundstock (1. Hof-Komplex -> direkt 2. Hof-Komplex + 1. Schweinezucht/Metzgerei),
+    // Stufe 4b: Schneller Nahrungs-Grundstock (1. Hof-Komplex -> direkt 2. Hof-Komplex + 1. Fleischkette),
     //           sobald Bauplaetze frei sind, damit Minen nicht verhungern
     if(const std::optional<BuildRequest> step = selectFarmComplexStep(1u, 1u, 0u))
         return step;
-    if(const std::optional<BuildRequest> step = selectFarmComplexStep(2u, 2u, 1u))
+    if(const std::optional<BuildRequest> step = selectFarmComplexStep(2u, TARGET_BREAD_CHAINS, 1u))
         return step;
 
-    // Brauerei bauen, sobald die erste Brotkette steht UND eine Waffenschmiede arbeitet/gebaut wird
+    // Genau 1 Brauerei bauen, sobald die erste Brotkette steht UND eine Waffenschmiede arbeitet/gebaut wird
     const unsigned finishedIronMines = static_cast<unsigned>(aii.getBuildings(BuildingType::IronMine).size());
     const unsigned finishedArmories = static_cast<unsigned>(aii.getBuildings(BuildingType::Armory).size());
     const bool wantsBrewery =
       (eco.farms >= 1u && eco.bakeries >= 1u)
       && ((finishedArmories >= 1u) || (eco.armories >= 1u && (finishedIronMines >= 1u || eco.iron >= 2u))
           || (eco.hqSwords >= 5u && eco.hqShields >= 5u && eco.beer <= 2u));
-    if(wantsBrewery && eco.breweries < 1u)
+    if(wantsBrewery && eco.breweries < TARGET_BREWERIES)
     {
         if(eco.wells < eco.bakeries + 1u && canPlace(BuildingType::Well))
             return BuildRequest{BuildingType::Well};
@@ -1340,14 +1402,17 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Brewery};
     }
 
-    // Stufe 5a: Mittlerer Bergbau zuegig bis 6 Erzminen skalieren (2. Goldmine, 3. Kohlemine, ggf. 2. Eisenmine)
-    if(eco.getOreMines() < std::min(6u, allowedOreMines))
+    // Stufe 5a: Mittlerer Bergbau zuegig bis 6 Erzminen skalieren (Variante B: 2. Goldmine -> 2. Eisenmine)
+    const bool needSecondIronNow =
+      (eco.ironMines < TARGET_IRON_MINES && hasFoodForMines && eco.getOreMines() < MAX_ORE_MINES
+       && eco.getTotalMines() < MAX_TOTAL_MINES && canPlace(BuildingType::IronMine));
+    if(eco.getOreMines() < std::min(6u, allowedOreMines) || needSecondIronNow)
     {
-        if(const std::optional<BuildingType> nextMine =
-             selectMineToBuild(eco, hasFoodForMines, std::min(6u, allowedOreMines)))
-        {
+        const unsigned stage5Cap = needSecondIronNow
+                                     ? std::max(std::min(6u, allowedOreMines), eco.getOreMines() + 1u)
+                                     : std::min(6u, allowedOreMines);
+        if(const std::optional<BuildingType> nextMine = selectMineToBuild(eco, hasFoodForMines, stage5Cap))
             return BuildRequest{*nextMine};
-        }
     }
 
     if(eco.goldMines >= 2u && eco.coalMines >= 2u && eco.mints < 2u && (eco.gold >= 2u || eco.coins < 6u)
@@ -1364,9 +1429,12 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Farm};
     }
 
-    // Stufe 5b: Proaktive Nahrungs-Skalierung (3. Hof-Komplex + 2. Fleischkette), solange Platz vorhanden ist
-    if(const std::optional<BuildRequest> step = selectFarmComplexStep(3u, 3u, 2u))
+    // Stufe 5b: Proaktive Nahrungs-Skalierung (auf 4 Hoefe + max. 2 Brotketten + max. 2 Fleischketten)
+    if(const std::optional<BuildRequest> step =
+         selectFarmComplexStep(4u, TARGET_BREAD_CHAINS, TARGET_MEAT_CHAINS))
+    {
         return step;
+    }
 
     // Fischer & Jaeger dynamisch nach Kuesten-/Wildangebot, Reichsgroesse & Nahrungsbedarf skalieren
     const unsigned desiredFisheries = getDesiredFisheries(eco);
@@ -1410,14 +1478,11 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
         return BuildRequest{BuildingType::Quarry};
 
-    // Stufe 6b: 4. Bauernhof-Komplex + 2. Fleischkette (und bei grossem Bergbau + Platz bis 5 Hoefe / 3 Fleischketten)
-    if(const std::optional<BuildRequest> step = selectFarmComplexStep(4u, 4u, 2u))
-        return step;
-
-    if(eco.getTotalMines() >= 6u && (eco.foodTotal < 18u || eco.grain < 6u))
+    // Stufe 6b: Proaktive Hof-Skalierung auf 6 Bauernhoefe (Verarbeiter bleiben auf 2 Brot + 2 Fleisch gedeckelt)
+    if(const std::optional<BuildRequest> step =
+         selectFarmComplexStep(6u, TARGET_BREAD_CHAINS, TARGET_MEAT_CHAINS))
     {
-        if(const std::optional<BuildRequest> step = selectFarmComplexStep(5u, 4u, 3u))
-            return step;
+        return step;
     }
 
     // Weitere Fischer & Jaeger an freien Kuesten-/Waldabschnitten nachziehen
@@ -1426,9 +1491,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.hunters < desiredHunters && canPlace(BuildingType::Hunter))
         return BuildRequest{BuildingType::Hunter};
 
-    // Eselzucht im gefestigten Mid-/Lategame: verdoppelt die Transportkapazitaet auf den Hauptstrassen Richtung HQ
-    if(eco.donkeyBreeders < 1u && eco.farms >= 3u && eco.mills >= 2u && eco.wells >= 2u && eco.breweries >= 1u
-       && eco.grain >= 5u && eco.boards >= 8u && eco.stones >= 6u && canPlace(DONKEY_BREEDER_TYPE))
+    // Genau 1 Eselzucht im gefestigten Mid-/Lategame: verdoppelt die Transportkapazitaet auf den Hauptstrassen
+    if(eco.donkeyBreeders < TARGET_DONKEY_BREEDERS && eco.farms >= 3u && eco.mills >= 2u && eco.wells >= 2u
+       && eco.breweries >= 1u && eco.grain >= 5u && eco.boards >= 8u && eco.stones >= 6u
+       && canPlace(DONKEY_BREEDER_TYPE))
     {
         return BuildRequest{DONKEY_BREEDER_TYPE};
     }
@@ -1445,12 +1511,13 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Forester};
     }
 
-    if(eco.farms >= 3u && eco.armories >= 2u && eco.breweries < 2u && eco.beer < 6u && canPlace(BuildingType::Brewery))
-        return BuildRequest{BuildingType::Brewery};
-
-    // Lategame-Getreidebedarf: bei knappem Getreidebestand weitere Hoefe bis MAX_FARMS zulassen
-    if(eco.farms < MAX_FARMS && eco.grain < 4u && grainConsumers >= eco.farms && canPlace(BuildingType::Farm))
-        return BuildRequest{BuildingType::Farm};
+    // Stufe 6c: Proaktiver Bauernhof-Vollausbau auf Zielgroesse 8 (8 Start-Sensen ausnutzen;
+    //           Verarbeitung bleibt bewusst bei 2 Brotketten, 2 Fleischketten, 1 Brauerei, 1 Eselzucht)
+    if(const std::optional<BuildRequest> step =
+         selectFarmComplexStep(MAX_FARMS, TARGET_BREAD_CHAINS, TARGET_MEAT_CHAINS))
+    {
+        return step;
+    }
 
     // Zusaetzliche Front-Katapulte, falls oben fuer den Wirtschaftsaufbau zurueckgestellt
     if(wantsExtraFrontCatapult)
@@ -1515,8 +1582,44 @@ unsigned SmartFairAI::getAllowedOreMines(const EconomyState& eco) const
     if((eco.farms >= 1u && (eco.bakeries >= 1u || eco.mills >= 1u || foodCap >= 3u)) || foodCap >= 4u)
         return 6u;
 
-    // Erste 4 Minen (1 Gold, 2 Kohle, 1 Eisen) direkt mit Basis-Nahrung freigeben
+    // Erste 4 Minen (1 Gold, 1 Kohle, 1 Eisen, 2. Kohle) direkt mit Basis-Nahrung freigeben
     return 4u;
+}
+
+std::optional<BuildingType> SmartFairAI::selectUrgentMineReplacement(const EconomyState& eco) const
+{
+    if(eco.getTotalMines() >= MAX_TOTAL_MINES)
+        return std::nullopt;
+
+    const auto canPlaceMine = [&](BuildingType mineType) { return hasValidSiteForBuilding(mineType, eco); };
+    const auto isPendingOre = [&](BuildingType mineType, unsigned currentCount, unsigned targetCount) -> bool {
+        const size_t idx = mineTypeToIndex(mineType);
+        return idx < pendingMineReplacements_.size() && pendingMineReplacements_[idx] > 0u
+               && currentCount < targetCount && eco.getOreMines() < MAX_ORE_MINES && canPlaceMine(mineType);
+    };
+
+    // Wenn gar keine Kohlemine mehr laeuft, abgerissene Kohlemine zuerst ersetzen (Muenze & Schmelze brauchen Kohle)
+    if(eco.coalMines == 0u && isPendingOre(BuildingType::CoalMine, eco.coalMines, TARGET_COAL_MINES))
+        return BuildingType::CoalMine;
+
+    if(isPendingOre(BuildingType::GoldMine, eco.goldMines, TARGET_GOLD_MINES))
+        return BuildingType::GoldMine;
+
+    if(isPendingOre(BuildingType::IronMine, eco.ironMines, TARGET_IRON_MINES))
+        return BuildingType::IronMine;
+
+    if(isPendingOre(BuildingType::CoalMine, eco.coalMines, TARGET_COAL_MINES))
+        return BuildingType::CoalMine;
+
+    const size_t granIdx = mineTypeToIndex(BuildingType::GraniteMine);
+    if(granIdx < pendingMineReplacements_.size() && pendingMineReplacements_[granIdx] > 0u
+       && eco.graniteMines < MAX_GRANITE_MINES && !hasValidSiteForBuilding(BuildingType::Quarry, eco)
+       && (eco.stones < 20u || eco.quarries == 0u) && canPlaceMine(BuildingType::GraniteMine))
+    {
+        return BuildingType::GraniteMine;
+    }
+
+    return std::nullopt;
 }
 
 std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
@@ -1527,9 +1630,9 @@ std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& e
     const unsigned effectiveOreCap = std::min(maxOreMines, MAX_ORE_MINES);
 
     // Festes Erzminen-Zielprofil: 2 Goldminen, 2 Eisenminen, 5 Kohleminen (= 9 Erzminen)
+    // Reihenfolge (Variante B): 1. Gold -> 1. Kohle -> 1. Eisen -> 2. Kohle -> 2. Gold -> 2. Eisen -> 3.-5. Kohle
     if(oreMines < effectiveOreCap && eco.getTotalMines() < MAX_TOTAL_MINES)
     {
-        // Reihenfolge erste 4 Minen: 1. Goldmine -> 1. Kohlemine -> (bei Eisenfund) 2. Kohlemine + 1. Eisenmine
         if(eco.goldMines < 1u && canPlaceMine(BuildingType::GoldMine))
             return BuildingType::GoldMine;
 
@@ -1538,31 +1641,18 @@ std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& e
 
         if(hasFoodForMines)
         {
-            const bool ironDiscovered =
-              (eco.ironMines >= 1u) || canPlaceMine(BuildingType::IronMine)
-              || hasDiscoveredResourceForMine(BuildingType::IronMine);
+            if(eco.ironMines < 1u && canPlaceMine(BuildingType::IronMine))
+                return BuildingType::IronMine;
 
-            if(ironDiscovered)
-            {
-                if(eco.coalMines < 2u && canPlaceMine(BuildingType::CoalMine))
-                    return BuildingType::CoalMine;
-                if(eco.ironMines < 1u && canPlaceMine(BuildingType::IronMine))
-                    return BuildingType::IronMine;
-            }
-
-            // Akuter Kohle-Engpassschutz vor weiterem Gold-/Eisenausbau
-            if(eco.coal < 6u && eco.coalMines < TARGET_COAL_MINES && canPlaceMine(BuildingType::CoalMine))
-                return BuildingType::CoalMine;
-
-            // Zuegige Skalierung auf Endstand: 2 Goldminen, 2 Eisenminen, 5 Kohleminen
             if(eco.coalMines < 2u && canPlaceMine(BuildingType::CoalMine))
                 return BuildingType::CoalMine;
+
             if(eco.goldMines < TARGET_GOLD_MINES && canPlaceMine(BuildingType::GoldMine))
                 return BuildingType::GoldMine;
-            if(eco.coalMines < 3u && canPlaceMine(BuildingType::CoalMine))
-                return BuildingType::CoalMine;
+
             if(eco.ironMines < TARGET_IRON_MINES && canPlaceMine(BuildingType::IronMine))
                 return BuildingType::IronMine;
+
             if(eco.coalMines < TARGET_COAL_MINES && canPlaceMine(BuildingType::CoalMine))
                 return BuildingType::CoalMine;
         }
@@ -1615,6 +1705,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     {
         maxParallelSites = 3u;
     }
+
+    // Fuer dringenden Ersatz einer kuerzlich abgerissenen Mine einen Zusatz-Slot freigeben
+    if(eco.boards >= 4u && selectUrgentMineReplacement(eco).has_value())
+        maxParallelSites = std::min(6u, std::max(maxParallelSites + 1u, 3u));
 
     if(eco.activeConstructionSites >= maxParallelSites)
         return;
@@ -1715,6 +1809,12 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         aii.SetBuildingSite(bestSpot, targetType);
         lastPlannedSitePos_ = bestSpot;
         lastPlannedSiteGF_ = currentGF_;
+        if(isMineBuildingType(targetType))
+        {
+            const size_t mineIdx = mineTypeToIndex(targetType);
+            if(mineIdx < pendingMineReplacements_.size() && pendingMineReplacements_[mineIdx] > 0u)
+                --pendingMineReplacements_[mineIdx];
+        }
         const MapPoint flagPos = gwb.getNeighbour(bestSpot, Direction::SouthEast);
         if(flagPos.isValid() && aii.isOwnTerritory(flagPos) && !aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
             aii.SetFlag(flagPos);
@@ -3438,6 +3538,36 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
     constexpr BuildingType mineTypes[] = {
       BuildingType::CoalMine, BuildingType::IronMine, BuildingType::GoldMine, BuildingType::GraniteMine};
 
+    // Bestehende Ersatz-Vormerkungen gegen aktuellen Ist-Stand (inkl. Baustellen) abgleichen
+    std::array<unsigned, 4> currentMineTotals = {0u, 0u, 0u, 0u};
+    for(const BuildingType mType : mineTypes)
+    {
+        const size_t idx = mineTypeToIndex(mType);
+        if(idx < currentMineTotals.size())
+            currentMineTotals[idx] = static_cast<unsigned>(aii.getBuildings(mType).size());
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+        const size_t idx = mineTypeToIndex(site->getBuildingType());
+        if(idx < currentMineTotals.size())
+            ++currentMineTotals[idx];
+    }
+    for(const BuildingType mType : mineTypes)
+    {
+        const size_t idx = mineTypeToIndex(mType);
+        if(idx >= pendingMineReplacements_.size() || pendingMineReplacements_[idx] == 0u)
+            continue;
+        // Frisch im selben/letzten NWF-Tick vorgemerkte Abrisse noch nicht gegen alte Engine-Listen kuerzen
+        if(currentGF >= pendingMineReplacementGF_[idx] && (currentGF - pendingMineReplacementGF_[idx]) < 5u)
+            continue;
+        const unsigned target = getTargetCountForMine(mType);
+        const unsigned deficit = (currentMineTotals[idx] < target) ? (target - currentMineTotals[idx]) : 0u;
+        if(pendingMineReplacements_[idx] > deficit)
+            pendingMineReplacements_[idx] = deficit;
+    }
+
     for(const BuildingType mType : mineTypes)
     {
         for(const nobUsual* mine : aii.getBuildings(mType))
@@ -3463,8 +3593,21 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
                 if(ticks >= 10u)
                 {
                     depletedMineSpots_.insert(key);
+                    knownOreSpots_.erase(key);
                     demolishWithStubFlag(mine, key);
                     activeTrackedKeys.erase(key);
+
+                    // Sofortigen Ersatz fuer diesen Minentyp vormerken und Bauplanung am naechsten NWF-Tick ausloesen
+                    const size_t idx = mineTypeToIndex(mType);
+                    if(idx < pendingMineReplacements_.size())
+                    {
+                        const unsigned target = getTargetCountForMine(mType);
+                        if(pendingMineReplacements_[idx] < target)
+                            ++pendingMineReplacements_[idx];
+                        pendingMineReplacementGF_[idx] = currentGF;
+                        if(nextPlanGF_ > currentGF + 1u)
+                            nextPlanGF_ = currentGF + 1u;
+                    }
                 }
             }
         }
@@ -3690,7 +3833,7 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         {
             const unsigned char myId = aii.getPlayerId();
             const uint8_t myOwner = static_cast<uint8_t>(myId + 1u);
-            bool coversUnexploredMine = false;
+            bool coversUsefulMineSpot = false;
             for(const MapPoint pt : gwb.getPointsInRadius(fPos, 6))
             {
                 if(!pt.isValid())
@@ -3700,15 +3843,22 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
                     continue;
                 if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
                     continue;
+                const unsigned ptKey = encode(pt);
                 if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
-                   && aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) && !getSignAt(gwb, pt)
-                   && depletedMineSpots_.find(encode(pt)) == depletedMineSpots_.end())
+                   && depletedMineSpots_.find(ptKey) == depletedMineSpots_.end())
                 {
-                    coversUnexploredMine = true;
-                    break;
+                    const bool isUnexplored = aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) && !getSignAt(gwb, pt);
+                    const bool hasKnownOre =
+                      (getSignAt(gwb, pt) != nullptr || knownOreSpots_.find(ptKey) != knownOreSpots_.end())
+                      && gwb.getNode(pt).resources.getAmount() > 0u;
+                    if(isUnexplored || hasKnownOre)
+                    {
+                        coversUsefulMineSpot = true;
+                        break;
+                    }
                 }
             }
-            if(coversUnexploredMine)
+            if(coversUsefulMineSpot)
                 continue;
         }
 
@@ -5414,9 +5564,7 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) cons
     // Echte bestellbare Gruenland-Felder im realen Bauern-Arbeitsradius (Radius 2, max. 17 Felder) zaehlen.
     // Verhindert zuverlaessig Bauernhoefe auf Sand/Wueste mit nur 1-3 bestellbaren Feldern.
     const unsigned farmableTiles = countFarmableTilesInRadius2(pos);
-    const unsigned minRequiredTiles =
-      (eco.farms == 0u) ? FARM_MIN_TILES_EMERGENCY
-                        : ((eco.farms < 4u || eco.foodTotal < 10u) ? FARM_MIN_TILES_FALLBACK : FARM_MIN_TILES_NORMAL);
+    const unsigned minRequiredTiles = (eco.farms == 0u) ? FARM_MIN_TILES_EMERGENCY : FARM_MIN_TILES_FALLBACK;
     if(farmableTiles < minRequiredTiles)
         return -1.0;
 
@@ -5637,8 +5785,9 @@ double SmartFairAI::evaluateMineSite(MapPoint pos, BuildingType mineType) const
     if(aii.getBuildingQuality(pos) != BuildingQuality::Mine)
         return -1.0;
 
-    // Harter Mindestabstand 2 (erlaubt mehrere Minen auf kompakten Gold-/Eisenadern), weicher Abzug bei 3-4
-    if(aii.isBuildingNearby(mineType, pos, 2))
+    // Harter Mindestabstand 1 (direktes Aneinanderkleben verhindern), deutlicher Abzug bei 2 und weicher Abzug bei 3-4:
+    // So werden weiter entfernte Schilder immer bevorzugt, aber kompakte Adern koennen sofort nachbesetzt werden
+    if(aii.isBuildingNearby(mineType, pos, 1))
         return -1.0;
 
     unsigned signAmount = 0u;
@@ -5646,7 +5795,9 @@ double SmartFairAI::evaluateMineSite(MapPoint pos, BuildingType mineType) const
         return -1.0;
 
     double score = 45.0 + static_cast<double>(signAmount) * 12.0;
-    if(aii.isBuildingNearby(mineType, pos, 3))
+    if(aii.isBuildingNearby(mineType, pos, 2))
+        score -= 26.0;
+    else if(aii.isBuildingNearby(mineType, pos, 3))
         score -= 12.0;
     else if(aii.isBuildingNearby(mineType, pos, 4))
         score -= 5.0;
@@ -7371,12 +7522,27 @@ double SmartFairAI::computeFootprintOpportunityPenalty(MapPoint pos, BuildingTyp
 bool SmartFairAI::hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const
 {
     outAmount = 0u;
-    if(!pos.isValid() || !getSignAt(gwb, pos))
+    if(!pos.isValid())
         return false;
+
+    const unsigned key = static_cast<unsigned>(pos.y) * gwb.getWidth() + pos.x;
+    const bool hasLiveSign = (getSignAt(gwb, pos) != nullptr);
+    if(!hasLiveSign)
+    {
+        if(depletedMineSpots_.find(key) != depletedMineSpots_.end())
+            return false;
+        const auto it = knownOreSpots_.find(key);
+        if(it == knownOreSpots_.end() || it->second != desiredMineType)
+            return false;
+    }
 
     const Resource res = gwb.getNode(pos).resources;
     if(res.getAmount() == 0u)
+    {
+        if(!hasLiveSign)
+            knownOreSpots_.erase(key);
         return false;
+    }
 
     bool matches = false;
     switch(desiredMineType)
@@ -7932,24 +8098,52 @@ void SmartFairAI::refreshMapCaches() const
                 ++accessibleGraniteCache_;
             }
 
-            if((owner == myOwner || owner == 0u) && isVisible && getSignAt(gwb, pt) != nullptr)
+            const unsigned ptKey = y * width + x;
+            const bool hasLiveSign = (getSignAt(gwb, pt) != nullptr);
+            if((owner == myOwner || owner == 0u) && isVisible)
             {
-                const Resource res = gwb.getNode(pt).resources;
-                if(res.getAmount() > 0u)
+                if(hasLiveSign)
                 {
-                    const ResourceType rType = res.getType();
-                    if(rType == ResourceType::Gold)
-                        visibleGoldSignCache_.push_back(pt);
-
-                    if(rType == ResourceType::Gold || rType == ResourceType::Coal || rType == ResourceType::Iron)
+                    const Resource res = gwb.getNode(pt).resources;
+                    if(res.getAmount() > 0u)
                     {
-                        const MapPoint se = gwb.getNeighbour(pt, Direction::SouthEast);
-                        const bool readyToMine =
-                          (owner == myOwner) && se.isValid() && aii.isOwnTerritory(se)
-                          && (!aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing)
-                              || aii.getBuildingQuality(pt) == BuildingQuality::Mine);
-                        if(!readyToMine && getLandDistanceFromOwnTerritory(pt) <= 28u)
-                            unclaimedOreSignCache_.push_back(pt);
+                        if(depletedMineSpots_.find(ptKey) == depletedMineSpots_.end())
+                        {
+                            if(const std::optional<BuildingType> mType = resourceTypeToMineBuilding(res.getType()))
+                                knownOreSpots_[ptKey] = *mType;
+                        }
+                    } else
+                    {
+                        knownOreSpots_.erase(ptKey);
+                    }
+                }
+
+                const bool hasKnownOre =
+                  hasLiveSign
+                  || (depletedMineSpots_.find(ptKey) == depletedMineSpots_.end()
+                      && knownOreSpots_.find(ptKey) != knownOreSpots_.end());
+                if(hasKnownOre)
+                {
+                    const Resource res = gwb.getNode(pt).resources;
+                    if(res.getAmount() > 0u)
+                    {
+                        const ResourceType rType = res.getType();
+                        if(rType == ResourceType::Gold)
+                            visibleGoldSignCache_.push_back(pt);
+
+                        if(rType == ResourceType::Gold || rType == ResourceType::Coal || rType == ResourceType::Iron)
+                        {
+                            const MapPoint se = gwb.getNeighbour(pt, Direction::SouthEast);
+                            const bool readyToMine =
+                              (owner == myOwner) && se.isValid() && aii.isOwnTerritory(se)
+                              && (!aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing)
+                                  || aii.getBuildingQuality(pt) == BuildingQuality::Mine);
+                            if(!readyToMine && getLandDistanceFromOwnTerritory(pt) <= 28u)
+                                unclaimedOreSignCache_.push_back(pt);
+                        }
+                    } else if(!hasLiveSign)
+                    {
+                        knownOreSpots_.erase(ptKey);
                     }
                 }
             }
