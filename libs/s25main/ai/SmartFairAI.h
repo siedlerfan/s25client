@@ -1,3 +1,7 @@
+
+SmartFairAI.h.txt
+
+100 %
 // Copyright (C) 2005 - 2026 Settlers Freaks (sf-team at siedler25.org)
 //
 // SPDX-License-Identifier: GPL-2.0-or-later
@@ -34,6 +38,7 @@ private:
     {
         Any,
         TrainingBackland,
+        TrainingBorderExpansion,
         TrainingFallback,
         BorderStronghold,
         MountainExpansion,
@@ -136,7 +141,7 @@ private:
     unsigned getAllowedOreMines(const EconomyState& eco) const;
     std::optional<BuildingType> selectUrgentMineReplacement(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
-                                                  unsigned maxOreMines = 9u) const;
+                                                  unsigned maxOreMines = 12u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
                                  MilitaryRole role = MilitaryRole::Any) const;
     void planNextBuilding(const EconomyState& eco);
@@ -146,6 +151,8 @@ private:
     bool hasMintOrSite() const;
     bool hasDedicatedTrainingFortressOrSite() const;
     bool isBacklandBeingClearedForFortress() const;
+    bool hasAnyCastleSpot() const;
+    bool shouldBuildBorderTrainingFortress(const EconomyState& eco) const;
     bool canUseFallbackTrainingFortress(const EconomyState& eco) const;
     bool shouldPauseForestersForGoldInfra() const;
 
@@ -157,6 +164,8 @@ private:
     unsigned getDesiredHunters(const EconomyState& eco) const;
     bool hasActiveStorehouseSite() const;
     bool needsForwardStorehouse() const;
+    unsigned getMaxParallelExpansionSites(const EconomyState& eco) const;
+    bool hasExpansionSiteNear(MapPoint target, unsigned radius) const;
     bool needsPeriodicExpansion(const EconomyState& eco) const;
     bool needsGoldMountainExpansion(const EconomyState& eco) const;
     bool needsMountainExpansion(const EconomyState& eco) const;
@@ -182,6 +191,7 @@ private:
     bool needsBorderFortress(const EconomyState& eco) const;
     bool needsBorderWatchtower(const EconomyState& eco) const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
+    bool isForwardEarlyWarningFortress(const nobMilitary* mil) const;
     bool canSafelyDemolishMilitary(const nobMilitary* mil) const;
 
     const nobMilitary* findMilitaryFortressAt(MapPoint pos) const;
@@ -234,6 +244,7 @@ private:
     double evaluateMountainExpansionBonus(MapPoint pos, const EconomyState& eco) const;
     double evaluateOffensiveExpansionBonus(MapPoint pos) const;
     double evaluateDirectionalExpansionBonus(MapPoint pos) const;
+    double evaluateOpenMeadowExpansionBonus(MapPoint pos) const;
 
     void applyMilitarySettingsIfNeeded(unsigned currentGF);
     void enforceGoldPolicy(unsigned currentGF);
@@ -252,6 +263,7 @@ private:
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     unsigned countFarmableTilesInRadius2(MapPoint pos) const;
     bool isFrontlineBuilding(MapPoint pos) const;
+    bool isApproachingEnemyZone(MapPoint pos) const;
     bool isNearCoreEconomy(MapPoint pos, unsigned radius) const;
     unsigned distanceToNearestStorehouse(MapPoint pos) const;
     unsigned distanceToNearestBuildingOrSite(MapPoint pos, BuildingType type,
@@ -303,6 +315,7 @@ private:
     unsigned trainingFortPinnedGF_ = 0u;
     unsigned trainingHeldGeneralLimit_ = 9u;
     unsigned trainingRotationHoldUntilGF_ = 0u;
+    unsigned goldInfraFirstNeededGF_ = 0u;
 
     bool armoriesPausedForCongestion_ = false;
     bool ironsmeltersPaused_ = false;
@@ -352,3 +365,4 @@ private:
     mutable unsigned lastLandBfsGF_ = 0u;
     mutable bool landBfsCacheValid_ = false;
 };
+"SmartFairAI.h.txt" wird angezeigt.
