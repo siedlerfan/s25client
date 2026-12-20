@@ -365,4 +365,3 @@ private:
     mutable unsigned lastLandBfsGF_ = 0u;
     mutable bool landBfsCacheValid_ = false;
 };
-"SmartFairAI.h.txt" wird angezeigt.
