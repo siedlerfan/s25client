@@ -166,6 +166,7 @@ private:
     bool needsGoldMountainExpansion(const EconomyState& eco) const;
     bool needsMountainExpansion(const EconomyState& eco) const;
     bool hasActiveGoldEconomy() const;
+    bool hasActiveTrainingPipeline() const;
     bool hasEnemyTargetInSoldierAttackRange() const;
     bool hasVisibleUnreachableEnemyHq() const;
     bool needsOffensiveExpansion(const EconomyState& eco) const;
@@ -305,6 +306,7 @@ private:
     std::unordered_set<unsigned> depletedMineSpots_;
     std::unordered_set<unsigned> pausedForesters_;
     std::unordered_set<unsigned> roadSplitAttempted_;
+    std::unordered_set<unsigned> knownOwnedMilitary_;
     std::array<unsigned, 4> pendingMineReplacements_ = {0u, 0u, 0u, 0u};
     std::array<unsigned, 4> pendingMineReplacementGF_ = {0u, 0u, 0u, 0u};
 

@@ -98,6 +98,7 @@ constexpr unsigned ARMORY_TRANSIT_RESUME_THRESHOLD = 3u;
 constexpr unsigned COIN_CMD_COOLDOWN_GF = 25u;
 constexpr unsigned TRAINING_PIN_GRACE_GF = 60u;
 constexpr unsigned TRAINING_ROTATION_HOLD_GF = 250u;
+constexpr unsigned FRONT_ROTATION_COOLDOWN_GF = 75u;
 constexpr unsigned MILITARY_SETTINGS_REAPPLY_GF = 600u;
 constexpr unsigned ATTACK_TARGET_COOLDOWN_GF = 250u;
 constexpr unsigned ATTACK_HQ_COOLDOWN_GF = 100u;
@@ -2478,6 +2479,20 @@ bool SmartFairAI::hasActiveGoldEconomy() const
     }
 
     return hasDiscoveredResourceForMine(BuildingType::GoldMine);
+}
+
+bool SmartFairAI::hasActiveTrainingPipeline() const
+{
+    const nobMilitary* trainingFort = findTrainingFortress();
+    if(!trainingFort || trainingFort->isNewBuilt() || trainingFort->isBeingCaptured())
+        return false;
+
+    const Inventory& inv = aii.getInventory();
+    if(inv.goods[GoodType::Coins] > 0u)
+        return true;
+
+    const bool hasFinishedMint = !aii.getBuildings(BuildingType::Mint).empty();
+    return hasFinishedMint && hasActiveGoldEconomy();
 }
 
 bool SmartFairAI::hasEnemyTargetInSoldierAttackRange() const
@@ -7128,10 +7143,15 @@ void SmartFairAI::enforceGoldPolicy(unsigned currentGF)
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
     const nobMilitary* trainingFort = findTrainingFortress();
+    const bool trainingPipelineActive = hasActiveTrainingPipeline();
+
+    std::unordered_set<unsigned> currentOwnedKeys;
 
     // Exklusive Goldsteuerung auf jedem NWF-Tick:
     // Nur die eine fest gepinnte Ausbildungsburg darf Gold erhalten; alle anderen Militaergebaeude
     // (inkl. Neubauten, Tuerme, Wachstuben und Front-Burgen) bekommen sofort die Goldsperre.
+    // Zusaetzlich werden frisch eroberte / neu besetzte Gebaeude bei aktiver Ausbildungs-Pipeline
+    // sofort fuer niedrige Raenge gesperrt, damit sie vor dem naechsten 50-GF-Tick keine Söldner abrufen.
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil)
@@ -7152,7 +7172,38 @@ void SmartFairAI::enforceGoldPolicy(unsigned currentGF)
         {
             coinCmdCooldown_.erase(key);
         }
+
+        if(mil->isNewBuilt())
+            continue;
+
+        if(mil->isBeingCaptured())
+        {
+            if(trainingPipelineActive && mil != trainingFort)
+            {
+                std::array<unsigned, 5> byRank = {0u, 0u, 0u, 0u, 0u};
+                for(const nofPassiveSoldier& soldier : mil->getTroops())
+                    ++byRank[std::min(4u, static_cast<unsigned>(soldier.getRank()))];
+                setBuildingTroopLimits(mil, {byRank[0], byRank[1], byRank[2], byRank[3], mil->getMaxTroopsCt()});
+            }
+            continue;
+        }
+
+        currentOwnedKeys.insert(key);
+        if(knownOwnedMilitary_.find(key) == knownOwnedMilitary_.end())
+        {
+            if(trainingPipelineActive && mil != trainingFort)
+            {
+                std::array<unsigned, 5> byRank = {0u, 0u, 0u, 0u, 0u};
+                for(const nofPassiveSoldier& soldier : mil->getTroops())
+                    ++byRank[std::min(4u, static_cast<unsigned>(soldier.getRank()))];
+                setBuildingTroopLimits(mil, {byRank[0], byRank[1], byRank[2], byRank[3], mil->getMaxTroopsCt()});
+            }
+            // Sofortige Truppen-Neuberechnung im selben NWF-Tick statt bis zu 50 GF Verzoegerung
+            nextMilitaryManageGF_ = std::min(nextMilitaryManageGF_, currentGF);
+        }
     }
+
+    knownOwnedMilitary_ = std::move(currentOwnedKeys);
 
     for(auto it = coinCmdCooldown_.begin(); it != coinCmdCooldown_.end();)
     {
@@ -7183,86 +7234,12 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
 
     const nobMilitary* trainingFort = findTrainingFortress();
     std::array<unsigned, 5> freeByRank = eco.hqByRank;
+    const bool trainingPipelineActive = hasActiveTrainingPipeline();
+    const bool producingRecruits =
+      (eco.armories > 0u && eco.breweries > 0u) || (eco.hqSwords > 0u && eco.hqShields > 0u && eco.beer > 0u);
 
     // ------------------------------------------------------------------------
-    // A) Ausbildungsburg: dauerhaft maximal voll halten & moeglichst viele
-    //    Generaele gleichzeitig gegen echte wartende Nicht-Generaele tauschen
-    // ------------------------------------------------------------------------
-    if(trainingFort && !trainingFort->isNewBuilt() && !trainingFort->isBeingCaptured())
-    {
-        const unsigned cap = trainingFort->getMaxTroopsCt();
-        unsigned currentNonGenerals = 0u;
-        unsigned currentGenerals = 0u;
-        for(const nofPassiveSoldier& soldier : trainingFort->getTroops())
-        {
-            if(static_cast<unsigned>(soldier.getRank()) >= 4u)
-                ++currentGenerals;
-            else
-                ++currentNonGenerals;
-        }
-        const unsigned currentTotal = currentNonGenerals + currentGenerals;
-        const unsigned realHqNonGenerals = eco.hqNonGenerals;
-        const unsigned trainEnemyLandDist = getLandDistanceToEnemyMilitary(trainingFort->getPos());
-        const unsigned minDefenseGenerals =
-          isFrontlineBuilding(trainingFort->getPos()) ? std::min((trainEnemyLandDist <= 18u) ? 6u : 4u, cap) : 0u;
-        const bool holdActive = (currentGF < trainingRotationHoldUntilGF_);
-
-        if(realHqNonGenerals > 0u)
-        {
-            // Alle Generaele freigeben, die direkt durch echte Nicht-Generaele in den Lagern ersetzt werden koennen
-            const unsigned byCapacityKeep =
-              (cap > currentNonGenerals + realHqNonGenerals) ? (cap - currentNonGenerals - realHqNonGenerals) : 0u;
-            unsigned keepGenerals = byCapacityKeep;
-
-            if(holdActive)
-            {
-                // Waehrend bereits Rekruten auf dem Weg sind, bestehendes Limit nicht voreilig anheben
-                // und fuer neu verfuegbare Lager-Rekruten zusaetzliche Generaele freigeben
-                const unsigned additionalVacateKeep =
-                  (currentGenerals > realHqNonGenerals) ? (currentGenerals - realHqNonGenerals) : 0u;
-                keepGenerals = std::min(trainingHeldGeneralLimit_, additionalVacateKeep);
-            }
-
-            keepGenerals = std::clamp(keepGenerals, minDefenseGenerals, cap);
-            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, keepGenerals});
-
-            if(keepGenerals < currentGenerals || holdActive)
-            {
-                trainingHeldGeneralLimit_ = keepGenerals;
-                trainingRotationHoldUntilGF_ = currentGF + TRAINING_ROTATION_HOLD_GF;
-            }
-
-            // Rekruten/Ausbildungssoldaten fuer die Ausbildungsburg reservieren, damit uebrige Gebaeude sie
-            // nicht doppelt verplanen
-            const unsigned openSlots = (cap > currentTotal) ? (cap - currentTotal) : 0u;
-            const unsigned vacated = (currentGenerals > keepGenerals) ? (currentGenerals - keepGenerals) : 0u;
-            unsigned reserveForTraining = std::min(realHqNonGenerals, openSlots + vacated);
-            for(unsigned r = 0u; r < 4u && reserveForTraining > 0u; ++r)
-            {
-                const unsigned used = std::min(freeByRank[r], reserveForTraining);
-                freeByRank[r] -= used;
-                reserveForTraining -= used;
-            }
-        } else if(holdActive && currentTotal < cap)
-        {
-            // Waehrend des Anmarsches der Rekruten das General-Limit halten, damit Generaele nicht sofort umkehren
-            const unsigned keepGenerals = std::clamp(trainingHeldGeneralLimit_, minDefenseGenerals, cap);
-            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, keepGenerals});
-        } else
-        {
-            // Keine wartenden Rekruten und Burg voll (oder Transitfenster abgelaufen) -> Maximalbesetzung sichern
-            trainingHeldGeneralLimit_ = cap;
-            trainingRotationHoldUntilGF_ = 0u;
-            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, cap});
-        }
-    }
-
-    // ------------------------------------------------------------------------
-    // B) Uebrige Militaergebaeude:
-    //    - Nicht benoetigte Militaergebaeude inkl. ueberholter/redundanter Burgen
-    //      kontrolliert abreissen (max. 1 pro Tick gegen Ketten-Gebietsverlust)
-    //    - Front voll besetzen, friedliches Hinterland konsequent auf 1 Soldaten drosseln,
-    //      um Soldaten & Generaele fuer die aktive Front und Angriffe zu sparen
+    // Hilfsfunktionen & Abriss ueberfluessiger Militaergebaeude (max. 1/Tick)
     // ------------------------------------------------------------------------
     auto hasFinishedOtherFortressNear = [&](const nobMilitary* self, unsigned radius, bool requireFront) -> bool {
         if(!self)
@@ -7398,11 +7375,17 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     {
         const nobMilitary* mil;
         bool frontline;
+        bool earlyWarning;
         unsigned cap;
         unsigned targetCount;
+        std::array<unsigned, 5> byRank;
+        unsigned totalTroops;
     };
 
     std::vector<ManagedMilitary> others;
+    unsigned frontGeneralDeficit = 0u;
+    unsigned frontNonGeneralsCount = 0u;
+
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil || mil == trainingFort || mil == bestToDemolish || mil->isNewBuilt() || mil->isBeingCaptured())
@@ -7411,6 +7394,7 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         const MapPoint pos = mil->getPos();
         const BuildingType bt = mil->getBuildingType();
         const bool frontline = isFrontlineBuilding(pos);
+        const bool earlyWarning = !frontline && bt == BuildingType::Fortress && isForwardEarlyWarningFortress(mil);
         const unsigned frontDist = distanceToNearestOwnFrontline(pos);
         const unsigned cap = mil->getMaxTroopsCt();
         unsigned targetCount = 1u;
@@ -7428,7 +7412,7 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
                 targetCount = cap;
         } else if(bt == BuildingType::Fortress)
         {
-            if(isForwardEarlyWarningFortress(mil))
+            if(earlyWarning)
             {
                 // Fruehwarn-Grenzburg: gestaffelte Bereitschafts-Besatzung (4-5 Soldaten),
                 // schaltet automatisch auf volle 9 Soldaten hoch, sobald Feind auf Frontdistanz heranrueckt
@@ -7450,29 +7434,6 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             targetCount = (activeFront && frontDist <= 10u) ? std::min(cap, 2u) : 1u;
         }
 
-        others.push_back({mil, frontline, cap, targetCount});
-    }
-
-    std::stable_sort(others.begin(), others.end(), [](const ManagedMilitary& a, const ManagedMilitary& b) {
-        if(a.frontline != b.frontline)
-            return a.frontline > b.frontline;
-        if(a.targetCount != b.targetCount)
-            return a.targetCount > b.targetCount;
-        return a.cap > b.cap;
-    });
-
-    unsigned swapsThisTick = 0u;
-    constexpr unsigned maxSwapsPerTick = 4u;
-
-    for(const ManagedMilitary& entry : others)
-    {
-        const nobMilitary* mil = entry.mil;
-        const MapPoint pos = mil->getPos();
-        const unsigned key = encode(pos);
-        const bool frontline = entry.frontline;
-        const unsigned targetCount = entry.targetCount;
-        const unsigned maxAllowedPerRank = targetCount;
-
         std::array<unsigned, 5> byRank = {0u, 0u, 0u, 0u, 0u};
         unsigned totalTroops = 0u;
         for(const nofPassiveSoldier& soldier : mil->getTroops())
@@ -7482,10 +7443,254 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             ++totalTroops;
         }
 
+        if(frontline || earlyWarning)
+        {
+            if(targetCount > byRank[4])
+                frontGeneralDeficit += (targetCount - byRank[4]);
+            frontNonGeneralsCount += (totalTroops - byRank[4]);
+        }
+
+        others.push_back({mil, frontline, earlyWarning, cap, targetCount, byRank, totalTroops});
+    }
+
+    // ------------------------------------------------------------------------
+    // A) Ausbildungsburg: fertige Generaele aktiv an die Front pushen und
+    //    dauerhaft Trainingsplaetze fuer nachrueckende Söldner/Gefreite offenhalten
+    // ------------------------------------------------------------------------
+    unsigned outgoingTrainingGenerals = 0u;
+    unsigned trainingOpenSlots = 0u;
+
+    if(trainingFort && !trainingFort->isNewBuilt() && !trainingFort->isBeingCaptured())
+    {
+        const unsigned cap = trainingFort->getMaxTroopsCt();
+        unsigned currentNonGenerals = 0u;
+        unsigned currentGenerals = 0u;
+        for(const nofPassiveSoldier& soldier : trainingFort->getTroops())
+        {
+            if(static_cast<unsigned>(soldier.getRank()) >= 4u)
+                ++currentGenerals;
+            else
+                ++currentNonGenerals;
+        }
+        const unsigned currentTotal = currentNonGenerals + currentGenerals;
+        const unsigned realHqNonGenerals = eco.hqNonGenerals;
+        const bool trainingFortOnFront = isFrontlineBuilding(trainingFort->getPos());
+        const unsigned trainEnemyLandDist = getLandDistanceToEnemyMilitary(trainingFort->getPos());
+        const unsigned minDefenseGenerals =
+          trainingFortOnFront ? std::min((trainEnemyLandDist <= 18u) ? 6u : 4u, cap) : 0u;
+        const bool holdActive = (currentGF < trainingRotationHoldUntilGF_);
+
+        const bool pushBacklandGenerals =
+          !trainingFortOnFront
+          && (frontGeneralDeficit > 0u || realHqNonGenerals > 0u
+              || (trainingPipelineActive && (producingRecruits || frontNonGeneralsCount > 0u)));
+
+        if(pushBacklandGenerals)
+        {
+            // Sichere Hinterland-Ausbildungsburg: fertige Generaele sofort an HQ/Front abgeben
+            // (Engine behaelt bei troops.size() == 1 stets mind. 1 Soldaten drin) und alle
+            // freien Plaetze dauerhaft fuer Söldner/Gefreite offenhalten
+            trainingHeldGeneralLimit_ = 0u;
+            trainingRotationHoldUntilGF_ = 0u;
+            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, 0u});
+
+            const unsigned maxCanLeave = (currentTotal > 1u) ? (currentTotal - 1u) : 0u;
+            outgoingTrainingGenerals = std::min(currentGenerals, maxCanLeave);
+            trainingOpenSlots = (cap > currentNonGenerals) ? (cap - currentNonGenerals) : 0u;
+
+            unsigned reserveForTraining = std::min(realHqNonGenerals, trainingOpenSlots);
+            for(unsigned r = 0u; r < 4u && reserveForTraining > 0u; ++r)
+            {
+                const unsigned used = std::min(freeByRank[r], reserveForTraining);
+                freeByRank[r] -= used;
+                reserveForTraining -= used;
+            }
+        } else if(realHqNonGenerals > 0u
+                  || (trainingFortOnFront && frontGeneralDeficit > 0u && currentGenerals > minDefenseGenerals))
+        {
+            const unsigned byCapacityKeep =
+              (cap > currentNonGenerals + realHqNonGenerals) ? (cap - currentNonGenerals - realHqNonGenerals) : 0u;
+            unsigned keepGenerals = byCapacityKeep;
+            if(trainingFortOnFront && frontGeneralDeficit > 0u)
+            {
+                const unsigned afterFrontPush =
+                  (currentGenerals > frontGeneralDeficit) ? (currentGenerals - frontGeneralDeficit) : 0u;
+                keepGenerals = std::min(keepGenerals, afterFrontPush);
+            }
+
+            if(holdActive && realHqNonGenerals > 0u)
+            {
+                const unsigned additionalVacateKeep =
+                  (currentGenerals > realHqNonGenerals) ? (currentGenerals - realHqNonGenerals) : 0u;
+                keepGenerals = std::min(trainingHeldGeneralLimit_, additionalVacateKeep);
+            }
+
+            keepGenerals = std::clamp(keepGenerals, minDefenseGenerals, cap);
+            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, keepGenerals});
+
+            if(keepGenerals < currentGenerals || holdActive)
+            {
+                trainingHeldGeneralLimit_ = keepGenerals;
+                trainingRotationHoldUntilGF_ = currentGF + TRAINING_ROTATION_HOLD_GF;
+            }
+
+            const unsigned maxCanLeave = (currentTotal > 1u) ? (currentTotal - 1u) : 0u;
+            const unsigned vacated = (currentGenerals > keepGenerals) ? (currentGenerals - keepGenerals) : 0u;
+            outgoingTrainingGenerals = std::min(vacated, maxCanLeave);
+            const unsigned maxTrainingSlots = (cap > keepGenerals) ? (cap - keepGenerals) : 0u;
+            trainingOpenSlots = (maxTrainingSlots > currentNonGenerals) ? (maxTrainingSlots - currentNonGenerals) : 0u;
+
+            unsigned reserveForTraining = std::min(realHqNonGenerals, trainingOpenSlots);
+            for(unsigned r = 0u; r < 4u && reserveForTraining > 0u; ++r)
+            {
+                const unsigned used = std::min(freeByRank[r], reserveForTraining);
+                freeByRank[r] -= used;
+                reserveForTraining -= used;
+            }
+        } else if(holdActive && currentTotal < cap)
+        {
+            // Waehrend des Anmarsches der Rekruten das General-Limit halten, damit Generaele nicht sofort umkehren
+            const unsigned keepGenerals = std::clamp(trainingHeldGeneralLimit_, minDefenseGenerals, cap);
+            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, keepGenerals});
+            const unsigned maxTrainingSlots = (cap > keepGenerals) ? (cap - keepGenerals) : 0u;
+            trainingOpenSlots = (maxTrainingSlots > currentNonGenerals) ? (maxTrainingSlots - currentNonGenerals) : 0u;
+        } else
+        {
+            // Keine wartenden Rekruten, kein Frontbedarf und keine aktive Pipeline -> Maximalbesetzung sichern
+            trainingHeldGeneralLimit_ = cap;
+            trainingRotationHoldUntilGF_ = 0u;
+            setBuildingTroopLimits(trainingFort, {cap, cap, cap, cap, cap});
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // B) Uebrige Militaergebaeude:
+    //    - Akute Front & Fruehwarn-Burgen erhalten vorrangig Generaele
+    //    - Bei aktiver Ausbildungs-Pipeline bleiben Front-Slots fuer Generaele
+    //      reserviert (Söldner gehen in die Ausbildungsburg statt an die Front)
+    //    - Hinterland-Gebaeude ziehen keine Generaele von der Front ab
+    // ------------------------------------------------------------------------
+    std::stable_sort(others.begin(), others.end(), [](const ManagedMilitary& a, const ManagedMilitary& b) {
+        if(a.frontline != b.frontline)
+            return a.frontline > b.frontline;
+        if(a.earlyWarning != b.earlyWarning)
+            return a.earlyWarning > b.earlyWarning;
+        if(a.targetCount != b.targetCount)
+            return a.targetCount > b.targetCount;
+        return a.cap > b.cap;
+    });
+
+    unsigned swapsThisTick = 0u;
+    constexpr unsigned maxSwapsPerTick = 6u;
+    unsigned remainingOutgoingGenerals = outgoingTrainingGenerals;
+
+    for(const ManagedMilitary& entry : others)
+    {
+        const nobMilitary* mil = entry.mil;
+        const MapPoint pos = mil->getPos();
+        const unsigned key = encode(pos);
+        const BuildingType bt = mil->getBuildingType();
+        const bool frontline = entry.frontline;
+        const bool earlyWarning = entry.earlyWarning;
+        const unsigned targetCount = entry.targetCount;
+        const unsigned maxAllowedPerRank = targetCount;
+        const std::array<unsigned, 5>& byRank = entry.byRank;
+        const unsigned totalTroops = entry.totalTroops;
+        const unsigned emergencyMin =
+          (bt == BuildingType::Fortress) ? std::min(targetCount, 3u) : std::min(targetCount, 2u);
+
+        unsigned weakestPresent = 4u;
+        for(unsigned r = 0u; r < 5u; ++r)
+        {
+            if(byRank[r] > 0u)
+            {
+                weakestPresent = r;
+                break;
+            }
+        }
+
+        const auto cdIt = frontRotationCooldown_.find(key);
+        const bool offCooldown =
+          (cdIt == frontRotationCooldown_.end() || (currentGF - cdIt->second) >= FRONT_ROTATION_COOLDOWN_GF);
+
         if(totalTroops < targetCount)
         {
-            // Unterbesetzt: niedrigere Raenge nur dann aussperren, wenn genuegend ECHTE freie Soldaten
-            // hoeherer Raenge in den Lagern bereitstehen; sonst sofort alle Raenge zulassen
+            if(trainingPipelineActive)
+            {
+                if(!frontline && !earlyWarning)
+                {
+                    // Friedliches Hinterland: niemals Söldner wegschnappen und Generaele nur bei Ueberschuss nehmen
+                    std::array<unsigned, 5> limits = byRank;
+                    if(freeByRank[4] > 0u)
+                    {
+                        const unsigned take = std::min(freeByRank[4], targetCount - totalTroops);
+                        freeByRank[4] -= take;
+                        limits[4] = maxAllowedPerRank;
+                    }
+                    setBuildingTroopLimits(mil, limits);
+                    continue;
+                }
+
+                // Akute Front / Fruehwarn-Burg: freie & aus der Ausbildungsburg anrueckende Generaele priorisieren
+                unsigned remainingNeed = targetCount - totalTroops;
+                const unsigned takeFreeGen = std::min(freeByRank[4], remainingNeed);
+                freeByRank[4] -= takeFreeGen;
+                remainingNeed -= takeFreeGen;
+
+                const unsigned takeOutgoingGen = std::min(remainingOutgoingGenerals, remainingNeed);
+                remainingOutgoingGenerals -= takeOutgoingGen;
+                remainingNeed -= takeOutgoingGen;
+                const unsigned generalsIncoming = takeFreeGen + takeOutgoingGen;
+
+                std::array<unsigned, 5> limits = {byRank[0], byRank[1], byRank[2], byRank[3], maxAllowedPerRank};
+
+                if(frontline && (totalTroops + generalsIncoming) < emergencyMin)
+                {
+                    // Nur fuer akute Notfall-Grundbesetzung (unter 2-3 Soldaten ohne verfuegbare Generaele)
+                    // begrenzt niedrigere Raenge zulassen, niemals alle 9 Slots fuer Gefreite oeffnen
+                    const unsigned emergencyNeed = emergencyMin - (totalTroops + generalsIncoming);
+                    unsigned remEmergency = emergencyNeed;
+                    unsigned minRankToAllow = 3u;
+                    for(int r = 3; r >= 0; --r)
+                    {
+                        const unsigned ur = static_cast<unsigned>(r);
+                        minRankToAllow = ur;
+                        const unsigned take = std::min(freeByRank[ur], remEmergency);
+                        freeByRank[ur] -= take;
+                        remEmergency -= take;
+                        if(remEmergency == 0u)
+                            break;
+                    }
+                    if(remEmergency > 0u)
+                        minRankToAllow = 0u;
+                    for(unsigned r = minRankToAllow; r < 4u; ++r)
+                        limits[r] = std::min(maxAllowedPerRank, byRank[r] + emergencyNeed);
+                } else if(frontline && totalTroops >= emergencyMin && weakestPresent < 4u
+                          && swapsThisTick < maxSwapsPerTick && offCooldown)
+                {
+                    // Auch bei halbvollen Frontgebaeuden sitzende Söldner/Gefreite aktiv in die Ausbildung schicken,
+                    // sobald echte Generaele nachruecken oder genug Generaele zur Grundsicherung drinstehen
+                    const unsigned safeSurplus = (totalTroops > emergencyMin) ? (totalTroops - emergencyMin) : 0u;
+                    const unsigned maxEject =
+                      (takeFreeGen > 0u) ? std::min(3u, (totalTroops > 1u ? totalTroops - 1u : 0u))
+                                         : ((byRank[4] >= emergencyMin) ? std::min(3u, safeSurplus) : 0u);
+                    const unsigned capacityForEject =
+                      (takeFreeGen > 0u) ? std::max(takeFreeGen, trainingOpenSlots) : trainingOpenSlots;
+                    const unsigned swapCount = std::min({byRank[weakestPresent], maxEject, capacityForEject});
+                    if(swapCount > 0u)
+                    {
+                        limits[weakestPresent] = byRank[weakestPresent] - swapCount;
+                        trainingOpenSlots = (trainingOpenSlots > swapCount) ? (trainingOpenSlots - swapCount) : 0u;
+                        frontRotationCooldown_[key] = currentGF;
+                        ++swapsThisTick;
+                    }
+                }
+
+                setBuildingTroopLimits(mil, limits);
+                continue;
+            }
+
+            // Ohne aktive Gold-Ausbildung: niedrigere Raenge nur sperren, wenn genuegend staerkere Reserven warten
             unsigned remainingNeed = targetCount - totalTroops;
             unsigned minRankToAllow = 4u;
             for(int r = 4; r >= 0; --r)
@@ -7511,91 +7716,116 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
 
         if(totalTroops > targetCount)
         {
-            // Tiefes Hinterland-Gebaeude auf Zielstaerke mit moeglichst starken Soldaten reduzieren
-            unsigned topPresent = 0u;
-            for(int r = 4; r >= 0; --r)
+            if(!frontline && !earlyWarning && (frontGeneralDeficit > 0u || trainingPipelineActive))
             {
-                if(byRank[static_cast<unsigned>(r)] > 0u)
+                // Hinterland drosseln ohne Generaele aus dem HQ abzuziehen; bei Frontbedarf Generaele bevorzugt abgeben
+                std::array<unsigned, 5> limits = {0u, 0u, 0u, 0u, 0u};
+                unsigned remKeep = targetCount;
+                const int startRank =
+                  (frontGeneralDeficit > 0u && byRank[4] > 0u && (totalTroops - byRank[4]) >= targetCount) ? 3 : 4;
+                for(int r = startRank; r >= 0 && remKeep > 0u; --r)
                 {
-                    topPresent = static_cast<unsigned>(r);
-                    break;
+                    const unsigned ur = static_cast<unsigned>(r);
+                    const unsigned keep = std::min(byRank[ur], remKeep);
+                    limits[ur] = keep;
+                    remKeep -= keep;
                 }
+                setBuildingTroopLimits(mil, limits);
+                continue;
             }
 
-            unsigned bestStrongerFree = 5u;
-            for(int r = 4; r > static_cast<int>(topPresent); --r)
-            {
-                if(freeByRank[static_cast<unsigned>(r)] > 0u)
-                {
-                    bestStrongerFree = static_cast<unsigned>(r);
-                    break;
-                }
-            }
-
+            // Auf Zielstaerke mit moeglichst starken anwesenden Soldaten reduzieren
             std::array<unsigned, 5> limits = {0u, 0u, 0u, 0u, 0u};
-            if(bestStrongerFree < 5u)
+            unsigned remKeep = targetCount;
+            for(int r = 4; r >= 0 && remKeep > 0u; --r)
             {
-                --freeByRank[bestStrongerFree];
-                for(unsigned r = topPresent + 1u; r < 5u; ++r)
-                    limits[r] = targetCount;
-            } else
-            {
-                for(unsigned r = topPresent; r < 5u; ++r)
-                    limits[r] = targetCount;
+                const unsigned ur = static_cast<unsigned>(r);
+                const unsigned keep = std::min(byRank[ur], remKeep);
+                limits[ur] = keep;
+                remKeep -= keep;
             }
-
+            if((frontline || earlyWarning) && byRank[4] < targetCount && freeByRank[4] > 0u)
+            {
+                --freeByRank[4];
+                limits[4] = targetCount;
+            }
             setBuildingTroopLimits(mil, limits);
             continue;
         }
 
-        // Zielstaerke erreicht -> schwaechere Soldaten kontrolliert gegen echte freie staerkere Soldaten tauschen
-        unsigned weakestPresent = 4u;
-        for(unsigned r = 0u; r < 5u; ++r)
+        // Zielstaerke erreicht -> kontrollierte Rotation (Generaele an die Front, Söldner in die Ausbildungsburg)
+        if(!frontline && !earlyWarning && (frontGeneralDeficit > 0u || trainingPipelineActive))
         {
-            if(byRank[r] > 0u)
+            // Friedliches Hinterland zieht bei Frontbedarf / aktiver Ausbildung keine Generaele ab
+            setBuildingTroopLimits(mil, byRank);
+            continue;
+        }
+
+        if(trainingPipelineActive && (frontline || earlyWarning))
+        {
+            std::array<unsigned, 5> limits = {byRank[0], byRank[1], byRank[2], byRank[3], maxAllowedPerRank};
+
+            if(weakestPresent < 4u && swapsThisTick < maxSwapsPerTick && offCooldown)
             {
-                weakestPresent = r;
-                break;
+                if(freeByRank[4] > 0u)
+                {
+                    const unsigned maxStep = std::min(3u, (totalTroops > 1u ? totalTroops - 1u : 1u));
+                    const unsigned swapCount = std::min({freeByRank[4], byRank[weakestPresent], maxStep});
+                    freeByRank[4] -= swapCount;
+                    limits[weakestPresent] = byRank[weakestPresent] - swapCount;
+                    frontRotationCooldown_[key] = currentGF;
+                    ++swapsThisTick;
+                } else if(frontline && byRank[4] >= emergencyMin && totalTroops > emergencyMin
+                          && trainingOpenSlots > 0u)
+                {
+                    const unsigned safeSurplus = totalTroops - emergencyMin;
+                    const unsigned swapCount = std::min({byRank[weakestPresent], safeSurplus, trainingOpenSlots, 3u});
+                    if(swapCount > 0u)
+                    {
+                        limits[weakestPresent] = byRank[weakestPresent] - swapCount;
+                        trainingOpenSlots -= swapCount;
+                        frontRotationCooldown_[key] = currentGF;
+                        ++swapsThisTick;
+                    }
+                }
             }
+
+            // Niedrige Raenge bleiben gesperrt: marschieren Generaele zum Angriff aus, ruecken nur Generaele nach
+            setBuildingTroopLimits(mil, limits);
+            continue;
         }
 
         unsigned strongerAvailable = 0u;
         for(unsigned r = weakestPresent + 1u; r < 5u; ++r)
             strongerAvailable += freeByRank[r];
 
-        if(weakestPresent < 4u && strongerAvailable > 0u && swapsThisTick < maxSwapsPerTick)
+        if(weakestPresent < 4u && strongerAvailable > 0u && swapsThisTick < maxSwapsPerTick && offCooldown)
         {
-            const auto cdIt = frontRotationCooldown_.find(key);
-            const bool offCooldown = (cdIt == frontRotationCooldown_.end() || (currentGF - cdIt->second) >= 150u);
+            const unsigned maxStep =
+              (frontline || targetCount >= 6u) ? std::min(3u, (totalTroops > 1u ? totalTroops - 1u : 1u)) : 1u;
+            const unsigned swapCount = std::min(strongerAvailable, std::min(byRank[weakestPresent], maxStep));
 
-            if(offCooldown)
+            unsigned toConsume = swapCount;
+            for(int r = 4; r > static_cast<int>(weakestPresent) && toConsume > 0u; --r)
             {
-                const unsigned maxStep =
-                  (frontline || targetCount >= 6u) ? std::min(2u, (totalTroops > 1u ? totalTroops - 1u : 1u)) : 1u;
-                const unsigned swapCount = std::min(strongerAvailable, std::min(byRank[weakestPresent], maxStep));
-
-                unsigned toConsume = swapCount;
-                for(int r = 4; r > static_cast<int>(weakestPresent) && toConsume > 0u; --r)
-                {
-                    const unsigned ur = static_cast<unsigned>(r);
-                    const unsigned used = std::min(freeByRank[ur], toConsume);
-                    freeByRank[ur] -= used;
-                    toConsume -= used;
-                }
-
-                std::array<unsigned, 5> limits = {0u, 0u, 0u, 0u, 0u};
-                limits[weakestPresent] = byRank[weakestPresent] - swapCount;
-                for(unsigned r = weakestPresent + 1u; r < 5u; ++r)
-                    limits[r] = maxAllowedPerRank;
-
-                setBuildingTroopLimits(mil, limits);
-                frontRotationCooldown_[key] = currentGF;
-                ++swapsThisTick;
-                continue;
+                const unsigned ur = static_cast<unsigned>(r);
+                const unsigned used = std::min(freeByRank[ur], toConsume);
+                freeByRank[ur] -= used;
+                toConsume -= used;
             }
+
+            std::array<unsigned, 5> limits = {0u, 0u, 0u, 0u, 0u};
+            limits[weakestPresent] = byRank[weakestPresent] - swapCount;
+            for(unsigned r = weakestPresent + 1u; r < 5u; ++r)
+                limits[r] = maxAllowedPerRank;
+
+            setBuildingTroopLimits(mil, limits);
+            frontRotationCooldown_[key] = currentGF;
+            ++swapsThisTick;
+            continue;
         }
 
-        // Kein Tausch noetig: niedrige Raenge nur sperren, wenn ausreichend echte starke Reserven im Lager liegen
+        // Kein Tausch noetig (ohne aktive Gold-Ausbildung): niedrige Raenge nur bei genuegend starker Reserve sperren
         const unsigned reserveThreshold = std::max(2u, targetCount / 2u);
         unsigned fallbackMinRank = 0u;
         for(int r = static_cast<int>(weakestPresent); r >= 0; --r)
@@ -7621,7 +7851,7 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
 
     for(auto it = frontRotationCooldown_.begin(); it != frontRotationCooldown_.end();)
     {
-        if(currentGF >= it->second && (currentGF - it->second) >= 200u)
+        if(currentGF >= it->second && (currentGF - it->second) >= (FRONT_ROTATION_COOLDOWN_GF * 2u))
             it = frontRotationCooldown_.erase(it);
         else
             ++it;
