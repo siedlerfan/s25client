@@ -179,8 +179,11 @@ private:
     unsigned countBacklandFortresses() const;
     unsigned countFrontFortresses(bool includeBeingCaptured = false) const;
     bool hasActiveFrontFortressSite() const;
+    unsigned countOwnWatchtowers(bool includeBeingCaptured = false) const;
+    bool hasActiveWatchtowerSite() const;
     unsigned getMaxFrontFortresses(const EconomyState& eco) const;
     unsigned countOwnFrontFortressesNear(MapPoint center, unsigned radius, bool includeBeingCaptured = false) const;
+    unsigned countOwnStrongholdsNear(MapPoint center, unsigned radius, bool includeBeingCaptured = false) const;
     bool hasTroopReserveForNewStronghold(const EconomyState& eco, BuildingType type) const;
     bool hasValidBacklandFortressSite(const EconomyState& eco) const;
     bool hasUrgentUnfortifiedFrontline(const EconomyState& eco) const;

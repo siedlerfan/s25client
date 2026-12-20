@@ -51,8 +51,10 @@ constexpr unsigned FARM_MIN_TILES_FALLBACK = 5u;
 constexpr unsigned FARM_MIN_TILES_EMERGENCY = 4u;
 constexpr unsigned MAX_STOREHOUSES = 6u;
 constexpr unsigned MAX_FRONT_FORTRESSES = 4u;
+constexpr unsigned MAX_BORDER_WATCHTOWERS = 2u;
 constexpr unsigned BORDER_FORTRESS_COOLDOWN_GF = 220u;
 constexpr unsigned BORDER_FORTRESS_COVER_RADIUS = 18u;
+constexpr unsigned BORDER_WATCHTOWER_COVER_RADIUS = 15u;
 constexpr unsigned STOREHOUSE_MIN_SPACING = 18u;
 constexpr unsigned STOREHOUSE_IDEAL_SPACING = 22u;
 constexpr unsigned STOREHOUSE_TRIGGER_DIST = 20u;
@@ -250,11 +252,12 @@ unsigned getHardMinMilitarySpacing(BuildingType newType, BuildingType existingTy
 {
     if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
         return frontline ? 10u : 12u;
-    if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
-       || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress))
-        return frontline ? 7u : 8u;
+    if(newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
+        return frontline ? 10u : 13u;
+    if(newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
+        return frontline ? 8u : 10u;
     if(newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower)
-        return frontline ? 6u : 7u;
+        return frontline ? 10u : 12u;
     if(frontline && (newType == BuildingType::Fortress || existingType == BuildingType::Fortress))
         return 3u;
     return 3u;
@@ -268,10 +271,9 @@ unsigned getIdealMilitarySpacing(BuildingType newType, BuildingType existingType
         if(newType == BuildingType::Fortress && existingType == BuildingType::Fortress)
             return 14u;
         if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
-           || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress))
-            return 10u;
-        if(newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower)
-            return 8u;
+           || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
+           || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
+            return 12u;
         if(newType == BuildingType::Fortress || existingType == BuildingType::Fortress
            || newType == BuildingType::Watchtower || existingType == BuildingType::Watchtower)
             return 5u;
@@ -283,7 +285,7 @@ unsigned getIdealMilitarySpacing(BuildingType newType, BuildingType existingType
     if((newType == BuildingType::Fortress && existingType == BuildingType::Watchtower)
        || (newType == BuildingType::Watchtower && existingType == BuildingType::Fortress)
        || (newType == BuildingType::Watchtower && existingType == BuildingType::Watchtower))
-        return 10u;
+        return 14u;
     return 6u;
 }
 
@@ -1178,7 +1180,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     };
 
     const auto selectOffensivePushBuilding = [&]() -> std::optional<BuildRequest> {
-        // 2B: Bei Feindvorstoss mit stabiler Wirtschaft direkt eine Burg oder Wachturm statt kleiner Baracke setzen
+        // 2B: Bei Feindvorstoss mit stabiler Wirtschaft direkt eine Burg oder sonst guenstige Wachstube/Baracke setzen
+        //     (keine teuren Wegwerf-Wachtuerme fuer laufende Vorstoss-Expansion)
         if(eco.stones >= 7u && eco.boards >= 5u && !hasActiveFrontFortressSite()
            && countFrontFortresses(true) < getMaxFrontFortresses(eco)
            && hasTroopReserveForNewStronghold(eco, BuildingType::Fortress)
@@ -1186,8 +1189,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         {
             return BuildRequest{BuildingType::Fortress, MilitaryRole::OffensiveExpansion};
         }
-        if(eco.stones >= 6u && eco.boards >= 4u && canPlace(BuildingType::Watchtower, MilitaryRole::OffensiveExpansion))
-            return BuildRequest{BuildingType::Watchtower, MilitaryRole::OffensiveExpansion};
         if(eco.stones >= 4u && eco.boards >= 4u && canPlace(BuildingType::Guardhouse, MilitaryRole::OffensiveExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::OffensiveExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::OffensiveExpansion))
@@ -1231,11 +1232,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(hasActiveReachableFront() && eco.stones >= 7u && eco.boards >= 5u
-           && canPlace(BuildingType::Watchtower, MilitaryRole::MountainExpansion))
-        {
-            return BuildRequest{BuildingType::Watchtower, MilitaryRole::MountainExpansion};
-        }
         if(eco.stones >= 3u && eco.boards >= 3u && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
@@ -1279,8 +1275,9 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     // Akute Front- und Fruehwarn-Sicherung (2A/2B/2C): ungeschuetzte Front-/Annaeherungsabschnitte frueh mit Burg sichern
     const bool canProduceBoards = (eco.boards >= 4u) || (eco.woodcutters >= 1u && eco.sawmills >= 1u);
     const bool canProduceStones = (eco.stones >= 7u) || (eco.quarries >= 1u || eco.graniteMines >= 1u);
+    const bool wantsBorderFortress = needsBorderFortress(eco);
     const bool canBuildBorderFortress =
-      needsBorderFortress(eco) && hasValidBorderStrongholdSite(BuildingType::Fortress, eco);
+      wantsBorderFortress && hasValidBorderStrongholdSite(BuildingType::Fortress, eco);
     const bool awaitingFirstBorderFortress =
       (countFrontFortresses(true) == 0u) && canBuildBorderFortress && canProduceBoards && canProduceStones
       && (eco.stones < 7u || eco.boards < 4u);
@@ -1308,7 +1305,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Fortress, MilitaryRole::TrainingBackland};
     }
 
-    // Grenz-Burgen bei Feindsichtung (inkl. Fruehwarn-Zone 2A) zuegig ausbauen (Wachturm nur ohne Burg-Bauplatz)
+    // Grenz-Burgen bei Feindsichtung (inkl. Fruehwarn-Zone 2A) zuegig ausbauen;
+    // Wachturm ausschliesslich als Notfall-Fallback, wenn eine Grenz-Burg gebraucht wird, aber kein Castle-Bauplatz existiert
     if(canBuildBorderFortress)
     {
         if(eco.boards >= 4u && eco.stones >= 7u)
@@ -1316,8 +1314,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(countFrontFortresses(true) == 0u && eco.boards >= 3u && eco.stones >= 4u && canProduceBoards && canProduceStones)
             return std::nullopt;
     }
-    if(!canBuildBorderFortress && eco.boards >= 4u && eco.stones >= 6u && needsBorderWatchtower(eco)
-       && hasValidBorderStrongholdSite(BuildingType::Watchtower, eco))
+    if(wantsBorderFortress && !canBuildBorderFortress && eco.boards >= 4u && eco.stones >= 6u
+       && needsBorderWatchtower(eco) && hasValidBorderStrongholdSite(BuildingType::Watchtower, eco))
     {
         return BuildRequest{BuildingType::Watchtower, MilitaryRole::BorderStronghold};
     }
@@ -1919,8 +1917,9 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     }
 
     if(!bestSpot.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse
-       && targetType != BuildingType::Fortress && targetType != BuildingType::Mint
-       && targetType != BuildingType::Catapult && targetType != BuildingType::Storehouse)
+       && targetType != BuildingType::Watchtower && targetType != BuildingType::Fortress
+       && targetType != BuildingType::Mint && targetType != BuildingType::Catapult
+       && targetType != BuildingType::Storehouse)
     {
         // Wenn der urspruengliche Bauplatz nur voruebergehend nicht erreichbar war, naechsten Tick neu priorisieren
         // statt sofort blind eine Baracke zu bauen; nur bei Bedarf auf Expansion ausweichen
@@ -1955,8 +1954,9 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
         if(isMilitaryBuildingType(targetType))
             lastMilitaryBuildGF_ = currentGF_;
-        if(targetType == BuildingType::Fortress
-           && (targetRole == MilitaryRole::BorderStronghold || targetRole == MilitaryRole::OffensiveExpansion))
+        if((targetType == BuildingType::Fortress
+            && (targetRole == MilitaryRole::BorderStronghold || targetRole == MilitaryRole::OffensiveExpansion))
+           || (targetType == BuildingType::Watchtower && targetRole == MilitaryRole::BorderStronghold))
         {
             lastBorderFortressBuildGF_ = currentGF_;
         }
@@ -2701,6 +2701,34 @@ bool SmartFairAI::hasActiveFrontFortressSite() const
     return false;
 }
 
+unsigned SmartFairAI::countOwnWatchtowers(bool includeBeingCaptured) const
+{
+    unsigned count = 0u;
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || (!includeBeingCaptured && mil->isBeingCaptured())
+           || mil->getBuildingType() != BuildingType::Watchtower)
+            continue;
+        ++count;
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::Watchtower)
+            ++count;
+    }
+    return count;
+}
+
+bool SmartFairAI::hasActiveWatchtowerSite() const
+{
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::Watchtower)
+            return true;
+    }
+    return false;
+}
+
 unsigned SmartFairAI::getMaxFrontFortresses(const EconomyState& eco) const
 {
     if(eco.farms >= 3u && eco.getTotalMines() >= 6u)
@@ -2717,20 +2745,18 @@ unsigned SmartFairAI::getMaxFrontFortresses(const EconomyState& eco) const
 bool SmartFairAI::hasTroopReserveForNewStronghold(const EconomyState& eco, BuildingType type) const
 {
     const unsigned currentFrontForts = countFrontFortresses(true);
+    const unsigned totalOwnWatchtowers = countOwnWatchtowers(true);
     if(type == BuildingType::Fortress && currentFrontForts == 0u)
         return (eco.hqGenerals + eco.hqNonGenerals) >= 1u || eco.militaryBuildings >= 2u;
 
     unsigned totalFrontSlots = 0u;
     unsigned totalFrontTroops = 0u;
-    unsigned totalOwnWatchtowers = 0u;
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil || mil->isNewBuilt())
             continue;
         if(trainingFortPos_.has_value() && mil->getPos() == *trainingFortPos_)
             continue;
-        if(mil->getBuildingType() == BuildingType::Watchtower)
-            ++totalOwnWatchtowers;
         if(isFrontlineBuilding(mil->getPos()))
         {
             totalFrontSlots += mil->getMaxTroopsCt();
@@ -2751,9 +2777,15 @@ bool SmartFairAI::hasTroopReserveForNewStronghold(const EconomyState& eco, Build
             return false;
     } else if(type == BuildingType::Watchtower)
     {
-        if(currentFrontForts + totalOwnWatchtowers >= getMaxFrontFortresses(eco) + 2u)
+        if(totalOwnWatchtowers >= MAX_BORDER_WATCHTOWERS)
             return false;
+        if(currentFrontForts + totalOwnWatchtowers >= getMaxFrontFortresses(eco))
+            return false;
+        if(currentFrontForts == 0u && totalOwnWatchtowers == 0u)
+            return freeTroops >= 1u || eco.militaryBuildings >= 2u;
         if(currentFrontForts >= 2u && (unfilledFrontSlots > 4u || freeTroops < 4u))
+            return false;
+        if(unfilledFrontSlots > 6u && freeTroops < 4u)
             return false;
     }
 
@@ -2841,6 +2873,36 @@ unsigned SmartFairAI::countOwnFrontFortressesNear(MapPoint center, unsigned radi
     for(const noBuildingSite* site : aii.getBuildingSites())
     {
         if(!site || site->getBuildingType() != BuildingType::Fortress)
+            continue;
+        if(trainingFortPos_.has_value() && site->getPos() == *trainingFortPos_)
+            continue;
+        if(gwb.calcDistance(center, site->getPos()) <= radius)
+            ++count;
+    }
+    return count;
+}
+
+unsigned SmartFairAI::countOwnStrongholdsNear(MapPoint center, unsigned radius, bool includeBeingCaptured) const
+{
+    unsigned count = 0u;
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || (!includeBeingCaptured && mil->isBeingCaptured()))
+            continue;
+        const BuildingType bt = mil->getBuildingType();
+        if(bt != BuildingType::Fortress && bt != BuildingType::Watchtower)
+            continue;
+        if(trainingFortPos_.has_value() && mil->getPos() == *trainingFortPos_)
+            continue;
+        if(gwb.calcDistance(center, mil->getPos()) <= radius)
+            ++count;
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+        const BuildingType bt = site->getBuildingType();
+        if(bt != BuildingType::Fortress && bt != BuildingType::Watchtower)
             continue;
         if(trainingFortPos_.has_value() && site->getPos() == *trainingFortPos_)
             continue;
@@ -2944,47 +3006,34 @@ bool SmartFairAI::needsBorderFortress(const EconomyState& eco) const
 
 bool SmartFairAI::needsBorderWatchtower(const EconomyState& eco) const
 {
+    // Nie parallel zu einer laufenden Burg- oder Wachturm-Baustelle bauen; hartes Cap & Cooldown einhalten
+    if(hasActiveFrontFortressSite() || hasActiveWatchtowerSite())
+        return false;
+
+    const unsigned currentWatchtowers = countOwnWatchtowers(true);
+    if(currentWatchtowers >= MAX_BORDER_WATCHTOWERS)
+        return false;
+
     if(!hasTroopReserveForNewStronghold(eco, BuildingType::Watchtower))
         return false;
 
+    if((currentWatchtowers > 0u || countFrontFortresses(true) > 0u) && lastBorderFortressBuildGF_ != 0u
+       && currentGF_ >= lastBorderFortressBuildGF_
+       && (currentGF_ - lastBorderFortressBuildGF_) < BORDER_FORTRESS_COOLDOWN_GF)
+    {
+        return false;
+    }
+
+    // Wachtuerme ausschliesslich fuer akute, ungedeckte Frontabschnitte (nie in der weiten Fruehwarnzone)
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil)
             continue;
         const MapPoint pos = mil->getPos();
-        if(!isFrontlineBuilding(pos) && !isApproachingEnemyZone(pos))
+        if(!isFrontlineBuilding(pos))
             continue;
 
-        bool hasStrongholdNearby = false;
-        for(const nobMilitary* otherMil : aii.getMilitaryBuildings())
-        {
-            if(!otherMil)
-                continue;
-            const BuildingType bt = otherMil->getBuildingType();
-            if((bt == BuildingType::Fortress || bt == BuildingType::Watchtower)
-               && gwb.calcDistance(pos, otherMil->getPos()) <= 14u)
-            {
-                hasStrongholdNearby = true;
-                break;
-            }
-        }
-        if(hasStrongholdNearby)
-            continue;
-
-        for(const noBuildingSite* site : aii.getBuildingSites())
-        {
-            if(!site)
-                continue;
-            const BuildingType bt = site->getBuildingType();
-            if((bt == BuildingType::Fortress || bt == BuildingType::Watchtower)
-               && gwb.calcDistance(pos, site->getPos()) <= 14u)
-            {
-                hasStrongholdNearby = true;
-                break;
-            }
-        }
-
-        if(!hasStrongholdNearby)
+        if(countOwnStrongholdsNear(pos, BORDER_WATCHTOWER_COVER_RADIUS, true) == 0u)
             return true;
     }
     return false;
@@ -6825,14 +6874,30 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     // Grenz-Festung gezielt an landseitig erreichbaren ungesicherten Front- UND Fruehwarn-Abschnitten platzieren (2A)
     if(role == MilitaryRole::BorderStronghold)
     {
+        const bool isWatchtower = (type == BuildingType::Watchtower);
         const std::vector<const nobMilitary*> enemies = findReachableEnemyMilitaryBuildings();
         const unsigned enemyMilLandDist = getLandDistanceToEnemyMilitary(pos);
         const unsigned enemyBorderLandDist = getLandDistanceToEnemyBorder(pos);
 
+        if(isWatchtower)
+        {
+            // Wachtuerme ausschliesslich an akuter Frontlinie und niemals mitten im eigenen Gebiet setzen
+            if(!frontline)
+                return -1.0;
+            if(borderVal <= 0 && enemyBorderLandDist > 10u && enemyMilLandDist > 18u)
+                return -1.0;
+            // Keine Doppelabdeckung neben bestehenden Burgen/Wachtuermen (inkl. Baustellen)
+            if(countOwnStrongholdsNear(pos, BORDER_WATCHTOWER_COVER_RADIUS, true) > 0u)
+                return -1.0;
+        }
+
         unsigned minEnemyDist = std::numeric_limits<unsigned>::max();
         unsigned minUncoveredEnemyDist = std::numeric_limits<unsigned>::max();
 
-        if(enemyMilLandDist <= EARLY_WARNING_MIL_LAND_DIST)
+        const unsigned maxEnemyCheckDist = isWatchtower ? 24u : EARLY_WARNING_MIL_LAND_DIST;
+        const unsigned maxEnemyCoverDist = isWatchtower ? 24u : 34u;
+        const unsigned enemyStrongholdRadius = isWatchtower ? 22u : 26u;
+        if(enemyMilLandDist <= maxEnemyCheckDist)
         {
             for(const nobMilitary* enemy : enemies)
             {
@@ -6841,24 +6906,35 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
                 const unsigned d = gwb.calcDistance(pos, enemy->getPos());
                 if(d < minEnemyDist)
                     minEnemyDist = d;
-                if(d <= 34u && countOwnFrontFortressesNear(enemy->getPos(), 26u) == 0u && d < minUncoveredEnemyDist)
+                const unsigned existingCover =
+                  isWatchtower ? countOwnStrongholdsNear(enemy->getPos(), enemyStrongholdRadius, true)
+                               : countOwnFrontFortressesNear(enemy->getPos(), enemyStrongholdRadius);
+                if(d <= maxEnemyCoverDist && existingCover == 0u && d < minUncoveredEnemyDist)
                     minUncoveredEnemyDist = d;
             }
         }
 
-        bool coversUncoveredFront = (minUncoveredEnemyDist <= 34u);
+        bool coversUncoveredFront = (minUncoveredEnemyDist <= maxEnemyCoverDist);
 
         if(!coversUncoveredFront)
         {
+            const unsigned coverRadius = isWatchtower ? BORDER_WATCHTOWER_COVER_RADIUS : BORDER_FORTRESS_COVER_RADIUS;
             for(const nobMilitary* mil : aii.getMilitaryBuildings())
             {
                 if(!mil)
                     continue;
                 const MapPoint mPos = mil->getPos();
-                if(!isFrontlineBuilding(mPos) && !isApproachingEnemyZone(mPos))
+                if(isWatchtower)
+                {
+                    if(!isFrontlineBuilding(mPos))
+                        continue;
+                } else if(!isFrontlineBuilding(mPos) && !isApproachingEnemyZone(mPos))
+                {
                     continue;
-                if(gwb.calcDistance(pos, mPos) <= BORDER_FORTRESS_COVER_RADIUS
-                   && countOwnFrontFortressesNear(mPos, BORDER_FORTRESS_COVER_RADIUS) == 0u)
+                }
+                const unsigned existingCover = isWatchtower ? countOwnStrongholdsNear(mPos, coverRadius, true)
+                                                            : countOwnFrontFortressesNear(mPos, coverRadius);
+                if(gwb.calcDistance(pos, mPos) <= coverRadius && existingCover == 0u)
                 {
                     coversUncoveredFront = true;
                     break;
@@ -6866,10 +6942,20 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
             }
         }
 
-        if(!coversUncoveredFront && enemyBorderLandDist <= EARLY_WARNING_BORDER_LAND_DIST
-           && countOwnFrontFortressesNear(pos, BORDER_FORTRESS_COVER_RADIUS) == 0u)
+        if(!coversUncoveredFront)
         {
-            coversUncoveredFront = true;
+            if(isWatchtower)
+            {
+                if(enemyBorderLandDist <= 15u
+                   && countOwnStrongholdsNear(pos, BORDER_WATCHTOWER_COVER_RADIUS, true) == 0u)
+                {
+                    coversUncoveredFront = true;
+                }
+            } else if(enemyBorderLandDist <= EARLY_WARNING_BORDER_LAND_DIST
+                      && countOwnFrontFortressesNear(pos, BORDER_FORTRESS_COVER_RADIUS) == 0u)
+            {
+                coversUncoveredFront = true;
+            }
         }
 
         if(!coversUncoveredFront)
@@ -6941,8 +7027,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
             return -1.0; // Burgen im Hinterland nur als dedizierte Ausbildungsburg
     } else if(type == BuildingType::Watchtower)
     {
-        if(approachingEnemy || role == MilitaryRole::OffensiveExpansion)
-            score += 32.0;
+        return -1.0; // Wachtuerme ausschliesslich als BorderStronghold-Fallback an akuter Front zulassen
     } else if(type == BuildingType::Guardhouse
               && (role == MilitaryRole::OffensiveExpansion || role == MilitaryRole::MountainExpansion))
     {
