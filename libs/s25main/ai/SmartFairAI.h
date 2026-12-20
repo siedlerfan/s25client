@@ -242,6 +242,7 @@ private:
     double evaluateDirectionalExpansionBonus(MapPoint pos) const;
     double evaluateOpenMeadowExpansionBonus(MapPoint pos) const;
 
+    void applyBuildOrderIfNeeded(unsigned currentGF);
     void applyMilitarySettingsIfNeeded(unsigned currentGF);
     void enforceGoldPolicy(unsigned currentGF);
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
@@ -334,6 +335,7 @@ private:
     unsigned lastAttackGF_ = 0u;
     unsigned frontContactStartGF_ = 0u;
     bool militarySettingsApplied_ = false;
+    bool buildOrderApplied_ = false;
 
     unsigned nextConnectGF_ = 0u;
     unsigned nextPlanGF_ = 0u;

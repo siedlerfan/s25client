@@ -868,6 +868,7 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 
     candidateCacheValid_ = false;
 
+    applyBuildOrderIfNeeded(gf);
     applyMilitarySettingsIfNeeded(gf);
     enforceGoldPolicy(gf);
 
@@ -1787,6 +1788,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(eco.boards >= 4u && selectUrgentMineReplacement(eco).has_value())
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
+    // Fuer die erste Goldmine ebenfalls einen Zusatz-Slot freigeben, damit sie sofort gestartet werden kann
+    if(eco.boards >= 4u && eco.goldMines < 1u && hasValidSiteForBuilding(BuildingType::GoldMine, eco))
+        maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
+
     if(eco.activeConstructionSites >= maxParallelSites)
         return;
 
@@ -1798,6 +1803,48 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     MilitaryRole targetRole = targetOpt->role;
     if(!aii.canBuildBuildingtype(targetType))
         return;
+
+    // Solange eine kritische Mine (insb. Goldmine) oder erste Muenzpraegerei im Bau ist, keine zusaetzlichen
+    // Nebenbaustellen eroeffnen, wenn Bretter oder Bauarbeiter knapp sind (schuetzt die FIFO-Bauarbeiter-Zuteilung)
+    const bool hasFinishedCoalMine = !aii.getBuildings(BuildingType::CoalMine).empty();
+    const bool hasFinishedIronMine = !aii.getBuildings(BuildingType::IronMine).empty();
+    const bool hasFinishedMint = !aii.getBuildings(BuildingType::Mint).empty();
+
+    bool hasGoldMineSite = false;
+    bool hasCriticalMineOrMintSite = false;
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+        const BuildingType sType = site->getBuildingType();
+        if(sType == BuildingType::GoldMine)
+        {
+            hasGoldMineSite = true;
+            hasCriticalMineOrMintSite = true;
+        } else if((sType == BuildingType::CoalMine && !hasFinishedCoalMine)
+                  || (sType == BuildingType::IronMine && !hasFinishedIronMine)
+                  || (sType == BuildingType::Mint && !hasFinishedMint))
+        {
+            hasCriticalMineOrMintSite = true;
+        }
+    }
+
+    const bool isHighPriorityBuild =
+      isMineBuildingType(targetType) || targetType == BuildingType::Mint || targetType == BuildingType::Fortress
+      || (targetType == BuildingType::Watchtower && targetRole == MilitaryRole::BorderStronghold)
+      || (targetType == BuildingType::Woodcutter && eco.woodcutters < 2u)
+      || (targetType == BuildingType::Sawmill && eco.sawmills < 1u)
+      || (targetType == BuildingType::Quarry && eco.quarries < 1u);
+
+    if(hasCriticalMineOrMintSite && !isHighPriorityBuild)
+    {
+        const unsigned builders = aii.getInventory().people[Job::Builder];
+        const unsigned throttleCap = hasGoldMineSite ? ((eco.boards < 8u) ? 2u : 3u) : 3u;
+        const bool boardsTight = eco.boards < (hasGoldMineSite ? 12u : 10u);
+        const bool buildersTight = eco.activeConstructionSites >= std::max(hasGoldMineSite ? 2u : 3u, builders);
+        if((boardsTight || buildersTight) && eco.activeConstructionSites >= std::min(maxParallelSites, throttleCap))
+            return;
+    }
 
     const std::vector<MapPoint>& candidates = getOwnedCandidatePoints();
     const unsigned width = gwb.getWidth();
@@ -6911,6 +6958,62 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
 // ============================================================================
 // 6. MILITAER-, MUENZ- & ANGRIFFSSTEUERUNG
 // ============================================================================
+
+void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF)
+{
+    if(buildOrderApplied_)
+        return;
+
+    // Eigene Baureihenfolge aktivieren: Minen (insb. Goldmine), Muenzpraegerei, Burgen und Baustoff-Basis
+    // erhalten von der Engine vorrangig Bretter & Steine gegenueber nachrangigen Nebenbaustellen.
+    constexpr std::array<BuildingType, 28> priorityPrefix = {
+      BuildingType::GoldMine,       BuildingType::CoalMine,     BuildingType::IronMine,
+      BuildingType::Mint,           BuildingType::Fortress,     BuildingType::Watchtower,
+      BuildingType::Woodcutter,     BuildingType::Sawmill,      BuildingType::Quarry,
+      BuildingType::GraniteMine,    BuildingType::Ironsmelter,  BuildingType::Armory,
+      BuildingType::Storehouse,     BuildingType::Catapult,     BuildingType::Farm,
+      BuildingType::Well,           BuildingType::Mill,         BuildingType::Bakery,
+      BuildingType::Fishery,        BuildingType::Hunter,       BuildingType::PigFarm,
+      BuildingType::Slaughterhouse, BuildingType::Brewery,      BuildingType::Guardhouse,
+      BuildingType::Barracks,       BuildingType::Forester,     BuildingType::Metalworks,
+      DONKEY_BREEDER_TYPE,
+    };
+
+    const BuildOrders standardOrder = GamePlayer::getStandardBuildOrder();
+    BuildOrders desiredOrder{};
+    size_t writeIdx = 0u;
+
+    const auto containsInRange = [](const BuildOrders& arr, size_t count, BuildingType bt) {
+        for(size_t i = 0u; i < count; ++i)
+        {
+            if(arr[i] == bt)
+                return true;
+        }
+        return false;
+    };
+
+    for(const BuildingType bt : priorityPrefix)
+    {
+        if(writeIdx >= desiredOrder.size())
+            break;
+        if(containsInRange(standardOrder, standardOrder.size(), bt) && !containsInRange(desiredOrder, writeIdx, bt))
+            desiredOrder[writeIdx++] = bt;
+    }
+
+    for(const BuildingType bt : standardOrder)
+    {
+        if(writeIdx >= desiredOrder.size())
+            break;
+        if(!containsInRange(desiredOrder, writeIdx, bt))
+            desiredOrder[writeIdx++] = bt;
+    }
+
+    if(writeIdx != desiredOrder.size())
+        return;
+
+    if(aii.ChangeBuildOrder(true, desiredOrder))
+        buildOrderApplied_ = (currentGF > 0u);
+}
 
 void SmartFairAI::applyMilitarySettingsIfNeeded(unsigned currentGF)
 {
