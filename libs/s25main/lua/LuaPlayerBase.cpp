@@ -85,6 +85,8 @@ int LuaPlayerBase::getAILevel() const
         return -1;
     if(getPlayer().aiInfo.type == AI::Type::Dummy)
         return 0;
+    if(getPlayer().aiInfo.type == AI::Type::SmartFair)
+        return 3;
     switch(getPlayer().aiInfo.level)
     {
         case AI::Level::Easy: return 1;

@@ -61,10 +61,11 @@ void GameLobbyController::togglePlayerState(unsigned playerIdx)
                     {
                         case AI::Level::Easy: aiInfo.level = AI::Level::Medium; break;
                         case AI::Level::Medium: aiInfo.level = AI::Level::Hard; break;
-                        case AI::Level::Hard: aiInfo = AI::Info(AI::Type::Dummy); break;
+                        case AI::Level::Hard: aiInfo = AI::Info(AI::Type::SmartFair, AI::Level::Hard); break;
                     }
                     break;
-                case AI::Type::Dummy: newPs = PlayerState::Locked;
+                case AI::Type::SmartFair: aiInfo = AI::Info(AI::Type::Dummy); break;
+                case AI::Type::Dummy: newPs = PlayerState::Locked; break;
             }
             break;
         case PlayerState::Locked: newPs = PlayerState::Free; break;

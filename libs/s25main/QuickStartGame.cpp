@@ -42,6 +42,8 @@ std::vector<AI::Info> parseAIOptions(const std::vector<std::string>& aiOptions)
         AI::Type type = AI::Type::Dummy;
         if(aiOptionLower == "aijh")
             type = AI::Type::Default;
+        else if(aiOptionLower == "gemini" || aiOptionLower == "smartfair" || aiOptionLower == "smartfairai")
+            type = AI::Type::SmartFair;
         else if(aiOptionLower != "dummy")
             throw std::invalid_argument("Invalid AI player name: " + aiOptionLower);
 

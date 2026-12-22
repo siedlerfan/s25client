@@ -46,6 +46,9 @@ void JoinPlayerInfo::setAIName(unsigned playerId)
 
 std::string JoinPlayerInfo::makeAIName(const AI::Info& aiInfo, unsigned playerId)
 {
+    if(aiInfo.type == AI::Type::SmartFair)
+        return (boost::format("KI GEMINI %u") % playerId).str();
+
     std::string name =
       (boost::format((aiInfo.type == AI::Type::Dummy) ? _("Dummy %u") : _("Computer %u")) % playerId).str();
     name += _(" (AI)");

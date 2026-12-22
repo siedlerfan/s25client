@@ -45,15 +45,27 @@ BOOST_AUTO_TEST_CASE(ParsingDummy)
     BOOST_TEST(aiInfos[2].type == AI::Type::Dummy);
 }
 
-BOOST_AUTO_TEST_CASE(ParsingMultiple)
+BOOST_AUTO_TEST_CASE(ParsingSmartFair)
 {
-    std::vector<std::string> options = {"dummy", "aijh", "dummy", "aijh"};
+    std::vector<std::string> options = {"gemini", "GEMINI", "smartfair", "SmartFairAI"};
     std::vector<AI::Info> aiInfos = parseAIOptions(options);
     BOOST_TEST_REQUIRE(aiInfos.size() == 4u);
+    BOOST_TEST(aiInfos[0].type == AI::Type::SmartFair);
+    BOOST_TEST(aiInfos[1].type == AI::Type::SmartFair);
+    BOOST_TEST(aiInfos[2].type == AI::Type::SmartFair);
+    BOOST_TEST(aiInfos[3].type == AI::Type::SmartFair);
+}
+
+BOOST_AUTO_TEST_CASE(ParsingMultiple)
+{
+    std::vector<std::string> options = {"dummy", "aijh", "gemini", "dummy", "aijh"};
+    std::vector<AI::Info> aiInfos = parseAIOptions(options);
+    BOOST_TEST_REQUIRE(aiInfos.size() == 5u);
     BOOST_TEST(aiInfos[0].type == AI::Type::Dummy);
     BOOST_TEST(aiInfos[1].type == AI::Type::Default);
-    BOOST_TEST(aiInfos[2].type == AI::Type::Dummy);
-    BOOST_TEST(aiInfos[3].type == AI::Type::Default);
+    BOOST_TEST(aiInfos[2].type == AI::Type::SmartFair);
+    BOOST_TEST(aiInfos[3].type == AI::Type::Dummy);
+    BOOST_TEST(aiInfos[4].type == AI::Type::Default);
 }
 
 BOOST_AUTO_TEST_CASE(ParsingFailed)

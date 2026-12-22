@@ -184,6 +184,7 @@ std::vector<PlayerInfo> generatePlayerInfo(const std::vector<AI::Info>& ais, con
         switch(ai.type)
         {
             case AI::Type::Default: pi.name = "AIJH " + std::to_string(ret.size()); break;
+            case AI::Type::SmartFair: pi.name = "KI GEMINI " + std::to_string(ret.size()); break;
             case AI::Type::Dummy:
             default: pi.name = "Dummy " + std::to_string(ret.size()); break;
         }
