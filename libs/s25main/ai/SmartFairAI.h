@@ -131,6 +131,15 @@ private:
         std::vector<double> powersDescending;
     };
 
+    struct LostMineSpot
+    {
+        MapPoint pos = MapPoint::invalid();
+        BuildingType type = BuildingType::GoldMine;
+        unsigned lostGF = 0u;
+        bool wasOwnedLastTick = false;
+        bool wasBuildableLastTick = false;
+    };
+
     EconomyState analyzeEconomy() const;
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     unsigned getFoodProductionCapacity(const EconomyState& eco) const;
@@ -206,6 +215,7 @@ private:
     void updateTrainingFortress();
     const nobMilitary* findTrainingFortress() const;
 
+    void updateTrackedMines(unsigned currentGF);
     void dispatchGeologists(unsigned currentGF);
     void manageMinesAndQuarries(unsigned currentGF);
     void manageCatapults(const EconomyState& eco);
@@ -323,6 +333,8 @@ private:
     std::unordered_set<unsigned> knownOwnedMilitary_;
     std::array<unsigned, 4> pendingMineReplacements_ = {0u, 0u, 0u, 0u};
     std::array<unsigned, 4> pendingMineReplacementGF_ = {0u, 0u, 0u, 0u};
+    std::unordered_map<unsigned, BuildingType> trackedActiveMines_;
+    std::unordered_map<unsigned, LostMineSpot> lostMineSpots_;
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 

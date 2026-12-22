@@ -76,6 +76,9 @@ constexpr unsigned EXPANSION_INTERVAL_LATE_GF = 400u;
 constexpr unsigned OFFENSIVE_EXPANSION_INTERVAL_GF = 200u;
 constexpr unsigned BLOCKED_SITE_COOLDOWN_GF = 2500u;
 constexpr unsigned TEMP_UNREACHABLE_COOLDOWN_GF = 350u;
+constexpr unsigned TEMP_UNREACHABLE_MINE_COOLDOWN_GF = 60u;
+constexpr unsigned LOST_MINE_SPOT_EXPIRY_GF = 12000u;
+constexpr unsigned LOST_MINE_GEOLOGIST_COOLDOWN_GF = 180u;
 constexpr unsigned MOUNTAIN_PROBE_COOLDOWN_GF = 180u;
 constexpr unsigned BACKLAND_CLEAR_MAX_WAIT_GF = 250u;
 constexpr unsigned HQ_STAR_TARGET_ROUTES = 4u;
@@ -879,6 +882,7 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     applyBuildOrderIfNeeded(gf);
     applyMilitarySettingsIfNeeded(gf);
     enforceGoldPolicy(gf);
+    updateTrackedMines(gf);
 
     if(gf >= nextConnectGF_)
     {
@@ -1232,6 +1236,18 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const bool claimableGold = hasClaimableGoldForInfra();
     const bool goldInfraPending = claimableGold && !(hasMintOrSite() && hasDedicatedTrainingFortressOrSite());
 
+    // 1. Goldmine hat hoechste Prioritaet, sobald ein Goldplatz im eigenen Gebiet sofort baubar ist
+    //    (erste Goldmine oder dringender Ersatz nach Minenverlust, noch vor weiterer Berg-Expansion)
+    const size_t goldMineIdx = mineTypeToIndex(BuildingType::GoldMine);
+    const bool urgentGoldReplacement =
+      (goldMineIdx < pendingMineReplacements_.size() && pendingMineReplacements_[goldMineIdx] > 0u
+       && eco.goldMines < TARGET_GOLD_MINES);
+    if(eco.getOreMines() < MAX_ORE_MINES && (eco.goldMines < 1u || urgentGoldReplacement)
+       && canPlace(BuildingType::GoldMine))
+    {
+        return BuildRequest{BuildingType::GoldMine};
+    }
+
     // Immer wenn ein Goldschild oder angrenzende neutrale Bergfelder rund um gesichtetes Gold noch frei sind:
     // sofort prioritär dorthin expandieren (auch wenn bereits Start-Gold oder 1-2 Goldminen vorhanden sind!)
     if(needsGoldMountainExpansion(eco))
@@ -1243,10 +1259,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
     }
-
-    // 1. Goldmine hat hoechste Bergbau-Prioritaet, sobald ein Goldplatz im eigenen Gebiet baubar ist
-    if(eco.getOreMines() < MAX_ORE_MINES && eco.goldMines < 1u && canPlace(BuildingType::GoldMine))
-        return BuildRequest{BuildingType::GoldMine};
 
     // Direkt zur Goldmine/Muenzpraegerei die erste Kohlemine hochziehen, damit die Anfangskohle nicht ausgeht
     if(eco.getOreMines() < MAX_ORE_MINES && claimableGold && eco.coalMines < 1u && canPlace(BuildingType::CoalMine))
@@ -1317,10 +1329,19 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(eco.boards >= 4u && eco.stones >= 7u)
             return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
         if(countFrontFortresses(true) == 0u && canProduceBoards && canProduceStones)
+        {
+            // Minen kosten 0 Steine: solange wir auf Steine fuer die Frontburg warten und genug Bretter
+            // uebrig sind, dringenden Minen-Ersatz (z.B. nach Gebietsverlust) nicht ausbremsen
+            if(eco.stones < 7u && eco.boards >= 8u)
+            {
+                if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
+                    return BuildRequest{*replMine};
+            }
             return std::nullopt;
+        }
     }
 
-    // Sofort-Ersatz fuer kuerzlich abgerissene, erschoepfte Minen (hoechste Wirtschafts-Prioritaet)
+    // Sofort-Ersatz fuer kuerzlich abgerissene oder durch Feinde zerstoerte Minen (hoechste Wirtschafts-Prioritaet)
     if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
         return BuildRequest{*replMine};
 
@@ -1929,9 +1950,9 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
                 return pt;
         }
 
-        // Fuer Burgen (und Notfall-Ausbildungstuerme) bei engem Strassennetz auch T-Kreuzungs-Splits pruefen,
-        // damit eingerahmte Castle-Bauplaetze auf kleinen Karten nicht faelschlich als unerreichbar verworfen werden
-        if(bType == BuildingType::Fortress || role == MilitaryRole::TrainingFallback)
+        // Fuer Burgen, Notfall-Ausbildungstuerme und Minen bei engem Strassennetz auch T-Kreuzungs-Splits pruefen,
+        // damit eingerahmte Bauplaetze oder Bergminen nicht faelschlich als unerreichbar verworfen werden
+        if(bType == BuildingType::Fortress || role == MilitaryRole::TrainingFallback || isMineBuildingType(bType))
         {
             for(size_t i = 0u; i < checkLimit; ++i)
             {
@@ -4078,6 +4099,154 @@ const nobMilitary* SmartFairAI::findTrainingFortress() const
 // 3. GEOLOGEN, MINEN-/STEINBRUCH-/KATAPULT-/WAFFENSCHMIEDE-STEUERUNG & LAGER
 // ============================================================================
 
+void SmartFairAI::updateTrackedMines(unsigned currentGF)
+{
+    const unsigned width = gwb.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+
+    constexpr BuildingType mineTypes[] = {
+      BuildingType::CoalMine, BuildingType::IronMine, BuildingType::GoldMine, BuildingType::GraniteMine};
+
+    std::unordered_map<unsigned, BuildingType> currentMines;
+    std::array<unsigned, 4> currentMineTotals = {0u, 0u, 0u, 0u};
+
+    for(const BuildingType mType : mineTypes)
+    {
+        const size_t idx = mineTypeToIndex(mType);
+        for(const nobUsual* mine : aii.getBuildings(mType))
+        {
+            if(!mine)
+                continue;
+            const MapPoint pos = mine->getPos();
+            if(!pos.isValid())
+                continue;
+            const unsigned key = encode(pos);
+            if(idx < currentMineTotals.size())
+                ++currentMineTotals[idx];
+            if(depletedMineSpots_.find(key) != depletedMineSpots_.end())
+                continue;
+            currentMines[key] = mType;
+            // Aktive eigene Minen dauerhaft im Erz-Gedaechtnis halten (auch nach Save/Load, 100% fair)
+            knownOreSpots_[key] = mType;
+        }
+    }
+
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+        const BuildingType sType = site->getBuildingType();
+        if(!isMineBuildingType(sType))
+            continue;
+        const MapPoint pos = site->getPos();
+        if(!pos.isValid())
+            continue;
+        const unsigned key = encode(pos);
+        const size_t idx = mineTypeToIndex(sType);
+        if(idx < currentMineTotals.size())
+            ++currentMineTotals[idx];
+        if(depletedMineSpots_.find(key) != depletedMineSpots_.end()
+           || blockedSiteCooldown_.find(key) != blockedSiteCooldown_.end())
+        {
+            continue;
+        }
+        currentMines[key] = sType;
+        knownOreSpots_[key] = sType;
+    }
+
+    // 1. Externe Minenverluste erkennen (feindliche Einnahme, Gebietsverlust, Katapult)
+    for(const auto& [key, prevType] : trackedActiveMines_)
+    {
+        if(currentMines.find(key) != currentMines.end())
+            continue;
+        if(depletedMineSpots_.find(key) != depletedMineSpots_.end())
+            continue;
+        if(blockedSiteCooldown_.find(key) != blockedSiteCooldown_.end())
+            continue;
+
+        const MapPoint lostPos(static_cast<MapCoord>(key % width), static_cast<MapCoord>(key / width));
+        if(!lostPos.isValid())
+            continue;
+
+        knownOreSpots_[key] = prevType;
+        const bool nowOwned = aii.isOwnTerritory(lostPos);
+        const bool nowBuildable = nowOwned && (aii.getBuildingQuality(lostPos) == BuildingQuality::Mine);
+        lostMineSpots_[key] = LostMineSpot{lostPos, prevType, currentGF, nowOwned, nowBuildable};
+
+        const size_t idx = mineTypeToIndex(prevType);
+        if(idx < pendingMineReplacements_.size())
+        {
+            const unsigned target = getTargetCountForMine(prevType);
+            if(pendingMineReplacements_[idx] < target)
+                ++pendingMineReplacements_[idx];
+            pendingMineReplacementGF_[idx] = currentGF;
+        }
+
+        // Sofortige Neubau- und Geologen-Pruefung ausloesen
+        nextPlanGF_ = std::min(nextPlanGF_, currentGF);
+        nextGeologistGF_ = std::min(nextGeologistGF_, currentGF);
+    }
+
+    trackedActiveMines_ = std::move(currentMines);
+
+    // 2. Verlorene Minenplaetze auf Rueckeroberung und Abbrand der Ruine (noFire -> Mine) ueberwachen
+    for(auto it = lostMineSpots_.begin(); it != lostMineSpots_.end();)
+    {
+        const unsigned key = it->first;
+        LostMineSpot& spot = it->second;
+        const size_t idx = mineTypeToIndex(spot.type);
+        const unsigned target = getTargetCountForMine(spot.type);
+
+        if(trackedActiveMines_.find(key) != trackedActiveMines_.end()
+           || depletedMineSpots_.find(key) != depletedMineSpots_.end()
+           || (currentGF >= spot.lostGF && (currentGF - spot.lostGF) >= LOST_MINE_SPOT_EXPIRY_GF)
+           || (idx < currentMineTotals.size() && currentMineTotals[idx] >= target))
+        {
+            it = lostMineSpots_.erase(it);
+            continue;
+        }
+
+        const bool nowOwned = aii.isOwnTerritory(spot.pos);
+        const bool isBurning = aii.isObjectTypeOnNode(spot.pos, NodalObjectType::Fire);
+        if(nowOwned && !isBurning && gwb.getNode(spot.pos).resources.getAmount() == 0u)
+        {
+            knownOreSpots_.erase(key);
+            it = lostMineSpots_.erase(it);
+            continue;
+        }
+
+        const bool nowBuildable = nowOwned && (aii.getBuildingQuality(spot.pos) == BuildingQuality::Mine);
+        const bool justRecaptured = (!spot.wasOwnedLastTick && nowOwned);
+        const bool justCleared = (nowOwned && nowBuildable && !spot.wasBuildableLastTick);
+
+        if(justRecaptured || justCleared)
+        {
+            // Alte Unerreichbarkeits-Cooldowns im Umfeld sofort loeschen
+            for(const MapPoint pt : gwb.getPointsInRadius(spot.pos, 6))
+            {
+                if(pt.isValid())
+                    tempUnreachableCooldown_.erase(encode(pt));
+            }
+
+            if(idx < pendingMineReplacements_.size() && currentMineTotals[idx] < target)
+            {
+                if(pendingMineReplacements_[idx] == 0u)
+                    pendingMineReplacements_[idx] = 1u;
+                pendingMineReplacementGF_[idx] = currentGF;
+            }
+
+            nextConnectGF_ = std::min(nextConnectGF_, currentGF);
+            nextPlanGF_ = std::min(nextPlanGF_, currentGF);
+            nextGeologistGF_ = std::min(nextGeologistGF_, currentGF);
+            candidateCacheValid_ = false;
+        }
+
+        spot.wasOwnedLastTick = nowOwned;
+        spot.wasBuildableLastTick = nowBuildable;
+        ++it;
+    }
+}
+
 void SmartFairAI::dispatchGeologists(unsigned currentGF)
 {
     const unsigned width = gwb.getWidth();
@@ -4109,8 +4278,31 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
         const MapPoint flagPos = flag->getPos();
         const unsigned key = encode(flagPos);
 
+        bool nearLostMine = false;
+        unsigned lostMinePriorityBonus = 0u;
+        for(const auto& [lostKey, spot] : lostMineSpots_)
+        {
+            (void)lostKey;
+            if(!spot.pos.isValid())
+                continue;
+            const uint8_t lostOwner = gwb.getNode(spot.pos).owner;
+            if(lostOwner != myOwner && lostOwner != 0u)
+                continue;
+            if(gwb.calcDistance(flagPos, spot.pos) <= 10u)
+            {
+                nearLostMine = true;
+                const unsigned bonus =
+                  (spot.type == BuildingType::GoldMine)
+                    ? 25u
+                    : ((spot.type == BuildingType::CoalMine || spot.type == BuildingType::IronMine) ? 12u : 8u);
+                if(bonus > lostMinePriorityBonus)
+                    lostMinePriorityBonus = bonus;
+            }
+        }
+
+        const unsigned flagCooldown = nearLostMine ? LOST_MINE_GEOLOGIST_COOLDOWN_GF : 750u;
         const auto it = geologistCallHistory_.find(key);
-        if(it != geologistCallHistory_.end() && (currentGF - it->second) < 750u)
+        if(it != geologistCallHistory_.end() && (currentGF - it->second) < flagCooldown)
             continue;
 
         unsigned unexploredCount = 0;
@@ -4144,7 +4336,7 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
                     break;
                 }
             }
-            mountainFlags.push_back({flag, unexploredCount + goldProximityBonus});
+            mountainFlags.push_back({flag, unexploredCount + goldProximityBonus + lostMinePriorityBonus});
         }
     }
 
@@ -4168,9 +4360,20 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
 
     // Aktive Berg-Erkundung: Wenn tiefe Bergbereiche weiter als 6 Felder von bestehenden Fahnen entfernt liegen,
     // eine Erkundungsfahne am/im Berg setzen und anbinden, damit Geologen alle Adern entdecken koennen
+    bool hasOwnedLostMineSpot = false;
+    for(const auto& [lostKey, spot] : lostMineSpots_)
+    {
+        (void)lostKey;
+        if(spot.pos.isValid() && aii.isOwnTerritory(spot.pos))
+        {
+            hasOwnedLostMineSpot = true;
+            break;
+        }
+    }
+    const unsigned effectiveProbeCooldown = hasOwnedLostMineSpot ? 60u : MOUNTAIN_PROBE_COOLDOWN_GF;
     const bool probeOffCooldown =
       (lastMountainProbeGF_ == 0u || (currentGF >= lastMountainProbeGF_
-                                      && (currentGF - lastMountainProbeGF_) >= MOUNTAIN_PROBE_COOLDOWN_GF));
+                                      && (currentGF - lastMountainProbeGF_) >= effectiveProbeCooldown));
     if(!probeOffCooldown)
         return;
 
@@ -4261,8 +4464,20 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
                 }
             }
 
+            double lostMineProbeBonus = 0.0;
+            for(const auto& [lostKey, spot] : lostMineSpots_)
+            {
+                (void)lostKey;
+                if(spot.pos.isValid() && gwb.calcDistance(cand, spot.pos) <= 10u)
+                {
+                    const double b = (spot.type == BuildingType::GoldMine) ? 60.0 : 30.0;
+                    if(b > lostMineProbeBonus)
+                        lostMineProbeBonus = b;
+                }
+            }
+
             const double score = static_cast<double>(coveredUnexplored) * 14.0
-                                 - static_cast<double>(nearestFlagDist) * 1.8 + goldProbeBonus;
+                                 - static_cast<double>(nearestFlagDist) * 1.8 + goldProbeBonus + lostMineProbeBonus;
             probeCandidates.push_back({score, cand});
         }
     }
@@ -4372,6 +4587,8 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
                 {
                     depletedMineSpots_.insert(key);
                     knownOreSpots_.erase(key);
+                    trackedActiveMines_.erase(key);
+                    lostMineSpots_.erase(key);
                     demolishWithStubFlag(mine, key);
                     activeTrackedKeys.erase(key);
 
@@ -4622,8 +4839,10 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
                 if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
                     continue;
                 const unsigned ptKey = encode(pt);
-                if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
-                   && depletedMineSpots_.find(ptKey) == depletedMineSpots_.end())
+                if(depletedMineSpots_.find(ptKey) != depletedMineSpots_.end())
+                    continue;
+
+                if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine)
                 {
                     const bool isUnexplored = aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing) && !getSignAt(gwb, pt);
                     const bool hasKnownOre =
@@ -4634,6 +4853,14 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
                         coversUsefulMineSpot = true;
                         break;
                     }
+                } else if(aii.isObjectTypeOnNode(pt, NodalObjectType::Fire)
+                          && (lostMineSpots_.find(ptKey) != lostMineSpots_.end()
+                              || knownOreSpots_.find(ptKey) != knownOreSpots_.end())
+                          && gwb.getNode(pt).resources.getAmount() > 0u)
+                {
+                    // Zufahrtsfahne nicht abreissen, solange eine zerstoerte Mine auf bekanntem Erz noch brennt
+                    coversUsefulMineSpot = true;
+                    break;
                 }
             }
             if(coversUsefulMineSpot)
@@ -5179,6 +5406,7 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
 
             unconnectedSiteFirstSeenGF_.erase(siteKey);
             activeUnconnectedSites.erase(siteKey);
+            trackedActiveMines_.erase(siteKey);
             blockedSiteCooldown_[siteKey] = currentGF;
         }
     }
@@ -6211,8 +6439,18 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
         return -1.0;
 
     const auto unreachIt = tempUnreachableCooldown_.find(key);
-    if(unreachIt != tempUnreachableCooldown_.end() && (currentGF_ - unreachIt->second) < TEMP_UNREACHABLE_COOLDOWN_GF)
-        return -1.0;
+    if(unreachIt != tempUnreachableCooldown_.end())
+    {
+        unsigned unreachCooldown = TEMP_UNREACHABLE_COOLDOWN_GF;
+        if(isMineBuildingType(type))
+        {
+            const size_t mIdx = mineTypeToIndex(type);
+            if(mIdx < pendingMineReplacements_.size() && pendingMineReplacements_[mIdx] > 0u)
+                unreachCooldown = TEMP_UNREACHABLE_MINE_COOLDOWN_GF;
+        }
+        if((currentGF_ - unreachIt->second) < unreachCooldown)
+            return -1.0;
+    }
 
     const BuildingQuality bq = aii.getBuildingQuality(pos);
     if(!canFitBuildingOnBQ(type, bq))
@@ -7678,8 +7916,32 @@ void SmartFairAI::enforceGoldPolicy(unsigned currentGF)
                     ++byRank[std::min(4u, static_cast<unsigned>(soldier.getRank()))];
                 setBuildingTroopLimits(mil, {byRank[0], byRank[1], byRank[2], byRank[3], mil->getMaxTroopsCt()});
             }
-            // Sofortige Truppen-Neuberechnung im selben NWF-Tick statt bis zu 50 GF Verzoegerung
+            // Sofortige Truppen-Neuberechnung & Strassen-Wiederanbindung im selben NWF-Tick
+            // (entscheidend nach Rueckeroberung fuer schnellen Minen-Wiederaufbau)
             nextMilitaryManageGF_ = std::min(nextMilitaryManageGF_, currentGF);
+            nextConnectGF_ = std::min(nextConnectGF_, currentGF);
+
+            const MapPoint milPos = mil->getPos();
+            for(auto uIt = tempUnreachableCooldown_.begin(); uIt != tempUnreachableCooldown_.end();)
+            {
+                const MapPoint uPos(static_cast<MapCoord>(uIt->first % width),
+                                    static_cast<MapCoord>(uIt->first / width));
+                if(uPos.isValid() && gwb.calcDistance(milPos, uPos) <= 14u)
+                    uIt = tempUnreachableCooldown_.erase(uIt);
+                else
+                    ++uIt;
+            }
+
+            for(const auto& [lostKey, spot] : lostMineSpots_)
+            {
+                (void)lostKey;
+                if(spot.pos.isValid() && gwb.calcDistance(milPos, spot.pos) <= 16u)
+                {
+                    nextPlanGF_ = std::min(nextPlanGF_, currentGF);
+                    nextGeologistGF_ = std::min(nextGeologistGF_, currentGF);
+                    break;
+                }
+            }
         }
     }
 
