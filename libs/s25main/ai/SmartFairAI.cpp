@@ -103,7 +103,12 @@ constexpr unsigned MILITARY_SETTINGS_REAPPLY_GF = 600u;
 constexpr unsigned ATTACK_TARGET_COOLDOWN_GF = 250u;
 constexpr unsigned ATTACK_HQ_COOLDOWN_GF = 100u;
 constexpr unsigned ATTACK_STALEMATE_SOFT_GF = 1500u;
+constexpr unsigned ATTACK_STALEMATE_CONCENTRATE_GF = 2000u;
 constexpr unsigned ATTACK_STALEMATE_BREAK_GF = 3000u;
+constexpr unsigned ATTACK_STALEMATE_ATTRITION_GF = 4500u;
+constexpr unsigned ATTACK_STALEMATE_DESPERATE_GF = 6000u;
+constexpr unsigned ATTACK_ATTRITION_COOLDOWN_GF = 450u;
+constexpr unsigned ATTACK_FINAL_PUSH_STAGNATION_GF = 900u;
 
 template<int N>
 struct ApiPriorityTag : ApiPriorityTag<N - 1>
@@ -2495,12 +2500,121 @@ bool SmartFairAI::hasActiveTrainingPipeline() const
     return hasFinishedMint && hasActiveGoldEconomy();
 }
 
+bool SmartFairAI::hasActiveSoldierProduction() const
+{
+    const Inventory& inv = aii.getInventory();
+    const unsigned shields = inv.goods[GoodType::ShieldRomans] + inv.goods[GoodType::ShieldVikings]
+                             + inv.goods[GoodType::ShieldAfricans] + inv.goods[GoodType::ShieldJapanese];
+    if(inv.goods[GoodType::Sword] > 0u && shields > 0u && inv.goods[GoodType::Beer] > 0u)
+        return true;
+
+    const bool hasArmoryOrSite =
+      !aii.getBuildings(BuildingType::Armory).empty()
+      || std::any_of(aii.getBuildingSites().begin(), aii.getBuildingSites().end(),
+                     [](const noBuildingSite* s) { return s && s->getBuildingType() == BuildingType::Armory; });
+    const bool hasSmelterOrSite =
+      !aii.getBuildings(BuildingType::Ironsmelter).empty()
+      || std::any_of(aii.getBuildingSites().begin(), aii.getBuildingSites().end(),
+                     [](const noBuildingSite* s) { return s && s->getBuildingType() == BuildingType::Ironsmelter; });
+    const bool hasBreweryOrBeer =
+      inv.goods[GoodType::Beer] > 0u || !aii.getBuildings(BuildingType::Brewery).empty()
+      || std::any_of(aii.getBuildingSites().begin(), aii.getBuildingSites().end(),
+                     [](const noBuildingSite* s) { return s && s->getBuildingType() == BuildingType::Brewery; });
+
+    if(hasArmoryOrSite && hasBreweryOrBeer && inv.goods[GoodType::Coal] > 0u
+       && (inv.goods[GoodType::Iron] > 0u || (hasSmelterOrSite && inv.goods[GoodType::IronOre] > 0u)))
+    {
+        return true;
+    }
+
+    const unsigned width = gwb.getWidth();
+    auto hasActiveMineOrSite = [&](BuildingType mineType) -> bool {
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == mineType)
+                return true;
+        }
+        for(const nobUsual* mine : aii.getBuildings(mineType))
+        {
+            if(!mine)
+                continue;
+            const unsigned key = static_cast<unsigned>(mine->getPos().y) * width + mine->getPos().x;
+            const auto exIt = mineExhaustionTicks_.find(key);
+            if(exIt == mineExhaustionTicks_.end() || exIt->second < 5u)
+                return true;
+        }
+        return hasDiscoveredResourceForMine(mineType);
+    };
+
+    if(hasActiveMineOrSite(BuildingType::IronMine) && hasActiveMineOrSite(BuildingType::CoalMine))
+        return true;
+
+    // Solange eine aktive Gold-Ausbildung noch Nicht-Generaele hochstuft, verbessert sich die Kampfkraft noch
+    if(hasActiveTrainingPipeline())
+    {
+        constexpr std::array<Job, 4> nonGeneralJobs = {
+          Job::Private, Job::PrivateFirstClass, Job::Sergeant, Job::Officer};
+        for(const nobBaseWarehouse* wh : aii.getStorehouses())
+        {
+            if(!wh)
+                continue;
+            for(const Job job : nonGeneralJobs)
+            {
+                if(wh->getNumRealFigures(job) > 0u)
+                    return true;
+            }
+        }
+        if(const nobMilitary* trainingFort = findTrainingFortress())
+        {
+            for(const nofPassiveSoldier& soldier : trainingFort->getTroops())
+            {
+                if(static_cast<unsigned>(soldier.getRank()) < 4u)
+                    return true;
+            }
+        }
+    }
+
+    return false;
+}
+
+bool SmartFairAI::isDepletedEndgame() const
+{
+    if(frontContactStartGF_ == 0u)
+        return false;
+    if(currentGF_ < 12000u && depletedMineSpots_.size() < 3u)
+        return false;
+    if(hasActiveSoldierProduction())
+        return false;
+
+    constexpr std::array<Job, 5> soldierJobs = {
+      Job::Private, Job::PrivateFirstClass, Job::Sergeant, Job::Officer, Job::General};
+    unsigned freeTroops = 0u;
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        if(!wh)
+            continue;
+        for(const Job job : soldierJobs)
+            freeTroops += wh->getNumRealFigures(job);
+    }
+    return freeTroops <= 1u;
+}
+
+unsigned SmartFairAI::getFrontStagnationGF() const
+{
+    if(frontContactStartGF_ == 0u)
+        return 0u;
+    const unsigned referenceGF = std::max({frontContactStartGF_, lastAttackGF_, lastFrontProgressGF_});
+    return (currentGF_ >= referenceGF) ? (currentGF_ - referenceGF) : 0u;
+}
+
 bool SmartFairAI::hasEnemyTargetInSoldierAttackRange() const
 {
+    // Echte Engine-Reichweite pruefen (relaxReserve=true -> minKeep=1), damit der Patt-Timer auch anlaeuft,
+    // wenn Frontgebaeude nur noch 2 Soldaten (1 Angreifer) uebrig haben
     for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
     {
         if(enemyMil && !enemyMil->isBeingCaptured()
-           && evaluateAvailableAttackForce(enemyMil->getPos(), false).totalSoldiers > 0u)
+           && evaluateAvailableAttackForce(enemyMil->getPos(), false, true).totalSoldiers > 0u)
         {
             return true;
         }
@@ -2510,7 +2624,7 @@ bool SmartFairAI::hasEnemyTargetInSoldierAttackRange() const
         if(!enemyWh)
             continue;
         const bool isHq = (enemyWh->getBuildingType() == BuildingType::Headquarters);
-        if(evaluateAvailableAttackForce(enemyWh->getPos(), isHq).totalSoldiers > 0u)
+        if(evaluateAvailableAttackForce(enemyWh->getPos(), isHq, true).totalSoldiers > 0u)
             return true;
     }
     return false;
@@ -2524,7 +2638,7 @@ bool SmartFairAI::hasVisibleUnreachableEnemyHq() const
             continue;
         const MapPoint pos = enemyWh->getPos();
         if(getLandDistanceFromOwnTerritory(pos) < LAND_DIST_INF
-           && evaluateAvailableAttackForce(pos, true).totalSoldiers == 0u)
+           && evaluateAvailableAttackForce(pos, true, true).totalSoldiers == 0u)
         {
             return true;
         }
@@ -2540,7 +2654,12 @@ bool SmartFairAI::needsOffensiveExpansion(const EconomyState& eco) const
         return false;
 
     const unsigned freeTroops = eco.hqNonGenerals + eco.hqGenerals;
-    if(freeTroops < 2u)
+    const bool pushingToEnemyHq = hasVisibleUnreachableEnemyHq();
+    const bool targetInRange = hasEnemyTargetInSoldierAttackRange();
+    const bool endgamePush = (getFrontStagnationGF() >= ATTACK_STALEMATE_CONCENTRATE_GF || isDepletedEndgame())
+                             && (!targetInRange || pushingToEnemyHq);
+    const unsigned minFreeTroops = endgamePush ? 1u : 2u;
+    if(freeTroops < minFreeTroops)
         return false;
 
     const bool hasReachableEnemies =
@@ -2560,8 +2679,6 @@ bool SmartFairAI::needsOffensiveExpansion(const EconomyState& eco) const
     if(!hasReachableEnemies && !hasReachableEnemyWarehouse)
         return false;
 
-    const bool pushingToEnemyHq = hasVisibleUnreachableEnemyHq();
-    const bool targetInRange = hasEnemyTargetInSoldierAttackRange();
     if(!pushingToEnemyHq && targetInRange && eco.hqGenerals < 2u && freeTroops < 6u)
         return false;
 
@@ -7385,6 +7502,8 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     std::vector<ManagedMilitary> others;
     unsigned frontGeneralDeficit = 0u;
     unsigned frontNonGeneralsCount = 0u;
+    const bool concentrateToFront =
+      activeFront && (getFrontStagnationGF() >= ATTACK_STALEMATE_CONCENTRATE_GF || isDepletedEndgame());
 
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
@@ -7394,7 +7513,8 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         const MapPoint pos = mil->getPos();
         const BuildingType bt = mil->getBuildingType();
         const bool frontline = isFrontlineBuilding(pos);
-        const bool earlyWarning = !frontline && bt == BuildingType::Fortress && isForwardEarlyWarningFortress(mil);
+        const bool earlyWarning =
+          !concentrateToFront && !frontline && bt == BuildingType::Fortress && isForwardEarlyWarningFortress(mil);
         const unsigned frontDist = distanceToNearestOwnFrontline(pos);
         const unsigned cap = mil->getMaxTroopsCt();
         unsigned targetCount = 1u;
@@ -7410,6 +7530,11 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
                 targetCount = 1u;
             else
                 targetCount = cap;
+        } else if(concentrateToFront)
+        {
+            // Im Patt oder Endspiel alle Hinterland-/Fruehwarn-Reserven auf 1 Wachposten drosseln,
+            // damit die uebrigen Soldaten an die akute Front nachruecken
+            targetCount = 1u;
         } else if(bt == BuildingType::Fortress)
         {
             if(earlyWarning)
@@ -7463,11 +7588,14 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     if(trainingFort && !trainingFort->isNewBuilt() && !trainingFort->isBeingCaptured())
     {
         const unsigned cap = trainingFort->getMaxTroopsCt();
+        std::array<unsigned, 5> trainingByRank = {0u, 0u, 0u, 0u, 0u};
         unsigned currentNonGenerals = 0u;
         unsigned currentGenerals = 0u;
         for(const nofPassiveSoldier& soldier : trainingFort->getTroops())
         {
-            if(static_cast<unsigned>(soldier.getRank()) >= 4u)
+            const unsigned rank = std::min(4u, static_cast<unsigned>(soldier.getRank()));
+            ++trainingByRank[rank];
+            if(rank >= 4u)
                 ++currentGenerals;
             else
                 ++currentNonGenerals;
@@ -7480,12 +7608,41 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
           trainingFortOnFront ? std::min((trainEnemyLandDist <= 18u) ? 6u : 4u, cap) : 0u;
         const bool holdActive = (currentGF < trainingRotationHoldUntilGF_);
 
+        const bool drainInactiveBacklandTrainingFort =
+          concentrateToFront && !trainingFortOnFront
+          && (!trainingPipelineActive
+              || (!producingRecruits && currentNonGenerals == 0u && realHqNonGenerals == 0u
+                  && frontNonGeneralsCount == 0u));
+
         const bool pushBacklandGenerals =
           !trainingFortOnFront
-          && (frontGeneralDeficit > 0u || realHqNonGenerals > 0u
+          && (frontGeneralDeficit > 0u || realHqNonGenerals > 0u || concentrateToFront
               || (trainingPipelineActive && (producingRecruits || frontNonGeneralsCount > 0u)));
 
-        if(pushBacklandGenerals)
+        if(drainInactiveBacklandTrainingFort)
+        {
+            // Patt/Endspiel mit inaktiver Ausbildungsburg im Hinterland: bis auf 1 schwachen Wachposten
+            // alle Soldaten (auch Nicht-Generaele) an die Front abziehen
+            std::array<unsigned, 5> limits = {0u, 0u, 0u, 0u, 0u};
+            unsigned keepRank = 0u;
+            for(unsigned r = 0u; r < 5u; ++r)
+            {
+                if(trainingByRank[r] > 0u)
+                {
+                    keepRank = r;
+                    break;
+                }
+            }
+            limits[keepRank] = 1u;
+            trainingHeldGeneralLimit_ = limits[4];
+            trainingRotationHoldUntilGF_ = 0u;
+            setBuildingTroopLimits(trainingFort, limits);
+
+            const unsigned maxCanLeave = (currentTotal > 1u) ? (currentTotal - 1u) : 0u;
+            const unsigned vacatedGenerals = (currentGenerals > limits[4]) ? (currentGenerals - limits[4]) : 0u;
+            outgoingTrainingGenerals = std::min(vacatedGenerals, maxCanLeave);
+            trainingOpenSlots = 0u;
+        } else if(pushBacklandGenerals)
         {
             // Sichere Hinterland-Ausbildungsburg: fertige Generaele sofort an HQ/Front abgeben
             // (Engine behaelt bei troops.size() == 1 stets mind. 1 Soldaten drin) und alle
@@ -7876,7 +8033,20 @@ void SmartFairAI::evaluateTacticalAttacks()
     if(enemyMils.empty() && enemyWhs.empty())
     {
         frontContactStartGF_ = 0u;
+        lastObservedEnemyTargetCount_ = 0u;
+        lastObservedOwnMilCount_ = 0u;
         return;
+    }
+
+    // Echten Durchbruch erkennen (Feindziel zerstoert/erobert ohne eigenen Gebaeudeverlust -> Patt-Timer zuruecksetzen)
+    const unsigned curEnemyTargetCount = static_cast<unsigned>(enemyMils.size() + enemyWhs.size());
+    const unsigned curOwnMilCount = static_cast<unsigned>(aii.getMilitaryBuildings().size());
+    if(frontContactStartGF_ > 0u)
+    {
+        if(curEnemyTargetCount < lastObservedEnemyTargetCount_ && curOwnMilCount >= lastObservedOwnMilCount_)
+            lastFrontProgressGF_ = currentGF_;
+        lastObservedEnemyTargetCount_ = curEnemyTargetCount;
+        lastObservedOwnMilCount_ = curOwnMilCount;
     }
 
     // Pruefen, ob mindestens ein sichtbares Ziel ueberhaupt in Angriffsreichweite unserer Soldaten liegt
@@ -7884,27 +8054,55 @@ void SmartFairAI::evaluateTacticalAttacks()
         return;
 
     if(frontContactStartGF_ == 0u)
+    {
         frontContactStartGF_ = currentGF_;
+        lastObservedEnemyTargetCount_ = curEnemyTargetCount;
+        lastObservedOwnMilCount_ = curOwnMilCount;
+    }
 
-    // Anti-Blockade / Lategame-Pattbrecher: benoetigtes Kampfkraftverhaeltnis sinkt bei laengerem Stillstand
-    const unsigned referenceGF = std::max(lastAttackGF_, frontContactStartGF_);
-    const unsigned stagnationGF = (currentGF_ >= referenceGF) ? (currentGF_ - referenceGF) : 0u;
+    // Anti-Blockade / Lategame-Pattbrecher: benoetigtes Kampfkraftverhaeltnis sinkt gestuft bei Stillstand
+    const unsigned stagnationGF = getFrontStagnationGF();
+    const bool depletedEndgame = isDepletedEndgame();
+    const bool allowAttrition =
+      (lastAttritionAttackGF_ == 0u)
+      || (currentGF_ >= lastAttritionAttackGF_ && (currentGF_ - lastAttritionAttackGF_) >= ATTACK_ATTRITION_COOLDOWN_GF);
 
     double requiredRatio = 1.45;
     if(stagnationGF >= ATTACK_STALEMATE_BREAK_GF)
     {
-        requiredRatio = 1.05;
+        requiredRatio = 1.00;
     } else if(stagnationGF >= ATTACK_STALEMATE_SOFT_GF)
     {
         const double t = static_cast<double>(stagnationGF - ATTACK_STALEMATE_SOFT_GF)
                          / static_cast<double>(ATTACK_STALEMATE_BREAK_GF - ATTACK_STALEMATE_SOFT_GF);
-        requiredRatio = 1.45 - t * 0.25; // 1.45 -> 1.20
+        requiredRatio = 1.45 - t * 0.30; // 1.45 -> 1.15
     }
 
-    MapPoint bestTargetPos = MapPoint::invalid();
-    double bestScore = 0.0;
-    unsigned bestAttackCount = 0u;
-    bool bestTargetIsHq = false;
+    struct AttackCandidate
+    {
+        MapPoint pos = MapPoint::invalid();
+        double score = 0.0;
+        unsigned attackCount = 0u;
+        bool isHq = false;
+        bool isAttrition = false;
+    };
+
+    AttackCandidate bestNormal;
+    AttackCandidate bestAttrition;
+
+    const auto considerCandidate = [&](MapPoint pos, double score, unsigned waveCount, bool isHq, bool isAttrition) {
+        if(score <= 0.0 || waveCount == 0u)
+            return;
+        AttackCandidate& slot = isAttrition ? bestAttrition : bestNormal;
+        if(score > slot.score)
+        {
+            slot.pos = pos;
+            slot.score = score;
+            slot.attackCount = waveCount;
+            slot.isHq = isHq;
+            slot.isAttrition = isAttrition;
+        }
+    };
 
     // 1. Sichtbare feindliche Militaergebaeude bewerten (inkl. strategischer Prioritaet: HQ-Schneise -> Katapult -> Minen -> Lager)
     for(const nobMilitary* enemyMil : enemyMils)
@@ -7916,14 +8114,10 @@ void SmartFairAI::evaluateTacticalAttacks()
             continue;
 
         unsigned waveCount = 0u;
-        const double score = scoreAttackTarget(enemyMil, requiredRatio, stagnationGF, waveCount);
-        if(score > bestScore && waveCount > 0u)
-        {
-            bestScore = score;
-            bestTargetPos = pos;
-            bestAttackCount = waveCount;
-            bestTargetIsHq = false;
-        }
+        bool isAttrition = false;
+        const double score = scoreAttackTarget(enemyMil, requiredRatio, stagnationGF, depletedEndgame, allowAttrition,
+                                               waveCount, isAttrition);
+        considerCandidate(pos, score, waveCount, false, isAttrition);
     }
 
     // 2. Sichtbare feindliche HQs und Haefen bewerten (HQ hat hoechste Prioritaet, sobald ein Angriff moeglich ist)
@@ -7944,29 +8138,35 @@ void SmartFairAI::evaluateTacticalAttacks()
         }
 
         unsigned waveCount = 0u;
+        bool isAttrition = false;
         const double score =
-          scoreWarehouseAttackTarget(enemyWh, enemyStillHasMilitary, requiredRatio, stagnationGF, waveCount);
-        if(score > bestScore && waveCount > 0u)
-        {
-            bestScore = score;
-            bestTargetPos = pos;
-            bestAttackCount = waveCount;
-            bestTargetIsHq = (enemyWh->getBuildingType() == BuildingType::Headquarters);
-        }
+          scoreWarehouseAttackTarget(enemyWh, enemyStillHasMilitary, requiredRatio, stagnationGF, depletedEndgame,
+                                     allowAttrition, waveCount, isAttrition);
+        considerCandidate(pos, score, waveCount, (enemyWh->getBuildingType() == BuildingType::Headquarters),
+                          isAttrition);
     }
 
-    if(!bestTargetPos.isValid() || bestScore < 15.0 || bestAttackCount == 0u)
+    // Regulaere/entscheidende Angriffe haben immer Vorrang vor Zermuerbungsangriffen
+    const AttackCandidate& chosen =
+      (bestNormal.pos.isValid() && bestNormal.score >= 15.0 && bestNormal.attackCount > 0u) ? bestNormal
+                                                                                             : bestAttrition;
+    if(!chosen.pos.isValid() || chosen.score < 15.0 || chosen.attackCount == 0u)
         return;
 
-    if(aii.Attack(bestTargetPos, bestAttackCount, true))
+    if(aii.Attack(chosen.pos, chosen.attackCount, true))
     {
-        lastAttackGF_ = currentGF_;
-        const unsigned cooldown = bestTargetIsHq ? ATTACK_HQ_COOLDOWN_GF : ATTACK_TARGET_COOLDOWN_GF;
-        attackTargetCooldown_[encode(bestTargetPos)] = currentGF_ + cooldown;
+        if(chosen.isAttrition)
+            lastAttritionAttackGF_ = currentGF_;
+        else
+            lastAttackGF_ = currentGF_;
+
+        const unsigned cooldown = chosen.isHq ? ATTACK_HQ_COOLDOWN_GF : ATTACK_TARGET_COOLDOWN_GF;
+        attackTargetCooldown_[encode(chosen.pos)] = currentGF_ + cooldown;
     }
 }
 
-SmartFairAI::AttackForceSummary SmartFairAI::evaluateAvailableAttackForce(MapPoint dest, bool isHqTarget) const
+SmartFairAI::AttackForceSummary SmartFairAI::evaluateAvailableAttackForce(MapPoint dest, bool isHqTarget,
+                                                                          bool relaxReserve) const
 {
     AttackForceSummary summary;
     const nobMilitary* trainingFort = findTrainingFortress();
@@ -7980,44 +8180,46 @@ SmartFairAI::AttackForceSummary SmartFairAI::evaluateAvailableAttackForce(MapPoi
         const MapPoint milPos = mil->getPos();
         const bool frontline = isFrontlineBuilding(milPos);
 
-        // Hinterland-Ausbildungsburg bleibt normal fuer Training reserviert; bei direktem Angriff auf ein feindliches HQ
-        // duerfen ueberschuessige Soldaten oberhalb der 4er-Schutzgarde mit angreifen
-        if(mil == trainingFort && !frontline && !isHqTarget)
+        // Hinterland-Ausbildungsburg bleibt normal fuer Training reserviert; bei HQ-Angriff oder Patt/Endspiel
+        // duerfen ueberschuessige Soldaten mit angreifen
+        if(mil == trainingFort && !frontline && !isHqTarget && !relaxReserve)
             continue;
 
         const unsigned troops = mil->getNumTroops();
         unsigned minKeep = 1u;
-        if(mil == trainingFort)
+        if(!relaxReserve)
         {
-            minKeep = isHqTarget ? (frontline ? 3u : 4u) : 6u;
-        } else if(frontline)
-        {
-            bool threatenedBySecondEnemy = false;
-            if(getLandDistanceToEnemyMilitary(milPos) <= 22u)
+            if(mil == trainingFort)
             {
-                for(const nobMilitary* otherEnemy : visibleEnemies)
+                minKeep = isHqTarget ? (frontline ? 3u : 4u) : 6u;
+            } else if(frontline)
+            {
+                bool threatenedBySecondEnemy = false;
+                if(getLandDistanceToEnemyMilitary(milPos) <= 22u)
                 {
-                    if(!otherEnemy || otherEnemy->isBeingCaptured() || otherEnemy->getPos() == dest)
-                        continue;
-                    if(otherEnemy->getNumTroops() >= 2u && gwb.calcDistance(milPos, otherEnemy->getPos()) <= 15u)
+                    for(const nobMilitary* otherEnemy : visibleEnemies)
                     {
-                        threatenedBySecondEnemy = true;
-                        break;
+                        if(!otherEnemy || otherEnemy->isBeingCaptured() || otherEnemy->getPos() == dest)
+                            continue;
+                        if(otherEnemy->getNumTroops() >= 2u && gwb.calcDistance(milPos, otherEnemy->getPos()) <= 15u)
+                        {
+                            threatenedBySecondEnemy = true;
+                            break;
+                        }
                     }
                 }
-            }
 
-            if(isHqTarget)
-            {
                 const BuildingType bt = mil->getBuildingType();
-                minKeep = (threatenedBySecondEnemy && bt == BuildingType::Fortress) ? 2u : 1u;
-            } else if(threatenedBySecondEnemy)
-            {
-                const BuildingType bt = mil->getBuildingType();
-                minKeep = (bt == BuildingType::Fortress) ? 4u : ((bt == BuildingType::Watchtower) ? 3u : 2u);
-            } else
-            {
-                minKeep = 2u;
+                if(isHqTarget)
+                {
+                    minKeep = (threatenedBySecondEnemy && bt == BuildingType::Fortress) ? 2u : 1u;
+                } else if(threatenedBySecondEnemy)
+                {
+                    minKeep = (bt == BuildingType::Fortress) ? 4u : ((bt == BuildingType::Watchtower) ? 3u : 2u);
+                } else
+                {
+                    minKeep = (bt == BuildingType::Barracks) ? 1u : 2u;
+                }
             }
         }
 
@@ -8112,32 +8314,43 @@ double SmartFairAI::computeStrategicTargetBonus(MapPoint targetPos, uint8_t enem
 }
 
 double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, double requiredRatio, unsigned stagnationGF,
-                                      unsigned& outAttackCount) const
+                                      bool depletedEndgame, bool allowAttrition, unsigned& outAttackCount,
+                                      bool& outIsAttrition) const
 {
     outAttackCount = 0u;
+    outIsAttrition = false;
     if(!enemyMil || enemyMil->isBeingCaptured())
-        return 0.0;
-
-    const MapPoint pos = enemyMil->getPos();
-    const AttackForceSummary force = evaluateAvailableAttackForce(pos, false);
-    if(force.totalSoldiers == 0u)
         return 0.0;
 
     // Echte Verteidiger-Kampfkraft nach Rang berechnen (9 Gefreite != 9 Generaele!)
     unsigned defenders = 0u;
     double defPower = 0.0;
+    double strongestDefPower = 0.0;
     for(const nofPassiveSoldier& soldier : enemyMil->getTroops())
     {
         ++defenders;
-        defPower += getSoldierCombatPower(static_cast<unsigned>(soldier.getRank()));
+        const double p = getSoldierCombatPower(static_cast<unsigned>(soldier.getRank()));
+        defPower += p;
+        strongestDefPower = std::max(strongestDefPower, p);
     }
-    const double effectiveDefPower = std::max(1.5, defPower);
+
+    const MapPoint pos = enemyMil->getPos();
+    const bool relaxReserve = (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) || depletedEndgame || (defenders == 0u);
+    const AttackForceSummary force = evaluateAvailableAttackForce(pos, false, relaxReserve);
+    if(force.totalSoldiers == 0u)
+        return 0.0;
+
+    const double effectiveDefPower = (defenders == 0u) ? 0.5 : std::max(1.0, defPower);
+    const double avgDefPower = (defenders > 0u) ? (defPower / static_cast<double>(defenders)) : 0.0;
+    const double bestAttackerPower = force.powersDescending.empty() ? 0.0 : force.powersDescending.front();
     const double powerRatio = force.totalPower / effectiveDefPower;
     const bool goldActive = hasActiveGoldEconomy();
 
-    const bool stalemateBreak =
-      (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (force.strongSoldiers >= 10u || force.totalSoldiers >= 12u)
-      && (powerRatio >= 1.05);
+    // 1. Opportunistische Kleingruppen- & Standardangriffe
+    const bool smallTargetStrike =
+      (defenders == 0u)
+      || (defenders == 1u && ((force.totalSoldiers >= 2u && powerRatio >= 1.25) || (powerRatio >= 1.45)))
+      || (defenders == 2u && force.strongSoldiers >= 2u && powerRatio >= 1.80);
     const bool strongAssault =
       (force.strongSoldiers >= 3u || force.generals >= 2u) && (force.totalSoldiers >= defenders + 1u)
       && (powerRatio >= requiredRatio);
@@ -8148,23 +8361,65 @@ double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, double requir
     const bool earlyOpportunism =
       (defenders <= 2u) && (effectiveDefPower <= 3.0) && (force.totalSoldiers >= 4u) && (powerRatio >= 1.80);
 
-    if(!strongAssault && !goldlessAssault && !overwhelmingAssault && !earlyOpportunism && !stalemateBreak)
+    // 2. Gestufter Pattbrecher (unabhaengig von Mindest-Truppenzahl)
+    const bool softStalemateStrike =
+      (stagnationGF >= ATTACK_STALEMATE_SOFT_GF) && (force.totalSoldiers >= 2u) && (powerRatio >= requiredRatio);
+    const bool stalemateDecisive = (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (powerRatio >= 1.0);
+
+    const bool decisive = smallTargetStrike || strongAssault || goldlessAssault || overwhelmingAssault
+                          || earlyOpportunism || softStalemateStrike || stalemateDecisive;
+
+    // 3. Zermuerbung / Endspiel-Durchbruch (auch mit 1-2 Soldaten)
+    const bool stalemateRankAdvantage =
+      (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (defenders > 0u) && (bestAttackerPower > avgDefPower);
+    const bool attritionEligible = (stagnationGF >= ATTACK_STALEMATE_ATTRITION_GF) || depletedEndgame;
+    const bool competitiveDuellist =
+      (defenders == 0u) || (bestAttackerPower >= avgDefPower) || (bestAttackerPower >= strongestDefPower * 0.70);
+    const bool attritionAssault =
+      allowAttrition
+      && (stalemateRankAdvantage
+          || (attritionEligible && (competitiveDuellist || stagnationGF >= ATTACK_STALEMATE_DESPERATE_GF)));
+
+    if(!decisive && !attritionAssault)
         return 0.0;
 
-    // Passende Wellengroesse berechnen (ausreichende Uebermacht, bei Pattbrecher voller Durchbruch)
-    const double targetWavePower = effectiveDefPower * std::max(1.85, requiredRatio + 0.35);
-    const unsigned minWaveSize = stalemateBreak ? std::min(force.totalSoldiers, std::max(12u, defenders * 2u + 4u))
-                                                : std::max(4u, defenders + 2u);
-    double accumPower = 0.0;
-    unsigned waveCount = 0u;
-    for(const double p : force.powersDescending)
+    if(!decisive)
     {
-        accumPower += p;
-        ++waveCount;
-        if(waveCount >= minWaveSize && accumPower >= targetWavePower)
-            break;
+        outIsAttrition = true;
+        outAttackCount = force.totalSoldiers;
+
+        // Bei Zermuerbung das relativ schwaechste erreichbare Ziel bevorzugen
+        double score = 20.0 + 100.0 / (1.0 + effectiveDefPower * 0.35);
+        score += std::min(40.0, powerRatio * 30.0);
+        score += computeStrategicTargetBonus(pos, gwb.getNode(pos).owner) * 0.25;
+        const unsigned whDist = distanceToNearestStorehouse(pos);
+        if(whDist < 30u)
+            score += static_cast<double>(30u - whDist) * 0.4;
+        return score;
     }
-    outAttackCount = std::min(force.totalSoldiers, std::max(waveCount, std::min(force.totalSoldiers, minWaveSize)));
+
+    // Passende Wellengroesse berechnen (ausreichende Uebermacht, bei Pattbrecher voller Durchbruch)
+    if(stalemateDecisive)
+    {
+        outAttackCount = force.totalSoldiers;
+    } else if(defenders == 0u)
+    {
+        outAttackCount = std::min(force.totalSoldiers, 2u);
+    } else
+    {
+        const double targetWavePower = effectiveDefPower * std::max(1.85, requiredRatio + 0.35);
+        const unsigned minWaveSize = std::min(force.totalSoldiers, std::max(4u, defenders + 2u));
+        double accumPower = 0.0;
+        unsigned waveCount = 0u;
+        for(const double p : force.powersDescending)
+        {
+            accumPower += p;
+            ++waveCount;
+            if(waveCount >= minWaveSize && accumPower >= targetWavePower)
+                break;
+        }
+        outAttackCount = std::max(1u, std::min(force.totalSoldiers, std::max(waveCount, minWaveSize)));
+    }
 
     double score = 20.0;
     switch(enemyMil->getBuildingType())
@@ -8189,10 +8444,12 @@ double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, double requir
 }
 
 double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary,
-                                               double requiredRatio, unsigned stagnationGF,
-                                               unsigned& outAttackCount) const
+                                               double requiredRatio, unsigned stagnationGF, bool depletedEndgame,
+                                               bool allowAttrition, unsigned& outAttackCount,
+                                               bool& outIsAttrition) const
 {
     outAttackCount = 0u;
+    outIsAttrition = false;
     if(!enemyWh)
         return 0.0;
 
@@ -8200,41 +8457,50 @@ double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, 
     if(bt == BuildingType::Storehouse)
         return 0.0;
 
-    const bool isHq = (bt == BuildingType::Headquarters);
-    const MapPoint pos = enemyWh->getPos();
-    const AttackForceSummary force = evaluateAvailableAttackForce(pos, isHq);
-    if(force.totalSoldiers == 0u)
-        return 0.0;
-
     constexpr std::array<Job, 5> soldierJobs = {
       Job::Private, Job::PrivateFirstClass, Job::Sergeant, Job::Officer, Job::General};
 
     unsigned totalDefenders = 0u;
     double defPower = 0.0;
+    double strongestDefPower = 0.0;
     for(unsigned r = 0u; r < 5u; ++r)
     {
         const unsigned count = enemyWh->getNumRealFigures(soldierJobs[r]);
+        if(count == 0u)
+            continue;
         totalDefenders += count;
-        defPower += static_cast<double>(count) * getSoldierCombatPower(r);
+        const double p = getSoldierCombatPower(r);
+        defPower += static_cast<double>(count) * p;
+        strongestDefPower = std::max(strongestDefPower, p);
     }
 
-    const double minFloor = isHq ? ((totalDefenders == 0u) ? 1.0 : ((totalDefenders <= 2u) ? 2.0 : 4.0)) : 4.5;
-    const double effectiveDefPower = std::max(minFloor, defPower);
+    const bool isHq = (bt == BuildingType::Headquarters);
+    const MapPoint pos = enemyWh->getPos();
+    const bool relaxReserve = (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) || depletedEndgame || !enemyHasMilitary
+                              || (totalDefenders == 0u);
+    const AttackForceSummary force = evaluateAvailableAttackForce(pos, isHq, relaxReserve);
+    if(force.totalSoldiers == 0u)
+        return 0.0;
+
+    const double effectiveDefPower = (totalDefenders == 0u) ? 0.5 : std::max(isHq ? 1.0 : 2.0, defPower);
+    const double avgDefPower = (totalDefenders > 0u) ? (defPower / static_cast<double>(totalDefenders)) : 0.0;
+    const double bestAttackerPower = force.powersDescending.empty() ? 0.0 : force.powersDescending.front();
     const double powerRatio = force.totalPower / effectiveDefPower;
     const unsigned minAttackers = 5u;
     const bool goldActive = hasActiveGoldEconomy();
 
+    // 1. Sofortige Chancen & regulaere Angriffe (inkl. 1-Soldat-Zugriff auf leeres HQ/Hafen)
+    const bool emptyCapture = (totalDefenders == 0u);
     const bool weakHqOpportunism =
-      isHq && (totalDefenders <= 2u) && (force.totalSoldiers >= std::max(2u, totalDefenders + 1u))
-      && (powerRatio >= 1.30);
+      isHq && (totalDefenders <= 2u) && (powerRatio >= 1.20)
+      && ((force.totalSoldiers >= totalDefenders + 1u) || (bestAttackerPower > avgDefPower));
     const bool hqDirectKill =
       isHq && (force.totalSoldiers >= std::max(4u, totalDefenders + 2u))
       && (powerRatio >= std::max(1.25, requiredRatio - 0.10));
-    const bool hqStalemateBreak =
-      isHq && (stagnationGF >= ATTACK_STALEMATE_SOFT_GF) && (force.strongSoldiers >= 6u || force.totalSoldiers >= 8u)
-      && (powerRatio >= 1.05);
-    const bool finalPush = !enemyHasMilitary && (force.strongSoldiers >= 8u || force.totalSoldiers >= 10u)
-                           && (powerRatio >= 0.95 || stagnationGF >= ATTACK_STALEMATE_SOFT_GF);
+    const bool hqSoftStalemate =
+      isHq && (stagnationGF >= ATTACK_STALEMATE_SOFT_GF) && (force.totalSoldiers >= 2u) && (powerRatio >= 1.10);
+    const bool stalemateDecisive = (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (powerRatio >= 1.0);
+    const bool finalPushDecisive = !enemyHasMilitary && (powerRatio >= 1.0);
     const bool strongAssault =
       (force.strongSoldiers >= 4u || force.generals >= 3u) && (force.totalSoldiers >= minAttackers)
       && (powerRatio >= requiredRatio);
@@ -8244,30 +8510,61 @@ double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, 
     const bool overwhelmingAssault =
       (force.totalSoldiers >= std::max(10u, totalDefenders + 6u)) && (powerRatio >= requiredRatio + 0.50);
 
-    if(!weakHqOpportunism && !hqDirectKill && !hqStalemateBreak && !strongAssault && !goldlessAssault
-       && !overwhelmingAssault && !finalPush)
-    {
+    const bool decisive = emptyCapture || weakHqOpportunism || hqDirectKill || hqSoftStalemate || stalemateDecisive
+                          || finalPushDecisive || strongAssault || goldlessAssault || overwhelmingAssault;
+
+    // 2. Zermuerbung / finaler Durchbruch gegen HQ/Hafen (ab 1 Soldat)
+    const bool finalPushAttrition =
+      !enemyHasMilitary && (stagnationGF >= ATTACK_FINAL_PUSH_STAGNATION_GF || depletedEndgame);
+    const bool stalemateRankAdvantage =
+      (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (totalDefenders > 0u) && (bestAttackerPower > avgDefPower);
+    const bool attritionEligible = (stagnationGF >= ATTACK_STALEMATE_ATTRITION_GF) || depletedEndgame;
+    const bool competitiveDuellist =
+      (totalDefenders == 0u) || (bestAttackerPower >= avgDefPower) || (bestAttackerPower >= strongestDefPower * 0.70);
+    const bool warehouseAttrition =
+      allowAttrition
+      && (finalPushAttrition || stalemateRankAdvantage
+          || (attritionEligible && (competitiveDuellist || stagnationGF >= ATTACK_STALEMATE_DESPERATE_GF)));
+
+    if(!decisive && !warehouseAttrition)
         return 0.0;
+
+    if(!decisive)
+    {
+        outIsAttrition = true;
+        outAttackCount = force.totalSoldiers;
+
+        double score = isHq ? (enemyHasMilitary ? 220.0 : 340.0) : 35.0;
+        score += 100.0 / (1.0 + effectiveDefPower * (isHq ? 0.25 : 0.35));
+        score += std::min(40.0, powerRatio * 30.0);
+        const unsigned whDist = distanceToNearestStorehouse(pos);
+        if(whDist < 30u)
+            score += static_cast<double>(30u - whDist) * 0.5;
+        return score;
     }
 
-    if(isHq || finalPush)
+    if(isHq || !enemyHasMilitary || stalemateDecisive)
     {
-        // Beim HQ-Angriff maximale verfuegbare Welle schicken, um den Gegner direkt auszuschalten
+        // Beim HQ-Angriff / finalen Durchbruch maximale verfuegbare Welle schicken, um den Gegner direkt auszuschalten
         outAttackCount = force.totalSoldiers;
+    } else if(totalDefenders == 0u)
+    {
+        outAttackCount = std::min(force.totalSoldiers, 2u);
     } else
     {
         const double targetWavePower = effectiveDefPower * std::max(1.75, requiredRatio + 0.30);
+        const unsigned minWave = std::min(force.totalSoldiers, minAttackers);
         double accumPower = 0.0;
         unsigned waveCount = 0u;
         for(const double p : force.powersDescending)
         {
             accumPower += p;
             ++waveCount;
-            if(waveCount >= minAttackers && accumPower >= targetWavePower)
+            if(waveCount >= minWave && accumPower >= targetWavePower)
                 break;
         }
-        outAttackCount =
-          std::min(force.totalSoldiers, std::max(waveCount, std::min(force.totalSoldiers, totalDefenders + 6u)));
+        outAttackCount = std::max(
+          1u, std::min(force.totalSoldiers, std::max(waveCount, std::min(force.totalSoldiers, totalDefenders + 6u))));
     }
 
     double score = isHq ? (enemyHasMilitary ? 240.0 : 340.0) : 55.0;

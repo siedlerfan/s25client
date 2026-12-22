@@ -167,6 +167,9 @@ private:
     bool needsMountainExpansion(const EconomyState& eco) const;
     bool hasActiveGoldEconomy() const;
     bool hasActiveTrainingPipeline() const;
+    bool hasActiveSoldierProduction() const;
+    bool isDepletedEndgame() const;
+    unsigned getFrontStagnationGF() const;
     bool hasEnemyTargetInSoldierAttackRange() const;
     bool hasVisibleUnreachableEnemyHq() const;
     bool needsOffensiveExpansion(const EconomyState& eco) const;
@@ -252,12 +255,15 @@ private:
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
     void manageMilitaryAndCoins(unsigned currentGF, const EconomyState& eco);
     void evaluateTacticalAttacks();
-    AttackForceSummary evaluateAvailableAttackForce(MapPoint dest, bool isHqTarget = false) const;
+    AttackForceSummary evaluateAvailableAttackForce(MapPoint dest, bool isHqTarget = false,
+                                                    bool relaxReserve = false) const;
     double computeStrategicTargetBonus(MapPoint targetPos, uint8_t enemyOwner) const;
     double scoreAttackTarget(const nobMilitary* enemyMil, double requiredRatio, unsigned stagnationGF,
-                             unsigned& outAttackCount) const;
+                             bool depletedEndgame, bool allowAttrition, unsigned& outAttackCount,
+                             bool& outIsAttrition) const;
     double scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary, double requiredRatio,
-                                      unsigned stagnationGF, unsigned& outAttackCount) const;
+                                      unsigned stagnationGF, bool depletedEndgame, bool allowAttrition,
+                                      unsigned& outAttackCount, bool& outIsAttrition) const;
 
     double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
@@ -338,7 +344,11 @@ private:
     unsigned lastMilitarySettingsGF_ = 0u;
     unsigned lastMountainProbeGF_ = 0u;
     unsigned lastAttackGF_ = 0u;
+    unsigned lastAttritionAttackGF_ = 0u;
+    unsigned lastFrontProgressGF_ = 0u;
     unsigned frontContactStartGF_ = 0u;
+    unsigned lastObservedEnemyTargetCount_ = 0u;
+    unsigned lastObservedOwnMilCount_ = 0u;
     bool militarySettingsApplied_ = false;
     bool buildOrderApplied_ = false;
 
