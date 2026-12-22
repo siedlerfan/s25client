@@ -146,6 +146,8 @@ private:
     bool hasClaimableGoldForInfra() const;
     bool hasMintOrSite() const;
     bool hasDedicatedTrainingFortressOrSite() const;
+    bool hasRealTrainingFortress() const;
+    bool hasTrainingWatchtowerOrSite() const;
     bool isBacklandBeingClearedForFortress() const;
     bool hasAnyCastleSpot() const;
     bool shouldBuildBorderTrainingFortress(const EconomyState& eco) const;
@@ -199,6 +201,8 @@ private:
 
     const nobMilitary* findMilitaryFortressAt(MapPoint pos) const;
     bool hasFortressSiteAt(MapPoint pos) const;
+    const nobMilitary* findMilitaryBuildingAt(MapPoint pos) const;
+    bool hasMilitarySiteAt(MapPoint pos) const;
     void updateTrainingFortress();
     const nobMilitary* findTrainingFortress() const;
 
@@ -222,6 +226,9 @@ private:
     bool isNearAnyFarm(MapPoint pos, unsigned radius) const;
     bool isRoadPathSafeForFarms(MapPoint startFlagPos, MapPoint endFlagPos,
                                const std::vector<Direction>& route) const;
+    bool isRoadPathSafeForReservedTrainingCastle(MapPoint startFlagPos, MapPoint endFlagPos,
+                                                 const std::vector<Direction>& route,
+                                                 MapPoint ignoredCastlePos = MapPoint::invalid()) const;
     bool routePassesThrough(MapPoint startFlagPos, const std::vector<Direction>& route, MapPoint forbidden) const;
     bool canSafelyPlaceSplitFlag(MapPoint pos) const;
     bool connectBuildingToRoadNetwork(MapPoint buildingPos, bool allowFallback = false);
@@ -292,6 +299,7 @@ private:
     const std::vector<MapPoint>& getUnclaimedOreSignPoints() const;
     const std::vector<MapPoint>& getEnemyBorderPoints() const;
     const std::vector<MapPoint>& getMainNetworkFlagPositions() const;
+    const std::vector<MapPoint>& getReservedTrainingCastleSpots() const;
     const std::vector<const noFlag*>& getOwnedFlags() const;
     std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
     std::vector<const nobMilitary*> findReachableEnemyMilitaryBuildings() const;
@@ -367,6 +375,7 @@ private:
     mutable std::vector<MapPoint> unclaimedOreSignCache_;
     mutable std::vector<MapPoint> enemyBorderCache_;
     mutable std::vector<MapPoint> mainFlagPosCache_;
+    mutable std::vector<MapPoint> reservedTrainingCastleSpots_;
     mutable std::vector<const noFlag*> ownedFlagsCache_;
     mutable std::unordered_map<unsigned, BuildingType> knownOreSpots_;
     mutable unsigned accessibleGraniteCache_ = 0u;
