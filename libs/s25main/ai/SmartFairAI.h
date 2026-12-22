@@ -259,11 +259,11 @@ private:
                                                     bool relaxReserve = false) const;
     double computeStrategicTargetBonus(MapPoint targetPos, uint8_t enemyOwner) const;
     double scoreAttackTarget(const nobMilitary* enemyMil, double requiredRatio, unsigned stagnationGF,
-                             bool depletedEndgame, bool allowAttrition, unsigned& outAttackCount,
+                             bool depletedEndgame, bool activeBuildup, bool allowAttrition, unsigned& outAttackCount,
                              bool& outIsAttrition) const;
     double scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary, double requiredRatio,
-                                      unsigned stagnationGF, bool depletedEndgame, bool allowAttrition,
-                                      unsigned& outAttackCount, bool& outIsAttrition) const;
+                                      unsigned stagnationGF, bool depletedEndgame, bool activeBuildup,
+                                      bool allowAttrition, unsigned& outAttackCount, bool& outIsAttrition) const;
 
     double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;

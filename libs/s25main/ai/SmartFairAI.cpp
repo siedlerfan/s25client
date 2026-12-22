@@ -102,13 +102,13 @@ constexpr unsigned FRONT_ROTATION_COOLDOWN_GF = 75u;
 constexpr unsigned MILITARY_SETTINGS_REAPPLY_GF = 600u;
 constexpr unsigned ATTACK_TARGET_COOLDOWN_GF = 250u;
 constexpr unsigned ATTACK_HQ_COOLDOWN_GF = 100u;
-constexpr unsigned ATTACK_STALEMATE_SOFT_GF = 1500u;
-constexpr unsigned ATTACK_STALEMATE_CONCENTRATE_GF = 2000u;
-constexpr unsigned ATTACK_STALEMATE_BREAK_GF = 3000u;
-constexpr unsigned ATTACK_STALEMATE_ATTRITION_GF = 4500u;
-constexpr unsigned ATTACK_STALEMATE_DESPERATE_GF = 6000u;
-constexpr unsigned ATTACK_ATTRITION_COOLDOWN_GF = 450u;
-constexpr unsigned ATTACK_FINAL_PUSH_STAGNATION_GF = 900u;
+constexpr unsigned ATTACK_STALEMATE_SOFT_GF = 4500u;
+constexpr unsigned ATTACK_STALEMATE_CONCENTRATE_GF = 6000u;
+constexpr unsigned ATTACK_STALEMATE_BREAK_GF = 10000u;
+constexpr unsigned ATTACK_STALEMATE_ATTRITION_GF = 15000u;
+constexpr unsigned ATTACK_STALEMATE_DESPERATE_GF = 24000u;
+constexpr unsigned ATTACK_ATTRITION_COOLDOWN_GF = 750u;
+constexpr unsigned ATTACK_FINAL_PUSH_STAGNATION_GF = 1800u;
 
 template<int N>
 struct ApiPriorityTag : ApiPriorityTag<N - 1>
@@ -8062,7 +8062,8 @@ void SmartFairAI::evaluateTacticalAttacks()
 
     // Anti-Blockade / Lategame-Pattbrecher: benoetigtes Kampfkraftverhaeltnis sinkt gestuft bei Stillstand
     const unsigned stagnationGF = getFrontStagnationGF();
-    const bool depletedEndgame = isDepletedEndgame();
+    const bool activeBuildup = hasActiveSoldierProduction();
+    const bool depletedEndgame = !activeBuildup && isDepletedEndgame();
     const bool allowAttrition =
       (lastAttritionAttackGF_ == 0u)
       || (currentGF_ >= lastAttritionAttackGF_ && (currentGF_ - lastAttritionAttackGF_) >= ATTACK_ATTRITION_COOLDOWN_GF);
@@ -8115,8 +8116,8 @@ void SmartFairAI::evaluateTacticalAttacks()
 
         unsigned waveCount = 0u;
         bool isAttrition = false;
-        const double score = scoreAttackTarget(enemyMil, requiredRatio, stagnationGF, depletedEndgame, allowAttrition,
-                                               waveCount, isAttrition);
+        const double score = scoreAttackTarget(enemyMil, requiredRatio, stagnationGF, depletedEndgame, activeBuildup,
+                                               allowAttrition, waveCount, isAttrition);
         considerCandidate(pos, score, waveCount, false, isAttrition);
     }
 
@@ -8141,7 +8142,7 @@ void SmartFairAI::evaluateTacticalAttacks()
         bool isAttrition = false;
         const double score =
           scoreWarehouseAttackTarget(enemyWh, enemyStillHasMilitary, requiredRatio, stagnationGF, depletedEndgame,
-                                     allowAttrition, waveCount, isAttrition);
+                                     activeBuildup, allowAttrition, waveCount, isAttrition);
         considerCandidate(pos, score, waveCount, (enemyWh->getBuildingType() == BuildingType::Headquarters),
                           isAttrition);
     }
@@ -8314,8 +8315,8 @@ double SmartFairAI::computeStrategicTargetBonus(MapPoint targetPos, uint8_t enem
 }
 
 double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, double requiredRatio, unsigned stagnationGF,
-                                      bool depletedEndgame, bool allowAttrition, unsigned& outAttackCount,
-                                      bool& outIsAttrition) const
+                                      bool depletedEndgame, bool activeBuildup, bool allowAttrition,
+                                      unsigned& outAttackCount, bool& outIsAttrition) const
 {
     outAttackCount = 0u;
     outIsAttrition = false;
@@ -8370,15 +8371,19 @@ double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, double requir
                           || earlyOpportunism || softStalemateStrike || stalemateDecisive;
 
     // 3. Zermuerbung / Endspiel-Durchbruch (auch mit 1-2 Soldaten)
+    // Solange Soldatenproduktion oder Gold-Ausbildung aktiv laufen, erst bei langem Stillstand zermuerben
+    const unsigned attritionThreshold = activeBuildup ? ATTACK_STALEMATE_ATTRITION_GF : ATTACK_STALEMATE_BREAK_GF;
+    const unsigned desperateThreshold =
+      activeBuildup ? ATTACK_STALEMATE_DESPERATE_GF
+                    : (depletedEndgame ? ATTACK_STALEMATE_CONCENTRATE_GF : ATTACK_STALEMATE_ATTRITION_GF);
     const bool stalemateRankAdvantage =
-      (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (defenders > 0u) && (bestAttackerPower > avgDefPower);
-    const bool attritionEligible = (stagnationGF >= ATTACK_STALEMATE_ATTRITION_GF) || depletedEndgame;
+      (stagnationGF >= attritionThreshold) && (defenders > 0u) && (bestAttackerPower > avgDefPower);
+    const bool attritionEligible = (stagnationGF >= attritionThreshold) || depletedEndgame;
     const bool competitiveDuellist =
       (defenders == 0u) || (bestAttackerPower >= avgDefPower) || (bestAttackerPower >= strongestDefPower * 0.70);
     const bool attritionAssault =
       allowAttrition
-      && (stalemateRankAdvantage
-          || (attritionEligible && (competitiveDuellist || stagnationGF >= ATTACK_STALEMATE_DESPERATE_GF)));
+      && (stalemateRankAdvantage || (attritionEligible && (competitiveDuellist || stagnationGF >= desperateThreshold)));
 
     if(!decisive && !attritionAssault)
         return 0.0;
@@ -8445,7 +8450,7 @@ double SmartFairAI::scoreAttackTarget(const nobMilitary* enemyMil, double requir
 
 double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, bool enemyHasMilitary,
                                                double requiredRatio, unsigned stagnationGF, bool depletedEndgame,
-                                               bool allowAttrition, unsigned& outAttackCount,
+                                               bool activeBuildup, bool allowAttrition, unsigned& outAttackCount,
                                                bool& outIsAttrition) const
 {
     outAttackCount = 0u;
@@ -8514,17 +8519,22 @@ double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, 
                           || finalPushDecisive || strongAssault || goldlessAssault || overwhelmingAssault;
 
     // 2. Zermuerbung / finaler Durchbruch gegen HQ/Hafen (ab 1 Soldat)
+    // Solange Soldatenproduktion oder Gold-Ausbildung aktiv laufen, erst bei langem Stillstand zermuerben
+    const unsigned attritionThreshold = activeBuildup ? ATTACK_STALEMATE_ATTRITION_GF : ATTACK_STALEMATE_BREAK_GF;
+    const unsigned desperateThreshold =
+      activeBuildup ? ATTACK_STALEMATE_DESPERATE_GF
+                    : (depletedEndgame ? ATTACK_STALEMATE_CONCENTRATE_GF : ATTACK_STALEMATE_ATTRITION_GF);
     const bool finalPushAttrition =
       !enemyHasMilitary && (stagnationGF >= ATTACK_FINAL_PUSH_STAGNATION_GF || depletedEndgame);
     const bool stalemateRankAdvantage =
-      (stagnationGF >= ATTACK_STALEMATE_BREAK_GF) && (totalDefenders > 0u) && (bestAttackerPower > avgDefPower);
-    const bool attritionEligible = (stagnationGF >= ATTACK_STALEMATE_ATTRITION_GF) || depletedEndgame;
+      (stagnationGF >= attritionThreshold) && (totalDefenders > 0u) && (bestAttackerPower > avgDefPower);
+    const bool attritionEligible = (stagnationGF >= attritionThreshold) || depletedEndgame;
     const bool competitiveDuellist =
       (totalDefenders == 0u) || (bestAttackerPower >= avgDefPower) || (bestAttackerPower >= strongestDefPower * 0.70);
     const bool warehouseAttrition =
       allowAttrition
       && (finalPushAttrition || stalemateRankAdvantage
-          || (attritionEligible && (competitiveDuellist || stagnationGF >= ATTACK_STALEMATE_DESPERATE_GF)));
+          || (attritionEligible && (competitiveDuellist || stagnationGF >= desperateThreshold)));
 
     if(!decisive && !warehouseAttrition)
         return 0.0;
