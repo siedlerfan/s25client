@@ -150,6 +150,7 @@ private:
     unsigned getFoodProductionCapacity(const EconomyState& eco) const;
     unsigned getAllowedOreMines(const EconomyState& eco) const;
     std::optional<BuildingType> selectUrgentMineReplacement(const EconomyState& eco) const;
+    std::optional<BuildingType> selectIncompleteBreadChainStep(const EconomyState& eco) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
                                                   unsigned maxOreMines = 12u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
@@ -160,6 +161,7 @@ private:
 
     bool isGoldDiscovered() const;
     bool hasClaimableGoldForInfra() const;
+    bool wantsTrainingFortress(const EconomyState& eco) const;
     bool hasMintOrSite() const;
     bool hasDedicatedTrainingFortressOrSite() const;
     bool hasRealTrainingFortress() const;
@@ -289,7 +291,7 @@ private:
                                       unsigned stagnationGF, bool depletedEndgame, bool activeBuildup,
                                       bool allowAttrition, unsigned& outAttackCount, bool& outIsAttrition) const;
 
-    double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type, bool sawmillEmergency = false) const;
+    double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type, bool extendedReach = false) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     unsigned countFarmableTilesInRadius2(MapPoint pos) const;
@@ -324,6 +326,8 @@ private:
 
     std::unordered_map<unsigned, unsigned> geologistCallHistory_;
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> militaryFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> demolishedMilitaryCooldown_;
     std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
     std::unordered_map<unsigned, unsigned> unconnectedSiteFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> blockedSiteCooldown_;

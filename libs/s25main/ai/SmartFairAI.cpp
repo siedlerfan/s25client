@@ -78,14 +78,18 @@ constexpr unsigned BLOCKED_SITE_COOLDOWN_GF = 2500u;
 constexpr unsigned TEMP_UNREACHABLE_COOLDOWN_GF = 350u;
 constexpr unsigned TEMP_UNREACHABLE_MINE_COOLDOWN_GF = 60u;
 constexpr unsigned TEMP_UNREACHABLE_SAWMILL_COOLDOWN_GF = 45u;
+constexpr unsigned TEMP_UNREACHABLE_TRAINING_COOLDOWN_GF = 60u;
 constexpr unsigned SAWMILL_DISCONNECT_GRACE_GF = 30u;
 constexpr unsigned SAWMILL_SITE_FRESH_GRACE_GF = 45u;
 constexpr unsigned SAWMILL_EMERGENCY_CANCEL_BOARDS_THRESHOLD = 5u;
 constexpr unsigned SAWMILL_EMERGENCY_METALWORKS_PAUSE_BOARDS = 8u;
+constexpr unsigned DEMOLISHED_MILITARY_COOLDOWN_GF = 3500u;
+constexpr unsigned DEMOLISHED_MILITARY_EXCLUSION_RADIUS = 9u;
+constexpr unsigned MILITARY_MIN_AGE_BEFORE_DEMOLISH_GF = 400u;
 constexpr unsigned LOST_MINE_SPOT_EXPIRY_GF = 12000u;
 constexpr unsigned LOST_MINE_GEOLOGIST_COOLDOWN_GF = 180u;
 constexpr unsigned MOUNTAIN_PROBE_COOLDOWN_GF = 180u;
-constexpr unsigned BACKLAND_CLEAR_MAX_WAIT_GF = 250u;
+constexpr unsigned BACKLAND_CLEAR_MAX_WAIT_GF = 150u;
 constexpr unsigned HQ_STAR_TARGET_ROUTES = 4u;
 constexpr unsigned HQ_STAR_ROAD_RADIUS = 15u;
 constexpr unsigned CONGESTION_FLAG_WARE_THRESHOLD = 5u;
@@ -914,6 +918,16 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     const EconomyState& initEco = getEco();
     applyBuildOrderIfNeeded(gf, initEco.connectedFinishedSawmills == 0u || initEco.sawmillEmergency);
 
+    // Wartezeit fuer die Ausbildungsburg sofort erfassen (nicht erst alle 50 GF in updateTrainingFortress)
+    if(wantsTrainingFortress(initEco) && !hasDedicatedTrainingFortressOrSite())
+    {
+        if(goldInfraFirstNeededGF_ == 0u)
+            goldInfraFirstNeededGF_ = gf;
+    } else
+    {
+        goldInfraFirstNeededGF_ = 0u;
+    }
+
     if(initEco.sawmillEmergency)
     {
         const bool shouldCheckCancel =
@@ -1360,7 +1374,14 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return std::nullopt;
     }
 
-    // 1A: Falls Gold vorhanden ist, noch keine Ausbildungsburg steht und im Hinterland kein Platz frei ist,
+    const bool trainingFortWanted = wantsTrainingFortress(eco);
+    const bool needTrainingFortNow = trainingFortWanted && !hasDedicatedTrainingFortressOrSite();
+    const bool savingForTrainingFort = needTrainingFortNow && !hasRealTrainingFortress();
+    // Wachstuben (3 Steine) im Frieden nur bei echtem Stein-Ueberschuss und fertiger Ausbildungsburg-Planung bauen;
+    // ansonsten guenstige Baracken (0 Steine) fuer normale Gebiets-Expansion nutzen
+    const bool allowPeaceGuardhouse = (!savingForTrainingFort && eco.stones >= 10u && eco.boards >= 6u);
+
+    // 1A: Falls eine Ausbildungsburg gebraucht wird und im Hinterland kein Platz frei ist,
     //     direkt eine Grenz-Ausbildungsburg statt einer Baracke/Wachstube bauen
     const auto tryBorderTrainingFortress = [&]() -> std::optional<BuildRequest> {
         if(shouldBuildBorderTrainingFortress(eco))
@@ -1374,10 +1395,18 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         const unsigned cappedBread = std::min(targetBreadChains, TARGET_BREAD_CHAINS);
         const unsigned cappedMeat = std::min(targetMeatChains, TARGET_MEAT_CHAINS);
 
-        // Nur die erste Brotkette bei Getreide >= 6 oder einen echten Getreide-Stau (>= 14) vorziehen,
-        // damit der rasche Hof-Ausbau auf 4..8 Bauernhoefe nicht ausgebremst wird (4A)
+        // Unvollstaendige Brotkette (Muehle steht/im Bau, aber zugehoerige Baeckerei oder Brunnen fehlt noch)
+        // sofort komplettieren, auch wenn die Muehle zwischenzeitlich das Getreide bereits zu Mehl gemahlen hat
+        const unsigned targetBreadWells = std::min(cappedBread, std::max(eco.mills, eco.bakeries));
+        const bool incompleteBreadChain =
+          (eco.mills > eco.bakeries && eco.bakeries < cappedBread)
+          || (eco.mills > 0u && eco.wells < targetBreadWells);
+
+        // Nur die erste Brotkette bei Getreide >= 6, einen echten Getreide-Stau (>= 14) oder eine angefangene
+        // Brotkette vorziehen, damit der rasche Hof-Ausbau auf 4..8 Bauernhoefe nicht ausgebremst wird (4A)
         const bool firstBreadMissing = (eco.farms >= 1u && cappedBread >= 1u && (eco.mills == 0u || eco.bakeries == 0u));
-        const bool waitForProcessors = (firstBreadMissing && eco.grain >= 6u) || (eco.farms >= 1u && eco.grain >= 14u);
+        const bool waitForProcessors =
+          incompleteBreadChain || (firstBreadMissing && eco.grain >= 6u) || (eco.farms >= 1u && eco.grain >= 14u);
         if(eco.farms < cappedFarms && !waitForProcessors && canPlace(BuildingType::Farm))
             return BuildRequest{BuildingType::Farm};
 
@@ -1394,14 +1423,15 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             if(eco.mills < desiredMills && canPlace(BuildingType::Mill))
                 return BuildRequest{BuildingType::Mill};
 
+            // Zur gesetzten Muehle direkt Baeckerei und Brunnen nachziehen (Brotketten-Trio zeitgleich)
+            if(eco.bakeries < desiredBakeries && canPlace(BuildingType::Bakery))
+                return BuildRequest{BuildingType::Bakery};
+
             const unsigned waterConsumers = std::max(desiredBakeries, eco.bakeries) + eco.breweries
                                             + std::max(desiredPigs, eco.pigFarms) + eco.donkeyBreeders;
             const unsigned neededWells = std::min(8u, std::max(desiredMills, waterConsumers));
             if(eco.wells < neededWells && canPlace(BuildingType::Well))
                 return BuildRequest{BuildingType::Well};
-
-            if(eco.bakeries < desiredBakeries && canPlace(BuildingType::Bakery))
-                return BuildRequest{BuildingType::Bakery};
 
             if(eco.pigFarms < desiredPigs && canPlace(BuildingType::PigFarm))
                 return BuildRequest{BuildingType::PigFarm};
@@ -1430,8 +1460,11 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         {
             return BuildRequest{BuildingType::Fortress, MilitaryRole::OffensiveExpansion};
         }
-        if(eco.stones >= 4u && eco.boards >= 4u && canPlace(BuildingType::Guardhouse, MilitaryRole::OffensiveExpansion))
+        if(!savingForTrainingFort && eco.stones >= 6u && eco.boards >= 4u
+           && canPlace(BuildingType::Guardhouse, MilitaryRole::OffensiveExpansion))
+        {
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::OffensiveExpansion};
+        }
         if(canPlace(BuildingType::Barracks, MilitaryRole::OffensiveExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::OffensiveExpansion};
         return std::nullopt;
@@ -1454,18 +1487,19 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(eco.stones >= 5u && eco.boards >= 4u && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
-        if(canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+        if(!savingForTrainingFort && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
     }
 
     // Stufe 2: Hoechste Gold-Prioritaet & gezielte Sicherung aller gesichteten Goldvorraete (3B)
     const bool goldDiscovered = isGoldDiscovered();
     const bool claimableGold = hasClaimableGoldForInfra();
-    const bool goldInfraPending = claimableGold && !(hasMintOrSite() && hasDedicatedTrainingFortressOrSite());
+    const bool goldInfraPending =
+      (claimableGold && !hasMintOrSite()) || (trainingFortWanted && !hasDedicatedTrainingFortressOrSite());
 
     // 1. Goldmine hat hoechste Prioritaet, sobald ein Goldplatz im eigenen Gebiet sofort baubar ist
     //    (erste Goldmine oder dringender Ersatz nach Minenverlust, noch vor weiterer Berg-Expansion)
@@ -1480,12 +1514,12 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     }
 
     // Immer wenn ein Goldschild oder angrenzende neutrale Bergfelder rund um gesichtetes Gold noch frei sind:
-    // sofort prioritär dorthin expandieren (auch wenn bereits Start-Gold oder 1-2 Goldminen vorhanden sind!)
+    // sofort prioritär dorthin expandieren (im Sparmodus fuer Ausbildungsburg nur Baracken ohne Steinkosten!)
     if(needsGoldMountainExpansion(eco))
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(eco.stones >= 3u && eco.boards >= 3u && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
@@ -1499,8 +1533,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(claimableGold && eco.mints < 1u && canPlace(BuildingType::Mint))
         return BuildRequest{BuildingType::Mint};
 
-    // Dedizierte Ausbildungsburg direkt nach der Muenzpraegerei setzen (1A/1B: Hinterland -> Grenz-Expansion -> Fallback)
-    if(claimableGold && !hasDedicatedTrainingFortressOrSite())
+    // Dedizierte Ausbildungsburg zwingend bauen (ab Goldsichtung/Goldbesitz ODER fest ab Grundwirtschaft + 4 Militaergebaeuden)
+    if(needTrainingFortNow)
     {
         const Inventory& inv = aii.getInventory();
         const bool canProduceBoardsForTraining =
@@ -1514,9 +1548,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                && (inv.people[Job::Stonemason] > 0u || inv.goods[GoodType::PickAxe] > 0u))
               || (eco.graniteMines >= 1u && (inv.people[Job::Miner] > 0u || inv.goods[GoodType::PickAxe] > 0u)));
 
+        const bool clearingBackland = isBacklandBeingClearedForFortress();
         const bool canPlaceBackland = hasValidBacklandFortressSite(eco);
         const bool canPlaceBorderTraining =
-          !canPlaceBackland && !isBacklandBeingClearedForFortress()
+          !canPlaceBackland && !clearingBackland
           && hasValidSiteForBuilding(BuildingType::Fortress, eco, MilitaryRole::TrainingBorderExpansion);
         const bool canPlaceFallback = !canPlaceBackland && !canPlaceBorderTraining && canUseFallbackTrainingFortress(eco);
 
@@ -1530,17 +1565,30 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                                                              : MilitaryRole::TrainingFallback);
                 return BuildRequest{BuildingType::Fortress, chosenRole};
             }
-            // Solange noch gar kein aktives Ausbildungsgebaeude steht, Steine & Bretter verbindlich ansparen
-            if(findTrainingFortress() == nullptr && canProduceBoardsForTraining && canProduceStonesForTraining)
+            // Solange noch KEINE echte Ausbildungsburg steht (unabhaengig von einer gepinnten Not-Baracke/Wachstube!),
+            // Steine & Bretter verbindlich ansparen; nur steinfreie Minen bei Bretter-Ueberschuss durchlassen
+            if(!hasRealTrainingFortress() && canProduceBoardsForTraining && canProduceStonesForTraining)
+            {
+                if(eco.stones < 6u && eco.boards >= 8u)
+                {
+                    if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
+                        return BuildRequest{*replMine};
+                }
                 return std::nullopt;
-        } else if(!isBacklandBeingClearedForFortress() && !hasAnyCastleSpot() && !hasTrainingWatchtowerOrSite()
+            }
+        } else if(clearingBackland && !hasRealTrainingFortress() && eco.stones < 7u && canProduceBoardsForTraining
+                  && canProduceStonesForTraining)
+        {
+            // Waehrend der kurzen Rodungs-Wartezeit keine Steine fuer andere Gebaeude verbrauchen
+            return std::nullopt;
+        } else if(claimableGold && !clearingBackland && !hasAnyCastleSpot() && !hasTrainingWatchtowerOrSite()
                   && hasValidSiteForBuilding(BuildingType::Watchtower, eco, MilitaryRole::TrainingFallback))
         {
             // Notfall-Fallback fuer extrem enge Karten ohne jeglichen Castle-Bauplatz:
             // Wachturm (6 Plaetze, House-Groesse) als Uebergangs-Ausbildungsgebaeude setzen, damit Muenzen genutzt werden
             if(eco.boards >= 4u && eco.stones >= 5u)
                 return BuildRequest{BuildingType::Watchtower, MilitaryRole::TrainingFallback};
-            if(findTrainingFortress() == nullptr && canProduceBoardsForTraining && canProduceStonesForTraining)
+            if(!hasRealTrainingFortress() && canProduceBoardsForTraining && canProduceStonesForTraining)
                 return std::nullopt;
         }
     }
@@ -1576,13 +1624,17 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
         return BuildRequest{*replMine};
 
+    // Begonnene Brotkette (Muehle bereits gesetzt) sofort mit Baeckerei & Brunnen zeitgleich komplettieren
+    if(const std::optional<BuildingType> breadStep = selectIncompleteBreadChainStep(eco))
+        return BuildRequest{*breadStep};
+
     // Regelmaessiger Katapult-Bau-Takt (2C: bei wartender erster Schutzburg keine Steine vorab verbrauchen)
     if((!awaitingFirstBorderFortress || eco.stones >= 16u) && isCatapultDue(eco) && canPlace(BuildingType::Catapult))
         return BuildRequest{BuildingType::Catapult};
 
     // Falls unsere bisherige Ausbildungsburg an die Front geraten ist, im sicheren Hinterland Ersatz nachbauen
-    if(goldDiscovered && trainingFortPos_.has_value() && trainingFortIsFallback_ && countBacklandFortresses() == 0u
-       && eco.boards >= 8u && eco.stones >= 10u && hasValidBacklandFortressSite(eco))
+    if((goldDiscovered || trainingFortWanted) && trainingFortPos_.has_value() && trainingFortIsFallback_
+       && countBacklandFortresses() == 0u && eco.boards >= 8u && eco.stones >= 10u && hasValidBacklandFortressSite(eco))
     {
         return BuildRequest{BuildingType::Fortress, MilitaryRole::TrainingBackland};
     }
@@ -1620,7 +1672,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(eco.stones >= 5u && eco.boards >= 5u && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
@@ -1639,7 +1691,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(eco.stones >= 4u && eco.boards >= 4u && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::MountainExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::MountainExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
@@ -1720,7 +1772,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(eco.stones >= 5u && eco.boards >= 5u && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
@@ -1874,7 +1926,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
-        if(eco.stones >= 6 && eco.boards >= 6 && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
         if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
@@ -1883,7 +1935,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     // Standard-Expansion: gleichmaessig in alle offenen Richtungen (mit Berg-Bonus)
     if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
         return trainBorder;
-    if(eco.stones >= 6 && eco.boards >= 6 && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+    if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
         return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
     if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
         return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
@@ -1956,6 +2008,64 @@ std::optional<BuildingType> SmartFairAI::selectUrgentMineReplacement(const Econo
        && (eco.stones < 20u || eco.quarries == 0u) && canPlaceMine(BuildingType::GraniteMine))
     {
         return BuildingType::GraniteMine;
+    }
+
+    return std::nullopt;
+}
+
+std::optional<BuildingType> SmartFairAI::selectIncompleteBreadChainStep(const EconomyState& eco) const
+{
+    if(eco.mills == 0u)
+        return std::nullopt;
+
+    const unsigned desiredBakeries = std::min(eco.mills, TARGET_BREAD_CHAINS);
+    if(eco.bakeries < desiredBakeries && hasValidSiteForBuilding(BuildingType::Bakery, eco))
+        return BuildingType::Bakery;
+
+    // Pruefen, ob eine bestehende Muehle oder Baeckerei (inkl. Baustellen) noch keinen nahen Brunnen hat
+    bool breadNodeMissingWell = false;
+    auto checkHasNearbyWell = [&](MapPoint pt) -> bool {
+        return distanceToNearestBuildingOrSite(pt, BuildingType::Well) <= 8u;
+    };
+    for(const nobUsual* mill : aii.getBuildings(BuildingType::Mill))
+    {
+        if(mill && !checkHasNearbyWell(mill->getPos()))
+        {
+            breadNodeMissingWell = true;
+            break;
+        }
+    }
+    if(!breadNodeMissingWell)
+    {
+        for(const nobUsual* bakery : aii.getBuildings(BuildingType::Bakery))
+        {
+            if(bakery && !checkHasNearbyWell(bakery->getPos()))
+            {
+                breadNodeMissingWell = true;
+                break;
+            }
+        }
+    }
+    if(!breadNodeMissingWell)
+    {
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(!site)
+                continue;
+            const BuildingType bt = site->getBuildingType();
+            if((bt == BuildingType::Mill || bt == BuildingType::Bakery) && !checkHasNearbyWell(site->getPos()))
+            {
+                breadNodeMissingWell = true;
+                break;
+            }
+        }
+    }
+
+    const unsigned minBreadWells = std::min(TARGET_BREAD_CHAINS, std::max(eco.mills, eco.bakeries));
+    if((eco.wells < minBreadWells || (breadNodeMissingWell && eco.wells < 8u))
+       && hasValidSiteForBuilding(BuildingType::Well, eco))
+    {
+        return BuildingType::Well;
     }
 
     return std::nullopt;
@@ -2073,8 +2183,13 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
     // Reservierter Zusatz-Slot fuer die dedizierte Ausbildungsburg (bzw. Notfall-Ausbildungsturm),
-    // damit volle Bauwarteschlangen die Gold-Ausbildung nicht blockieren
-    if(hasClaimableGoldForInfra() && !hasDedicatedTrainingFortressOrSite() && eco.boards >= 4u && eco.stones >= 5u)
+    // damit volle Bauwarteschlangen die Ausbildungsburg niemals blockieren
+    if(wantsTrainingFortress(eco) && !hasDedicatedTrainingFortressOrSite() && eco.boards >= 4u && eco.stones >= 5u)
+        maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
+
+    // Reservierter Zusatz-Slot fuer die Komplettierung einer begonnenen Brotkette (Baeckerei & Brunnen zeitgleich zur Muehle)
+    const bool completingBreadChain = selectIncompleteBreadChainStep(eco).has_value();
+    if(completingBreadChain && eco.boards >= 4u && eco.stones >= 2u)
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
     // Im Saegewerk-Notfall darf eine volle Baustellenliste den sofortigen Neubau niemals blockieren
@@ -2119,6 +2234,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
       isMineBuildingType(targetType) || targetType == BuildingType::Mint || targetType == BuildingType::Fortress
       || (targetType == BuildingType::Watchtower
           && (targetRole == MilitaryRole::BorderStronghold || targetRole == MilitaryRole::TrainingFallback))
+      || ((targetType == BuildingType::Bakery || targetType == BuildingType::Well) && completingBreadChain)
       || (targetType == BuildingType::Woodcutter && eco.woodcutters < 2u)
       || (targetType == BuildingType::Sawmill && (eco.sawmills < 1u || eco.needsEmergencySawmillSite))
       || (targetType == BuildingType::Quarry && eco.quarries < 1u);
@@ -2164,13 +2280,18 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
         const bool isEmergencySawmill =
           (bType == BuildingType::Sawmill && (eco.needsEmergencySawmillSite || eco.connectedFinishedSawmills == 0u));
-        const size_t maxCandidatesToCheck = isEmergencySawmill ? 48u : 18u;
+        const bool isTrainingFort =
+          (bType == BuildingType::Fortress
+           && (role == MilitaryRole::TrainingBackland || role == MilitaryRole::TrainingBorderExpansion
+               || role == MilitaryRole::TrainingFallback));
+        const size_t maxCandidatesToCheck = (isEmergencySawmill || isTrainingFort) ? 48u : 18u;
         const size_t checkLimit = std::min<size_t>(scored.size(), maxCandidatesToCheck);
         std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(checkLimit), scored.end(),
                           [](const auto& a, const auto& b) { return a.first > b.first; });
 
-        const unsigned maxRoadLen =
-          (isMineBuildingType(bType) || isEmergencySawmill) ? 36u : ((bType == BuildingType::Farm) ? 30u : 24u);
+        const unsigned maxRoadLen = (isMineBuildingType(bType) || isEmergencySawmill || isTrainingFort)
+                                      ? 36u
+                                      : ((bType == BuildingType::Farm) ? 30u : 24u);
 
         for(size_t i = 0u; i < checkLimit; ++i)
         {
@@ -2215,9 +2336,9 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
     MapPoint bestSpot = findBestReachableSpot(targetType, targetRole, true);
 
-    if(!bestSpot.isValid() && targetType == BuildingType::Fortress && !isBacklandBeingClearedForFortress())
+    if(!bestSpot.isValid() && targetType == BuildingType::Fortress)
     {
-        if(targetRole == MilitaryRole::TrainingBackland)
+        if(targetRole == MilitaryRole::TrainingBackland && !isBacklandBeingClearedForFortress())
         {
             targetRole = MilitaryRole::TrainingBorderExpansion;
             bestSpot = findBestReachableSpot(targetType, targetRole, false);
@@ -2239,7 +2360,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     {
         // Wenn der urspruengliche Bauplatz nur voruebergehend nicht erreichbar war, naechsten Tick neu priorisieren
         // statt sofort blind eine Baracke zu bauen; nur bei Bedarf auf Expansion ausweichen
-        if(!isMineBuildingType(targetType) && targetType != BuildingType::Farm)
+        if(!isMineBuildingType(targetType) && targetType != BuildingType::Farm && targetType != BuildingType::Mill
+           && targetType != BuildingType::Bakery && targetType != BuildingType::Well)
         {
             targetType = BuildingType::Barracks;
             targetRole = MilitaryRole::AllDirectionExpansion;
@@ -2285,9 +2407,13 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
                 || targetRole == MilitaryRole::TrainingFallback))
            || (targetType == BuildingType::Watchtower && targetRole == MilitaryRole::TrainingFallback))
         {
-            // Falls bereits eine fertige Fallback-Burg/Wachturm ausbildet, diese bis zur Fertigstellung des Neubaus
-            // weiterlaufen lassen (updateTrainingFortress wechselt danach nahtlos ohne Muenz-Leerlauf)
-            if(!trainingFortPos_.has_value() || findTrainingFortress() == nullptr)
+            // Neue echte Ausbildungsburg direkt pinnen, wenn bisher nur eine Not-Baracke/Wachstube gepinnt war
+            // (bei Backland-Burg uebernimmt countBacklandFortresses bereits den Schutz bis zur Fertigstellung)
+            const bool pinNewTrainingSite =
+              !trainingFortPos_.has_value() || findTrainingFortress() == nullptr
+              || (targetType == BuildingType::Fortress && targetRole != MilitaryRole::TrainingBackland
+                  && !hasRealTrainingFortress());
+            if(pinNewTrainingSite)
             {
                 trainingFortPos_ = bestSpot;
                 trainingFortIsFallback_ =
@@ -2324,6 +2450,16 @@ bool SmartFairAI::isGoldDiscovered() const
         return true;
 
     return !getVisibleGoldSignPoints().empty();
+}
+
+bool SmartFairAI::wantsTrainingFortress(const EconomyState& eco) const
+{
+    if(isGoldDiscovered())
+        return true;
+
+    // Fester Meilenstein auch ohne vorherigen Goldfund: sobald Grundwirtschaft & Erst-Expansion stehen,
+    // muss eine Ausbildungsburg im sicheren Hinterland (oder als Grenz-Ausbildungsburg) errichtet werden
+    return eco.woodcutters >= 1u && eco.sawmills >= 1u && eco.quarries >= 1u && eco.militaryBuildings >= 4u;
 }
 
 bool SmartFairAI::hasMintOrSite() const
@@ -2461,7 +2597,7 @@ bool SmartFairAI::hasAnyCastleSpot() const
 
 bool SmartFairAI::shouldBuildBorderTrainingFortress(const EconomyState& eco) const
 {
-    if(!hasClaimableGoldForInfra() || hasDedicatedTrainingFortressOrSite())
+    if(!wantsTrainingFortress(eco) || hasDedicatedTrainingFortressOrSite())
         return false;
     if(eco.boards < 4u || eco.stones < 6u)
         return false;
@@ -2481,12 +2617,10 @@ bool SmartFairAI::canUseFallbackTrainingFortress(const EconomyState& eco) const
 
 bool SmartFairAI::shouldPauseForestersForGoldInfra() const
 {
-    if(!hasClaimableGoldForInfra())
-        return false;
-
-    // Pause erst beenden, wenn Muenzpraegerei UND eine dedizierte Ausbildungsburg (oder bewusst festgelegte
-    // Fallback-Ausbildungsburg auf sehr kleinen Karten) zumindest als Baustelle gesetzt oder fertiggestellt sind
-    if(hasMintOrSite() && hasDedicatedTrainingFortressOrSite())
+    const bool needsGoldInfra = hasClaimableGoldForInfra() && !(hasMintOrSite() && hasDedicatedTrainingFortressOrSite());
+    const bool needsClearingForMilestoneFort =
+      (goldInfraFirstNeededGF_ != 0u) && !hasDedicatedTrainingFortressOrSite() && !hasAnyCastleSpot();
+    if(!needsGoldInfra && !needsClearingForMilestoneFort)
         return false;
 
     // Strenger Notfall-Schutz: Pause nur bei echtem Holz-Stillstand aufheben (Boards < 3 UND kaum noch
@@ -3695,7 +3829,11 @@ bool SmartFairAI::canSafelyDemolishMilitary(const nobMilitary* mil) const
         return true;
 
     const bool frontline = isFrontlineBuilding(milPos);
-    if(lostTiles.size() > (frontline ? 55u : 90u))
+    const BuildingType milType = mil->getBuildingType();
+    const bool isSmallPeaceBuilding =
+      !frontline && (milType == BuildingType::Barracks || milType == BuildingType::Guardhouse);
+    const unsigned maxAllowedLostTiles = isSmallPeaceBuilding ? 8u : (frontline ? 55u : 90u);
+    if(lostTiles.size() > maxAllowedLostTiles)
         return false;
 
     // 2. Schutz wertvoller Gebaeude, Baustellen, Gebaeudefahnen und Erzadern in lostTiles
@@ -4001,14 +4139,13 @@ bool SmartFairAI::hasMilitarySiteAt(MapPoint pos) const
 
 void SmartFairAI::updateTrainingFortress()
 {
-    // 0. Wartezeit ab erstem Goldfund ohne Ausbildungsburg erfassen (verhindert Endlos-Warten auf Waldrodung, 1B)
-    if(hasClaimableGoldForInfra() && !hasDedicatedTrainingFortressOrSite())
-    {
-        if(goldInfraFirstNeededGF_ == 0u)
-            goldInfraFirstNeededGF_ = currentGF_;
-    } else
+    // 0. Wartezeit ohne Ausbildungsburg ueberwachen (wird fuer Meilenstein & Gold auch laufend in runGF gepflegt)
+    if(hasDedicatedTrainingFortressOrSite())
     {
         goldInfraFirstNeededGF_ = 0u;
+    } else if(hasClaimableGoldForInfra() && goldInfraFirstNeededGF_ == 0u)
+    {
+        goldInfraFirstNeededGF_ = currentGF_;
     }
 
     // 1. Bestehendes gepinntes Ausbildungsgebaeude pruefen (nur wechseln, wenn zerstoert/erobert)
@@ -6773,6 +6910,10 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
 
     const bool isEmergencySawmill =
       (type == BuildingType::Sawmill && (eco.needsEmergencySawmillSite || eco.connectedFinishedSawmills == 0u));
+    const bool isTrainingFort =
+      (type == BuildingType::Fortress
+       && (role == MilitaryRole::TrainingBackland || role == MilitaryRole::TrainingBorderExpansion
+           || role == MilitaryRole::TrainingFallback));
 
     const auto unreachIt = tempUnreachableCooldown_.find(key);
     if(unreachIt != tempUnreachableCooldown_.end())
@@ -6781,6 +6922,9 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
         if(isEmergencySawmill)
         {
             unreachCooldown = TEMP_UNREACHABLE_SAWMILL_COOLDOWN_GF;
+        } else if(isTrainingFort)
+        {
+            unreachCooldown = TEMP_UNREACHABLE_TRAINING_COOLDOWN_GF;
         } else if(isMineBuildingType(type))
         {
             const size_t mIdx = mineTypeToIndex(type);
@@ -6840,7 +6984,7 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
     if(baseScore <= 0.0)
         return -1.0;
 
-    const double roadPenalty = computeRoadConnectionPenalty(pos, type, isEmergencySawmill);
+    const double roadPenalty = computeRoadConnectionPenalty(pos, type, isEmergencySawmill || isTrainingFort);
     if(roadPenalty >= 500.0)
         return -1.0;
 
@@ -7096,7 +7240,7 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         case BuildingType::Mill:
         {
             // Muehle bevorzugt nahe eines noch unversorgten Bauernhofs (direkt ausserhalb der Ackerzone)
-            // sowie eng bei bestehender Baeckerei/Brunnen
+            // sowie an einer Stelle, die direkt daneben (Radius 2..6) Platz fuer Baeckerei & Brunnen bietet
             unsigned farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm, BuildingType::Mill, 9u);
             if(farmDist == infDist)
                 farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm);
@@ -7116,28 +7260,74 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
             if(wellDist <= 8u)
                 score += static_cast<double>(10u - wellDist) * 5.0;
+
+            // Cluster-Pruefung: Hat dieser Muehlen-Standort direkt daneben (Radius 2..6) Platz fuer Baeckerei + Brunnen?
+            unsigned nearbyBakerySpots = 0u;
+            unsigned nearbyWellSpots = 0u;
+            for(const MapPoint nb : gwb.getPointsInRadius(pos, 6))
+            {
+                if(!nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
+                    continue;
+                const unsigned d = gwb.calcDistance(pos, nb);
+                if(d < 2u || isNearAnyFarm(nb, 3))
+                    continue;
+                const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                if(canFitBuildingOnBQ(BuildingType::Bakery, nbq))
+                    ++nearbyBakerySpots;
+                if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
+                    ++nearbyWellSpots;
+                if(nearbyBakerySpots >= 2u && nearbyWellSpots >= 3u)
+                    break;
+            }
+            if((nearbyBakerySpots >= 1u || bakeryDist <= 6u) && (nearbyWellSpots >= 2u || wellDist <= 6u))
+                score += 55.0;
+            else if((nearbyBakerySpots >= 1u || bakeryDist <= 6u) && nearbyWellSpots >= 1u)
+                score += 32.0;
+            else
+                score -= 45.0;
             break;
         }
         case BuildingType::Bakery:
         {
-            // Baeckerei zwingend moeglichst eng an Muehle UND Brunnen platzieren (kurzer Mehl- & Wasserweg)
-            unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Bakery, 6u);
+            // Baeckerei zwingend moeglichst eng an noch unversorgter Muehle UND Brunnen platzieren (Trio-Cluster)
+            unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Bakery, 7u);
             if(millDist == infDist)
                 millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
             const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
 
-            if(millDist <= 8u)
-                score += static_cast<double>(10u - millDist) * 11.0;
+            if(millDist <= 5u)
+                score += static_cast<double>(10u - millDist) * 16.0;
+            else if(millDist <= 8u)
+                score += static_cast<double>(10u - millDist) * 10.0;
             else if(millDist < infDist)
-                score -= std::min(35.0, static_cast<double>(millDist - 8u) * 3.0);
+                score -= std::min(55.0, static_cast<double>(millDist - 8u) * 5.0);
 
-            if(wellDist <= 8u)
-                score += static_cast<double>(10u - wellDist) * 10.0;
+            if(wellDist <= 6u)
+                score += static_cast<double>(9u - wellDist) * 12.0;
+            else if(wellDist <= 8u)
+                score += static_cast<double>(10u - wellDist) * 8.0;
             else if(wellDist < infDist)
                 score -= std::min(30.0, static_cast<double>(wellDist - 8u) * 2.5);
 
-            if(millDist <= 4u && wellDist <= 4u)
-                score += 25.0;
+            if(millDist <= 5u && wellDist <= 5u)
+                score += 35.0;
+            else if(millDist <= 5u && wellDist > 6u)
+            {
+                // Falls noch kein Brunnen steht, Standorte mit freiem Brunnenplatz direkt daneben bevorzugen
+                for(const MapPoint nb : gwb.getPointsInRadius(pos, 5))
+                {
+                    if(!nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
+                        continue;
+                    if(gwb.calcDistance(pos, nb) < 2u || isNearAnyFarm(nb, 3))
+                        continue;
+                    const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                    if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
+                    {
+                        score += 18.0;
+                        break;
+                    }
+                }
+            }
             break;
         }
         case BuildingType::Well:
@@ -7150,13 +7340,16 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
                 score -= 20.0;
 
             // Brunnen eng an noch unversorgte Muehle / Baeckerei / Brauerei / Schweinezucht andocken
-            unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Well, 6u);
-            if(millDist == infDist)
-                millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
+            const unsigned unservedMillDist =
+              distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Well, 7u);
+            const unsigned unservedBakeryDist =
+              distanceToNearestBuildingOrSite(pos, BuildingType::Bakery, BuildingType::Well, 7u);
 
-            unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery, BuildingType::Well, 6u);
-            if(bakeryDist == infDist)
-                bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
+            unsigned millDist =
+              (unservedMillDist != infDist) ? unservedMillDist : distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
+            unsigned bakeryDist = (unservedBakeryDist != infDist)
+                                    ? unservedBakeryDist
+                                    : distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
 
             unsigned breweryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Brewery, BuildingType::Well, 6u);
             if(breweryDist == infDist)
@@ -7170,16 +7363,30 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             if(donkeyDist == infDist)
                 donkeyDist = distanceToNearestBuildingOrSite(pos, DONKEY_BREEDER_TYPE);
 
-            if(millDist <= 7u)
-                score += static_cast<double>(9u - millDist) * 9.0;
-            if(bakeryDist <= 7u)
+            if(unservedBakeryDist <= 5u)
+                score += static_cast<double>(8u - unservedBakeryDist) * 18.0;
+            else if(bakeryDist <= 7u)
                 score += static_cast<double>(9u - bakeryDist) * 10.0;
+
+            if(unservedMillDist <= 5u)
+                score += static_cast<double>(8u - unservedMillDist) * 14.0;
+            else if(millDist <= 7u)
+                score += static_cast<double>(9u - millDist) * 9.0;
+
+            // Starker Dreiecks-Bonus fuer Brunnen direkt zwischen Muehle UND Baeckerei
+            if(millDist <= 6u && bakeryDist <= 6u)
+                score += 35.0;
+
             if(breweryDist <= 7u)
                 score += static_cast<double>(9u - breweryDist) * 7.0;
             if(pigDist <= 7u)
                 score += static_cast<double>(9u - pigDist) * 6.0;
             if(donkeyDist <= 7u)
                 score += static_cast<double>(9u - donkeyDist) * 5.0;
+
+            // Solange eine unversorgte Muehle/Baeckerei existiert, weit abseits gelegene Brunnenplaetze abwerten
+            if((unservedMillDist != infDist || unservedBakeryDist != infDist) && millDist > 7u && bakeryDist > 7u)
+                score -= 35.0;
 
             if(millDist > 10u && bakeryDist > 10u && breweryDist > 10u && pigDist > 10u && donkeyDist > 10u)
                 score -= 25.0;
@@ -7928,6 +8135,25 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     if(!approachingEnemy && borderVal <= 0 && !claimsMountainDirectly)
         return -1.0;
 
+    // Sperrzone nach eigenem Abriss: im Frieden nicht direkt neben einer kuerzlich abgerissenen Wachstube/Baracke
+    // erneut bauen (Ausnahme: Frontverteidigung, Offensivvorstoss, Ausbildungsburg oder hochpriorisiertes Goldvorkommen)
+    const bool isPeacefulExpansion =
+      (role == MilitaryRole::AllDirectionExpansion || role == MilitaryRole::MountainExpansion
+       || role == MilitaryRole::Any);
+    if(isPeacefulExpansion && !approachingEnemy && !(role == MilitaryRole::MountainExpansion && mountainBonus >= 140.0)
+       && !demolishedMilitaryCooldown_.empty())
+    {
+        const unsigned width = gwb.getWidth();
+        for(const auto& [dKey, dGF] : demolishedMilitaryCooldown_)
+        {
+            if(currentGF_ >= dGF && (currentGF_ - dGF) >= DEMOLISHED_MILITARY_COOLDOWN_GF)
+                continue;
+            const MapPoint dPos(static_cast<MapCoord>(dKey % width), static_cast<MapCoord>(dKey / width));
+            if(gwb.calcDistance(pos, dPos) <= DEMOLISHED_MILITARY_EXCLUSION_RADIUS)
+                return -1.0;
+        }
+    }
+
     // Zweistufige Abstandsregeln: bei hochpriorisierter Gold-/Berg-Erschliessung bis auf Mindestabstand 2 direkt
     // an die Felskante vorruecken duerfen, damit das Vorkommen komplett ins eigene Gebiet faellt
     const bool tightMountainPush = (role == MilitaryRole::MountainExpansion && mountainBonus >= 140.0);
@@ -8087,10 +8313,10 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     const double offensiveBonus =
       (role == MilitaryRole::OffensiveExpansion) ? rawOffensiveBonus : (rawOffensiveBonus * 0.30);
 
-    // 1C: Falls Gold vorhanden ist, noch keine Ausbildungsburg existiert und nirgends ein Castle-Platz liegt,
+    // 1C: Falls eine Ausbildungsburg gebraucht wird, aber nirgends ein Castle-Platz liegt,
     //     gezielt Richtung offener, flacher Wiesen expandieren, um den ersten Burg-Bauplatz freizulegen
     const double openMeadowBonus =
-      (hasClaimableGoldForInfra() && !hasDedicatedTrainingFortressOrSite() && !hasAnyCastleSpot()
+      (wantsTrainingFortress(eco) && !hasDedicatedTrainingFortressOrSite() && !hasAnyCastleSpot()
        && (role == MilitaryRole::AllDirectionExpansion || role == MilitaryRole::Any
            || role == MilitaryRole::MountainExpansion))
         ? evaluateOpenMeadowExpansionBonus(pos)
@@ -8401,6 +8627,32 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     const nobMilitary* bestToDemolish = nullptr;
     unsigned bestDemolishPriority = 0u;
 
+    for(auto it = demolishedMilitaryCooldown_.begin(); it != demolishedMilitaryCooldown_.end();)
+    {
+        if(currentGF >= it->second && (currentGF - it->second) >= DEMOLISHED_MILITARY_COOLDOWN_GF)
+            it = demolishedMilitaryCooldown_.erase(it);
+        else
+            ++it;
+    }
+
+    std::unordered_set<unsigned> liveMilKeys;
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil)
+            continue;
+        const unsigned mKey = encode(mil->getPos());
+        liveMilKeys.insert(mKey);
+        if(!mil->isNewBuilt())
+            militaryFirstSeenGF_.emplace(mKey, currentGF);
+    }
+    for(auto it = militaryFirstSeenGF_.begin(); it != militaryFirstSeenGF_.end();)
+    {
+        if(liveMilKeys.find(it->first) == liveMilKeys.end())
+            it = militaryFirstSeenGF_.erase(it);
+        else
+            ++it;
+    }
+
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil || mil == trainingFort || mil->isNewBuilt() || mil->isBeingCaptured())
@@ -8414,6 +8666,9 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         const unsigned frontDist = distanceToNearestOwnFrontline(pos);
         const unsigned enemyLandDist = getLandDistanceToEnemyMilitary(pos);
         const bool onOuterBorder = (aii.calcResourceValue(pos, AIResource::Borderland) > 0);
+        const auto ageIt = militaryFirstSeenGF_.find(encode(pos));
+        const unsigned milAge =
+          (ageIt != militaryFirstSeenGF_.end() && currentGF >= ageIt->second) ? (currentGF - ageIt->second) : 0u;
 
         bool shouldDemolish = false;
         unsigned priority = 0u;
@@ -8455,9 +8710,14 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             }
         } else
         {
-            // Baracken & Wachstuben: im Hinterland sowie direkt im Schatten einer fertigen Front-Burg abbauen
+            // Baracken & Wachstuben: nur im echten Landesinneren (!onOuterBorder), wenn komplett nutzlos (isUseless)
+            // oder direkt im Schatten einer fertigen Burg abbauen -> verhindert Bau-Abriss-Schleifen an der Aussengrenze
             const bool redundantAtFrontFort = frontline && hasFinishedOtherFortressNear(mil, 10u, true);
-            if(!frontline || redundantAtFrontFort)
+            const bool redundantAtBacklandFort = !frontline && hasFinishedOtherFortressNear(mil, 10u, false);
+            const bool trulyInterior = !frontline && (mil->isUseless() || redundantAtBacklandFort || !onOuterBorder);
+            const bool oldEnoughOrUseless =
+              mil->isUseless() || redundantAtFrontFort || (milAge >= MILITARY_MIN_AGE_BEFORE_DEMOLISH_GF);
+            if((trulyInterior || redundantAtFrontFort) && oldEnoughOrUseless)
             {
                 shouldDemolish = true;
                 priority = (redundantAtFrontFort ? 260u : 200u) + mil->getNumTroops() * 10u;
@@ -8474,10 +8734,13 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
     // Hoechstens 1 Militaergebaeude pro Tick abreissen, damit Grenzen & HQ-Verbindungen sauber neu berechnet werden
     if(bestToDemolish)
     {
+        const MapPoint demolishedPos = bestToDemolish->getPos();
         const noFlag* flag = bestToDemolish->getFlag();
         aii.DestroyBuilding(bestToDemolish);
         if(flag && countFlagRoutes(flag) <= 1)
             aii.DestroyFlag(flag);
+        demolishedMilitaryCooldown_[encode(demolishedPos)] = currentGF;
+        militaryFirstSeenGF_.erase(encode(demolishedPos));
         candidateCacheValid_ = false;
         landBfsCacheValid_ = false;
     }
@@ -9591,7 +9854,7 @@ double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, 
 // 7. HILFSFUNKTIONEN FUER GEOMETRIE, RESSOURCEN, LANDWEG-BFS & FEINDKONTAKT
 // ============================================================================
 
-double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type, bool sawmillEmergency) const
+double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type, bool extendedReach) const
 {
     const MapPoint flagPos = gwb.getNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
@@ -9606,9 +9869,11 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingT
     }
 
     const bool isMine = isMineBuildingType(type);
-    const bool isEmergencySawmill = (type == BuildingType::Sawmill && sawmillEmergency);
-    const bool allowExtendedReach = isMine || type == BuildingType::Farm || isEmergencySawmill;
-    const unsigned maxAllowedDist = (isMine || isEmergencySawmill) ? 36u : (allowExtendedReach ? 28u : 22u);
+    const bool isEmergencySawmill = (type == BuildingType::Sawmill && extendedReach);
+    const bool isTrainingFort = (type == BuildingType::Fortress && extendedReach);
+    const bool allowExtendedReach = isMine || type == BuildingType::Farm || isEmergencySawmill || isTrainingFort;
+    const unsigned maxAllowedDist =
+      (isMine || isEmergencySawmill) ? 36u : (isTrainingFort ? 32u : (allowExtendedReach ? 28u : 22u));
     if(minDist == std::numeric_limits<unsigned>::max() || minDist > maxAllowedDist)
         return 500.0;
 
