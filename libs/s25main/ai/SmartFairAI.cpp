@@ -77,6 +77,11 @@ constexpr unsigned OFFENSIVE_EXPANSION_INTERVAL_GF = 200u;
 constexpr unsigned BLOCKED_SITE_COOLDOWN_GF = 2500u;
 constexpr unsigned TEMP_UNREACHABLE_COOLDOWN_GF = 350u;
 constexpr unsigned TEMP_UNREACHABLE_MINE_COOLDOWN_GF = 60u;
+constexpr unsigned TEMP_UNREACHABLE_SAWMILL_COOLDOWN_GF = 45u;
+constexpr unsigned SAWMILL_DISCONNECT_GRACE_GF = 30u;
+constexpr unsigned SAWMILL_SITE_FRESH_GRACE_GF = 45u;
+constexpr unsigned SAWMILL_EMERGENCY_CANCEL_BOARDS_THRESHOLD = 5u;
+constexpr unsigned SAWMILL_EMERGENCY_METALWORKS_PAUSE_BOARDS = 8u;
 constexpr unsigned LOST_MINE_SPOT_EXPIRY_GF = 12000u;
 constexpr unsigned LOST_MINE_GEOLOGIST_COOLDOWN_GF = 180u;
 constexpr unsigned MOUNTAIN_PROBE_COOLDOWN_GF = 180u;
@@ -879,7 +884,7 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 
     candidateCacheValid_ = false;
 
-    applyBuildOrderIfNeeded(gf);
+    updateSawmillConnectivityState(gf);
     applyMilitarySettingsIfNeeded(gf);
     enforceGoldPolicy(gf);
     updateTrackedMines(gf);
@@ -905,6 +910,36 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
             cachedEco = analyzeEconomy();
         return *cachedEco;
     };
+
+    const EconomyState& initEco = getEco();
+    applyBuildOrderIfNeeded(gf, initEco.connectedFinishedSawmills == 0u || initEco.sawmillEmergency);
+
+    if(initEco.sawmillEmergency)
+    {
+        const bool shouldCheckCancel =
+          initEco.boards <= SAWMILL_EMERGENCY_CANCEL_BOARDS_THRESHOLD
+          && (initEco.needsEmergencySawmillSite || initEco.connectedSawmillSites > 0u || initEco.boards <= 3u);
+        const bool shouldThrottleMetalworks = initEco.boards < SAWMILL_EMERGENCY_METALWORKS_PAUSE_BOARDS;
+
+        // Im Saegewerk-Notfall pausierte Saegewerke sofort wieder aktivieren
+        if(sawmillsPaused_)
+        {
+            sawmillsPaused_ = false;
+            for(const nobUsual* sawmill : aii.getBuildings(BuildingType::Sawmill))
+            {
+                if(sawmill && sawmill->isProductionDisabled())
+                    aii.SetProductionEnabled(sawmill->getPos(), true);
+            }
+        }
+
+        // Bei akut knappen Brettern unbegonnene Konkurrenz-Baustellen abbrechen, um Bretter & Bauarbeiter zu retten
+        if(shouldCheckCancel && cancelCompetingSitesForSawmillEmergency(initEco))
+            cachedEco.reset();
+
+        // Schlosserei sofort drosseln, damit keine letzten Bretter fuer sonstige Werkzeuge verbraucht werden
+        if(shouldThrottleMetalworks)
+            manageToolProduction(getEco());
+    }
 
     if(gf >= nextPlanGF_)
     {
@@ -946,6 +981,119 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
         dispatchGeologists(gf);
         nextGeologistGF_ = gf + 45u;
     }
+}
+
+void SmartFairAI::updateSawmillConnectivityState(unsigned currentGF)
+{
+    const unsigned width = gwb.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+
+    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    std::unordered_set<unsigned> mainFlagKeys;
+    mainFlagKeys.reserve(mainFlags.size());
+    for(const noFlag* flag : mainFlags)
+    {
+        if(flag)
+            mainFlagKeys.insert(encode(flag->getPos()));
+    }
+
+    std::unordered_set<unsigned> activeDisconnected;
+    bool hasConnectedFinished = false;
+    bool hasDisconnectedSawmill = false;
+
+    for(const nobUsual* sm : aii.getBuildings(BuildingType::Sawmill))
+    {
+        if(!sm)
+            continue;
+        const MapPoint smPos = sm->getPos();
+        const MapPoint flagPos = gwb.getNeighbour(smPos, Direction::SouthEast);
+        if(flagPos.isValid() && mainFlagKeys.find(encode(flagPos)) != mainFlagKeys.end())
+        {
+            hasConnectedFinished = true;
+            hasEverHadFinishedSawmill_ = true;
+        } else
+        {
+            const unsigned smKey = encode(smPos);
+            activeDisconnected.insert(smKey);
+            disconnectedSawmillFirstSeenGF_.emplace(smKey, currentGF);
+            hasDisconnectedSawmill = true;
+        }
+    }
+
+    for(auto it = disconnectedSawmillFirstSeenGF_.begin(); it != disconnectedSawmillFirstSeenGF_.end();)
+    {
+        if(activeDisconnected.find(it->first) == activeDisconnected.end())
+            it = disconnectedSawmillFirstSeenGF_.erase(it);
+        else
+            ++it;
+    }
+
+    bool hasDisconnectedSawmillSite = false;
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site || site->getBuildingType() != BuildingType::Sawmill)
+            continue;
+        const MapPoint flagPos = gwb.getNeighbour(site->getPos(), Direction::SouthEast);
+        if(!flagPos.isValid() || mainFlagKeys.find(encode(flagPos)) == mainFlagKeys.end())
+            hasDisconnectedSawmillSite = true;
+    }
+
+    // Bei abgetrenntem Saegewerk oder unverbundener Saegewerk-Baustelle sofortige Weganbindung erzwingen
+    if((!hasConnectedFinished && hasDisconnectedSawmill) || hasDisconnectedSawmillSite)
+        nextConnectGF_ = std::min(nextConnectGF_, currentGF);
+}
+
+bool SmartFairAI::cancelCompetingSitesForSawmillEmergency(const EconomyState& eco)
+{
+    if(!eco.sawmillEmergency || eco.connectedFinishedSawmills > 0u
+       || eco.boards > SAWMILL_EMERGENCY_CANCEL_BOARDS_THRESHOLD)
+    {
+        return false;
+    }
+
+    bool cancelledAny = false;
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+
+        const BuildingType bt = site->getBuildingType();
+        if(bt == BuildingType::Sawmill)
+            continue;
+
+        // Den allerersten Holzfaeller nur bei absolutem Bretter-Notstand (<= 2) abbrechen
+        if(bt == BuildingType::Woodcutter && eco.woodcutters <= 1u && eco.boards >= 4u)
+            continue;
+
+        const unsigned deliveredBoards =
+          static_cast<unsigned>(site->getBoards()) + static_cast<unsigned>(site->getUsedBoards());
+        const unsigned deliveredStones =
+          static_cast<unsigned>(site->getStones()) + static_cast<unsigned>(site->getUsedStones());
+        const unsigned totalNeededBoards = BUILDING_COSTS[bt].boards;
+
+        bool shouldCancel = false;
+        if(deliveredBoards == 0u && deliveredStones == 0u)
+        {
+            // Verlustfreier Abbruch: gibt bestellte Bretter auf dem Transportweg & Bauarbeiter sofort frei
+            shouldCancel = true;
+        } else if(eco.boards <= 3u && deliveredBoards == 0u && totalNeededBoards > 0u)
+        {
+            // Keine Bretter verloren, verhindert aber Abfluss der letzten Bretter waehrend der Planierzeit
+            shouldCancel = true;
+        } else if(eco.boards <= 2u && deliveredBoards < totalNeededBoards)
+        {
+            // Letzte Rettung vor dauerhaftem Bretter-Deadlock (< 2 Bretter ohne Saegewerk)
+            shouldCancel = true;
+        }
+
+        if(shouldCancel)
+        {
+            aii.DestroyBuilding(site->getPos());
+            cancelledAny = true;
+        }
+    }
+
+    return cancelledAny;
 }
 
 // ============================================================================
@@ -991,7 +1139,38 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     eco.hqGenerals = eco.hqByRank[4];
 
     eco.woodcutters = static_cast<unsigned>(aii.getBuildings(BuildingType::Woodcutter).size());
-    eco.sawmills = static_cast<unsigned>(aii.getBuildings(BuildingType::Sawmill).size());
+
+    // Saegewerke strikt nach echter Anbindung ans Haupt-Wegenetz (HQ, bzw. Lagerhaus falls HQ fehlt) bewerten
+    const unsigned width = gwb.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    std::unordered_set<unsigned> mainFlagKeys;
+    mainFlagKeys.reserve(mainFlags.size());
+    for(const noFlag* flag : mainFlags)
+    {
+        if(flag)
+            mainFlagKeys.insert(encode(flag->getPos()));
+    }
+
+    unsigned graceDisconnectedFinishedSawmills = 0u;
+    for(const nobUsual* sm : aii.getBuildings(BuildingType::Sawmill))
+    {
+        if(!sm)
+            continue;
+        const MapPoint flagPos = gwb.getNeighbour(sm->getPos(), Direction::SouthEast);
+        if(flagPos.isValid() && mainFlagKeys.find(encode(flagPos)) != mainFlagKeys.end())
+        {
+            ++eco.connectedFinishedSawmills;
+        } else
+        {
+            const auto it = disconnectedSawmillFirstSeenGF_.find(encode(sm->getPos()));
+            const unsigned discAge =
+              (it != disconnectedSawmillFirstSeenGF_.end() && currentGF_ >= it->second) ? (currentGF_ - it->second) : 0u;
+            if(discAge < SAWMILL_DISCONNECT_GRACE_GF)
+                ++graceDisconnectedFinishedSawmills;
+        }
+    }
+
     eco.foresters = static_cast<unsigned>(aii.getBuildings(BuildingType::Forester).size());
     eco.quarries = static_cast<unsigned>(aii.getBuildings(BuildingType::Quarry).size());
 
@@ -1042,7 +1221,23 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
         switch(bt)
         {
             case BuildingType::Woodcutter: ++eco.woodcutters; break;
-            case BuildingType::Sawmill: ++eco.sawmills; break;
+            case BuildingType::Sawmill:
+            {
+                const MapPoint flagPos = gwb.getNeighbour(site->getPos(), Direction::SouthEast);
+                const bool siteConnected =
+                  flagPos.isValid() && mainFlagKeys.find(encode(flagPos)) != mainFlagKeys.end();
+                const unsigned siteKey = encode(site->getPos());
+                const auto unconnIt = unconnectedSiteFirstSeenGF_.find(siteKey);
+                const unsigned unconnAge =
+                  (unconnIt != unconnectedSiteFirstSeenGF_.end() && currentGF_ >= unconnIt->second)
+                    ? (currentGF_ - unconnIt->second)
+                    : 0u;
+                const bool withinFreshGrace =
+                  (unconnIt == unconnectedSiteFirstSeenGF_.end()) || (unconnAge <= SAWMILL_SITE_FRESH_GRACE_GF);
+                if(siteConnected || withinFreshGrace)
+                    ++eco.connectedSawmillSites;
+                break;
+            }
             case BuildingType::Forester: ++eco.foresters; break;
             case BuildingType::Quarry: ++eco.quarries; break;
             case BuildingType::Fishery: ++eco.fisheries; break;
@@ -1083,6 +1278,15 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
         }
     }
 
+    eco.sawmills = eco.connectedFinishedSawmills + eco.connectedSawmillSites;
+    const bool hasFinishedOrGraceSawmill =
+      (eco.connectedFinishedSawmills > 0u) || (graceDisconnectedFinishedSawmills > 0u);
+    eco.sawmillEmergency =
+      (eco.connectedFinishedSawmills == 0u)
+      && (hasEverHadFinishedSawmill_ || eco.boards < 10u || eco.connectedSawmillSites == 0u);
+    eco.needsEmergencySawmillSite =
+      eco.sawmillEmergency && !hasFinishedOrGraceSawmill && (eco.connectedSawmillSites == 0u);
+
     // Echter Werkzeugmangel: prueft exakt, ob die Zahl unbesetzter Fachkraft-Slots den aktuellen Werkzeugbestand uebersteigt
     const auto calcDeficit = [](unsigned required, unsigned workers) -> unsigned {
         return (required > workers) ? (required - workers) : 0u;
@@ -1101,9 +1305,10 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     const unsigned hammerNeed = calcDeficit(desiredBuilders, inv.people[Job::Builder])
                                 + calcDeficit(desiredGeologists, inv.people[Job::Geologist]);
 
+    const unsigned requiredSawmills = std::max(eco.sawmills, eco.sawmillEmergency ? 1u : 0u);
     const bool missingPickAxe = (inv.goods[GoodType::PickAxe] < pickAxeNeed);
     const bool missingAxe = (inv.goods[GoodType::Axe] < calcDeficit(eco.woodcutters, inv.people[Job::Woodcutter]));
-    const bool missingSaw = (inv.goods[GoodType::Saw] < calcDeficit(eco.sawmills, inv.people[Job::Carpenter]));
+    const bool missingSaw = (inv.goods[GoodType::Saw] < calcDeficit(requiredSawmills, inv.people[Job::Carpenter]));
     const bool missingShovel = (inv.goods[GoodType::Shovel] < calcDeficit(eco.foresters, inv.people[Job::Forester]));
     const bool missingScythe = (inv.goods[GoodType::Scythe] < calcDeficit(eco.farms, inv.people[Job::Farmer]));
     const bool missingRod = (inv.goods[GoodType::RodAndLine] < calcDeficit(eco.fisheries, inv.people[Job::Fisher]));
@@ -1128,6 +1333,32 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const auto canPlace = [&](BuildingType bt, MilitaryRole role = MilitaryRole::Any) {
         return hasValidSiteForBuilding(bt, eco, role);
     };
+
+    // Absolute Notfall-Prioritaet: Kein ans Haupt-Wegenetz (HQ/Lagerhaus) angebundenes fertiges Saegewerk vorhanden!
+    if(eco.sawmillEmergency)
+    {
+        // Nur beim allerersten Spielstart mit ausreichend Start-Brettern den 1. Holzfaeller unmittelbar vorziehen
+        if(!hasEverHadFinishedSawmill_ && eco.woodcutters == 0u && eco.boards >= 6u
+           && canPlace(BuildingType::Woodcutter))
+        {
+            return BuildRequest{BuildingType::Woodcutter};
+        }
+
+        if(eco.needsEmergencySawmillSite)
+        {
+            if(canPlace(BuildingType::Sawmill))
+                return BuildRequest{BuildingType::Sawmill};
+            // Kein geeigneter Platz gefunden: strikter Baustopp, niemals durchfallen und Bretter verschwenden
+            return std::nullopt;
+        }
+
+        // Saegewerk-Baustelle steht bereits (oder abgetrenntes Saegewerk ist in kurzer Reconnect-Frist):
+        // strikter Baustopp fuer alle anderen Gebaeude bis wieder ein verbundenes Saegewerk arbeitet
+        if(eco.woodcutters == 0u && eco.boards >= 6u && canPlace(BuildingType::Woodcutter))
+            return BuildRequest{BuildingType::Woodcutter};
+
+        return std::nullopt;
+    }
 
     // 1A: Falls Gold vorhanden ist, noch keine Ausbildungsburg steht und im Hinterland kein Platz frei ist,
     //     direkt eine Grenz-Ausbildungsburg statt einer Baracke/Wachstube bauen
@@ -1209,7 +1440,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     // Stufe 1: Autarke Grund-Bauwirtschaft (Holz & Stein)
     if(eco.woodcutters < 1 && canPlace(BuildingType::Woodcutter))
         return BuildRequest{BuildingType::Woodcutter};
-    if(eco.sawmills < 1 && eco.woodcutters >= 1 && canPlace(BuildingType::Sawmill))
+    if(eco.sawmills < 1 && canPlace(BuildingType::Sawmill))
         return BuildRequest{BuildingType::Sawmill};
     if(eco.woodcutters < 2 && canPlace(BuildingType::Woodcutter))
         return BuildRequest{BuildingType::Woodcutter};
@@ -1846,7 +2077,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(hasClaimableGoldForInfra() && !hasDedicatedTrainingFortressOrSite() && eco.boards >= 4u && eco.stones >= 5u)
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
-    if(eco.activeConstructionSites >= maxParallelSites)
+    // Im Saegewerk-Notfall darf eine volle Baustellenliste den sofortigen Neubau niemals blockieren
+    if(!eco.needsEmergencySawmillSite && eco.activeConstructionSites >= maxParallelSites)
         return;
 
     const std::optional<BuildRequest> targetOpt = selectNextBuildingType(eco);
@@ -1888,7 +2120,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
       || (targetType == BuildingType::Watchtower
           && (targetRole == MilitaryRole::BorderStronghold || targetRole == MilitaryRole::TrainingFallback))
       || (targetType == BuildingType::Woodcutter && eco.woodcutters < 2u)
-      || (targetType == BuildingType::Sawmill && eco.sawmills < 1u)
+      || (targetType == BuildingType::Sawmill && (eco.sawmills < 1u || eco.needsEmergencySawmillSite))
       || (targetType == BuildingType::Quarry && eco.quarries < 1u);
 
     if(hasCriticalMineOrMintSite && !isHighPriorityBuild)
@@ -1930,11 +2162,15 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         if(scored.empty())
             return MapPoint::invalid();
 
-        const size_t checkLimit = std::min<size_t>(scored.size(), 18u);
+        const bool isEmergencySawmill =
+          (bType == BuildingType::Sawmill && (eco.needsEmergencySawmillSite || eco.connectedFinishedSawmills == 0u));
+        const size_t maxCandidatesToCheck = isEmergencySawmill ? 48u : 18u;
+        const size_t checkLimit = std::min<size_t>(scored.size(), maxCandidatesToCheck);
         std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(checkLimit), scored.end(),
                           [](const auto& a, const auto& b) { return a.first > b.first; });
 
-        const unsigned maxRoadLen = isMineBuildingType(bType) ? 36u : ((bType == BuildingType::Farm) ? 30u : 24u);
+        const unsigned maxRoadLen =
+          (isMineBuildingType(bType) || isEmergencySawmill) ? 36u : ((bType == BuildingType::Farm) ? 30u : 24u);
 
         for(size_t i = 0u; i < checkLimit; ++i)
         {
@@ -1950,9 +2186,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
                 return pt;
         }
 
-        // Fuer Burgen, Notfall-Ausbildungstuerme und Minen bei engem Strassennetz auch T-Kreuzungs-Splits pruefen,
-        // damit eingerahmte Bauplaetze oder Bergminen nicht faelschlich als unerreichbar verworfen werden
-        if(bType == BuildingType::Fortress || role == MilitaryRole::TrainingFallback || isMineBuildingType(bType))
+        // Fuer Burgen, Notfall-Ausbildungstuerme, Minen und Notfall-Saegewerke bei engem Strassennetz
+        // auch T-Kreuzungs-Splits pruefen, damit eingerahmte Bauplaetze nicht faelschlich verworfen werden
+        if(bType == BuildingType::Fortress || role == MilitaryRole::TrainingFallback || isMineBuildingType(bType)
+           || isEmergencySawmill)
         {
             for(size_t i = 0u; i < checkLimit; ++i)
             {
@@ -1994,7 +2231,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         }
     }
 
-    if(!bestSpot.isValid() && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse
+    if(!bestSpot.isValid() && !eco.sawmillEmergency && targetType != BuildingType::Sawmill
+       && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse
        && targetType != BuildingType::Watchtower && targetType != BuildingType::Fortress
        && targetType != BuildingType::Mint && targetType != BuildingType::Catapult
        && targetType != BuildingType::Storehouse)
@@ -4997,18 +5235,32 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
     };
 
     DesiredToolWeights w;
-    w.tongs = calcWeight(GoodType::Tongs, calcDeficit(eco.armories, inv.people[Job::Armorer]), false);
-    w.hammer = calcWeight(GoodType::Hammer, hammerDef, inv.people[Job::Builder] < 3u);
-    w.axe = calcWeight(GoodType::Axe, calcDeficit(eco.woodcutters, inv.people[Job::Woodcutter]), false);
-    w.saw = calcWeight(GoodType::Saw, calcDeficit(eco.sawmills, inv.people[Job::Carpenter]), false);
-    w.pickAxe = calcWeight(GoodType::PickAxe, pickAxeDef, true);
-    w.shovel = calcWeight(GoodType::Shovel, calcDeficit(eco.foresters, inv.people[Job::Forester]), false);
-    w.crucible = calcWeight(GoodType::Crucible, crucibleDef, false);
-    w.rodAndLine = calcWeight(GoodType::RodAndLine, calcDeficit(eco.fisheries, inv.people[Job::Fisher]), false);
-    w.scythe = calcWeight(GoodType::Scythe, calcDeficit(eco.farms, inv.people[Job::Farmer]), true);
-    w.cleaver = calcWeight(GoodType::Cleaver, calcDeficit(eco.slaughterhouses, inv.people[Job::Butcher]), false);
-    w.rollingpin = calcWeight(GoodType::Rollingpin, calcDeficit(eco.bakeries, inv.people[Job::Baker]), false);
-    w.bow = calcWeight(GoodType::Bow, calcDeficit(eco.hunters, inv.people[Job::Hunter]), false);
+    const bool conserveBoardsForSawmill =
+      eco.sawmillEmergency && eco.boards < SAWMILL_EMERGENCY_METALWORKS_PAUSE_BOARDS;
+    const bool needEmergencySaw =
+      conserveBoardsForSawmill && inv.people[Job::Carpenter] == 0u && inv.goods[GoodType::Saw] == 0u;
+
+    if(conserveBoardsForSawmill)
+    {
+        // Im Saegewerk-Notfall mit knappen Brettern keine Bretter fuer sonstige Werkzeuge verbrauchen;
+        // nur falls keine Saege/Zimmermann vorhanden ist, exklusiv eine Saege herstellen
+        w.saw = needEmergencySaw ? 10u : 0u;
+    } else
+    {
+        const unsigned requiredSawmills = std::max(eco.sawmills, eco.sawmillEmergency ? 1u : 0u);
+        w.tongs = calcWeight(GoodType::Tongs, calcDeficit(eco.armories, inv.people[Job::Armorer]), false);
+        w.hammer = calcWeight(GoodType::Hammer, hammerDef, inv.people[Job::Builder] < 3u);
+        w.axe = calcWeight(GoodType::Axe, calcDeficit(eco.woodcutters, inv.people[Job::Woodcutter]), false);
+        w.saw = calcWeight(GoodType::Saw, calcDeficit(requiredSawmills, inv.people[Job::Carpenter]), false);
+        w.pickAxe = calcWeight(GoodType::PickAxe, pickAxeDef, true);
+        w.shovel = calcWeight(GoodType::Shovel, calcDeficit(eco.foresters, inv.people[Job::Forester]), false);
+        w.crucible = calcWeight(GoodType::Crucible, crucibleDef, false);
+        w.rodAndLine = calcWeight(GoodType::RodAndLine, calcDeficit(eco.fisheries, inv.people[Job::Fisher]), false);
+        w.scythe = calcWeight(GoodType::Scythe, calcDeficit(eco.farms, inv.people[Job::Farmer]), true);
+        w.cleaver = calcWeight(GoodType::Cleaver, calcDeficit(eco.slaughterhouses, inv.people[Job::Butcher]), false);
+        w.rollingpin = calcWeight(GoodType::Rollingpin, calcDeficit(eco.bakeries, inv.people[Job::Baker]), false);
+        w.bow = calcWeight(GoodType::Bow, calcDeficit(eco.hunters, inv.people[Job::Hunter]), false);
+    }
 
     const std::array<uint8_t, 12> arr = w.toArray();
     uint8_t maxWeight = 0u;
@@ -5025,7 +5277,14 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
     }
 
     // Schlosserei gezielt pausieren, sobald kein Werkzeug benoetigt wird (schuetzt Eisenbarren fuer Waffenschmieden)
-    const bool shouldProduce = (maxWeight > 0u) && (eco.toolShortage || eco.iron >= 5u);
+    // und im Saegewerk-Notfall Bretter fuer den Neubau schuetzen (mindestens 2 Bretter fuer das Saegewerk reservieren)
+    bool shouldProduce = (maxWeight > 0u) && (eco.toolShortage || eco.iron >= 5u);
+    if(conserveBoardsForSawmill)
+    {
+        const bool canSpendBoardOnSaw =
+          needEmergencySaw && (eco.boards >= 3u || eco.connectedFinishedSawmills > 0u);
+        shouldProduce = canSpendBoardOnSaw;
+    }
     for(const nobUsual* mw : metalworksList)
     {
         if(!mw)
@@ -5089,7 +5348,11 @@ void SmartFairAI::manageCoalAndSurplusConsumers(const EconomyState& eco)
     }
 
     // 3. Saegewerke: bei extremem Bretter-Ueberfluss (> 80) pausieren, um Strassen fuer Waffen & Nahrung freizuhalten
-    if(!sawmillsPaused_)
+    //    Im Saegewerk-Notfall niemals pausieren!
+    if(eco.sawmillEmergency || eco.connectedFinishedSawmills == 0u)
+    {
+        sawmillsPaused_ = false;
+    } else if(!sawmillsPaused_)
     {
         if(eco.boards >= 80u)
             sawmillsPaused_ = true;
@@ -5337,8 +5600,76 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
             tryBridgeFlagComponent(wh->getFlag(), 45u);
     }
 
-    // 2. Unverbundene Baustellen pruefen, ggf. nahe Foerster pausieren und nur nach langer Blockade abreissen
+    // 1b. Hoechste Verbindungs-Prioritaet fuer abgetrennte fertige Saegewerke und Saegewerk-Baustellen
+    bool hasConnectedFinishedSawmill = false;
+    for(const nobUsual* sm : aii.getBuildings(BuildingType::Sawmill))
+    {
+        if(!sm)
+            continue;
+        const MapPoint smPos = sm->getPos();
+        const MapPoint flagPos = gwb.getNeighbour(smPos, Direction::SouthEast);
+        if(!flagPos.isValid() || !aii.isOwnTerritory(flagPos))
+            continue;
+
+        const unsigned flagKey = encode(flagPos);
+        if(mainFlagKeys.find(flagKey) != mainFlagKeys.end())
+        {
+            hasConnectedFinishedSawmill = true;
+            continue;
+        }
+
+        if(!aii.isObjectTypeOnNode(flagPos, NodalObjectType::Flag))
+        {
+            if(reconnectAttempts < maxReconnectAttemptsPerTick)
+            {
+                aii.SetFlag(flagPos);
+                ++reconnectAttempts;
+            }
+            pauseNearbyForesters(smPos);
+            continue;
+        }
+
+        const noBase* flagObj = gwb.getNO(flagPos);
+        const noFlag* smFlag =
+          (flagObj && flagObj->getGOT() == GO_Type::Flag) ? static_cast<const noFlag*>(flagObj) : nullptr;
+        if(smFlag && reconnectAttempts < maxReconnectAttemptsPerTick)
+        {
+            bool connected = false;
+            if(countFlagRoadConnections(smFlag) == 0u)
+            {
+                ++reconnectAttempts;
+                connected = connectBuildingToRoadNetwork(smPos, true);
+            } else
+            {
+                connected = tryBridgeFlagComponent(smFlag, 45u);
+            }
+
+            if(connected)
+            {
+                if(mainFlagKeys.insert(flagKey).second)
+                    mainFlags.push_back(smFlag);
+                hasConnectedFinishedSawmill = true;
+                continue;
+            }
+        }
+        pauseNearbyForesters(smPos);
+    }
+
+    // 2. Unverbundene Baustellen pruefen (Saegewerk-Baustellen zuerst!), ggf. nahe Foerster pausieren
+    std::vector<const noBuildingSite*> orderedSites;
+    orderedSites.reserve(aii.getBuildingSites().size());
     for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::Sawmill)
+            orderedSites.push_back(site);
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() != BuildingType::Sawmill)
+            orderedSites.push_back(site);
+    }
+
+    for(const noBuildingSite* site : orderedSites)
     {
         if(!site)
             continue;
@@ -5398,7 +5729,9 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
         // Verbindung blockiert (oft frisch gepflanzte Baeume) -> Foerster in der Naehe deaktivieren, bis gebaut wird
         pauseNearbyForesters(sitePos);
 
-        if(unconnectedDuration >= 1200u)
+        const unsigned maxUnconnectedDuration =
+          (site->getBuildingType() == BuildingType::Sawmill && !hasConnectedFinishedSawmill) ? 300u : 1200u;
+        if(unconnectedDuration >= maxUnconnectedDuration)
         {
             aii.DestroyBuilding(sitePos);
             if(siteFlag && countFlagRoutes(siteFlag) <= 1)
@@ -6438,11 +6771,17 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
     if(cdIt != blockedSiteCooldown_.end() && (currentGF_ - cdIt->second) < BLOCKED_SITE_COOLDOWN_GF)
         return -1.0;
 
+    const bool isEmergencySawmill =
+      (type == BuildingType::Sawmill && (eco.needsEmergencySawmillSite || eco.connectedFinishedSawmills == 0u));
+
     const auto unreachIt = tempUnreachableCooldown_.find(key);
     if(unreachIt != tempUnreachableCooldown_.end())
     {
         unsigned unreachCooldown = TEMP_UNREACHABLE_COOLDOWN_GF;
-        if(isMineBuildingType(type))
+        if(isEmergencySawmill)
+        {
+            unreachCooldown = TEMP_UNREACHABLE_SAWMILL_COOLDOWN_GF;
+        } else if(isMineBuildingType(type))
         {
             const size_t mIdx = mineTypeToIndex(type);
             if(mIdx < pendingMineReplacements_.size() && pendingMineReplacements_[mIdx] > 0u)
@@ -6475,7 +6814,7 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
         case BuildingType::PigFarm:
         case BuildingType::Slaughterhouse:
         case BuildingType::Brewery:
-        case DONKEY_BREEDER_TYPE: baseScore = evaluateFoodProcessingSite(pos, type); break;
+        case DONKEY_BREEDER_TYPE: baseScore = evaluateFoodProcessingSite(pos, type, isEmergencySawmill); break;
 
         case BuildingType::CoalMine:
         case BuildingType::IronMine:
@@ -6501,18 +6840,18 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
     if(baseScore <= 0.0)
         return -1.0;
 
-    const double roadPenalty = computeRoadConnectionPenalty(pos, type);
+    const double roadPenalty = computeRoadConnectionPenalty(pos, type, isEmergencySawmill);
     if(roadPenalty >= 500.0)
         return -1.0;
 
     const double footprintPenalty = computeFootprintOpportunityPenalty(pos, type);
     const double finalScore = baseScore - roadPenalty - footprintPenalty;
 
-    // Allererstes Grundwirtschaftsgebaeude (Holzfaeller/Saegewerk/Steinbruch #1) nie komplett blockieren,
-    // falls auf einer winzigen Startflaeche wirklich nur ein Feld nahe dem reservierten Burgplatz existiert
+    // Allererstes Grundwirtschaftsgebaeude (Holzfaeller/Saegewerk/Steinbruch #1) sowie Notfall-Saegewerk
+    // nie komplett blockieren, falls nur ein Feld nahe dem reservierten Burgplatz oder Bauernhof existiert
     const bool isEssentialFirstStarter =
       (type == BuildingType::Woodcutter && eco.woodcutters == 0u)
-      || (type == BuildingType::Sawmill && eco.sawmills == 0u)
+      || (type == BuildingType::Sawmill && (eco.sawmills == 0u || isEmergencySawmill))
       || (type == BuildingType::Quarry && eco.quarries == 0u);
     if(isEssentialFirstStarter && finalScore <= 0.0 && (baseScore - roadPenalty) > 0.0)
         return 0.5;
@@ -6694,12 +7033,17 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) cons
     return score;
 }
 
-double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type) const
+double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, bool sawmillEmergency) const
 {
-    if(isNearAnyFarm(pos, 3))
-        return -1.0;
-
     double score = 40.0;
+
+    if(isNearAnyFarm(pos, 3))
+    {
+        if(type == BuildingType::Sawmill && sawmillEmergency)
+            score -= 25.0; // Im Saegewerk-Notfall nicht hart blockieren, sondern nur abwerten
+        else
+            return -1.0;
+    }
 
     // Brauereien gezielt nah am HQ platzieren (Bier wird strikt nur im HQ eingelagert)
     if(type == BuildingType::Brewery)
@@ -6732,6 +7076,21 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type) 
             const unsigned wcDist = distanceToNearestBuildingOrSite(pos, BuildingType::Woodcutter);
             if(wcDist <= 9u)
                 score += static_cast<double>(11u - wcDist) * 3.5;
+
+            if(sawmillEmergency)
+            {
+                // Im Notfall kurze Lieferwege fuer die letzten Bretter & Steine stark bevorzugen
+                score += 35.0;
+                const unsigned whDist = distanceToNearestStorehouse(pos);
+                if(whDist <= 14u)
+                    score += static_cast<double>(16u - whDist) * 3.0;
+                if(const nobHQ* hq = aii.getHeadquarter())
+                {
+                    const unsigned hqDist = gwb.calcDistance(pos, hq->getPos());
+                    if(hqDist <= 16u)
+                        score += static_cast<double>(18u - hqDist) * 2.5;
+                }
+            }
             break;
         }
         case BuildingType::Mill:
@@ -7777,13 +8136,14 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
 // 6. MILITAER-, MUENZ- & ANGRIFFSSTEUERUNG
 // ============================================================================
 
-void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF)
+void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSawmill)
 {
-    if(buildOrderApplied_)
+    if(buildOrderApplied_ && buildOrderSawmillEmergency_ == prioritizeSawmill)
         return;
 
     // Eigene Baureihenfolge aktivieren: Minen (insb. Goldmine), Muenzpraegerei, Burgen und Baustoff-Basis
     // erhalten von der Engine vorrangig Bretter & Steine gegenueber nachrangigen Nebenbaustellen.
+    // Im Saegewerk-Notfall rutscht BuildingType::Sawmill dynamisch auf absoluten Platz 1 (Index 0).
     constexpr std::array<BuildingType, 28> priorityPrefix = {
       BuildingType::GoldMine,       BuildingType::CoalMine,     BuildingType::IronMine,
       BuildingType::Mint,           BuildingType::Fortress,     BuildingType::Watchtower,
@@ -7810,6 +8170,12 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF)
         return false;
     };
 
+    if(prioritizeSawmill && writeIdx < desiredOrder.size()
+       && containsInRange(standardOrder, standardOrder.size(), BuildingType::Sawmill))
+    {
+        desiredOrder[writeIdx++] = BuildingType::Sawmill;
+    }
+
     for(const BuildingType bt : priorityPrefix)
     {
         if(writeIdx >= desiredOrder.size())
@@ -7830,7 +8196,10 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF)
         return;
 
     if(aii.ChangeBuildOrder(true, desiredOrder))
+    {
         buildOrderApplied_ = (currentGF > 0u);
+        buildOrderSawmillEmergency_ = prioritizeSawmill;
+    }
 }
 
 void SmartFairAI::applyMilitarySettingsIfNeeded(unsigned currentGF)
@@ -9222,7 +9591,7 @@ double SmartFairAI::scoreWarehouseAttackTarget(const nobBaseWarehouse* enemyWh, 
 // 7. HILFSFUNKTIONEN FUER GEOMETRIE, RESSOURCEN, LANDWEG-BFS & FEINDKONTAKT
 // ============================================================================
 
-double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const
+double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type, bool sawmillEmergency) const
 {
     const MapPoint flagPos = gwb.getNeighbour(buildingPos, Direction::SouthEast);
     if(!flagPos.isValid())
@@ -9237,8 +9606,9 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingT
     }
 
     const bool isMine = isMineBuildingType(type);
-    const bool allowExtendedReach = isMine || type == BuildingType::Farm;
-    const unsigned maxAllowedDist = isMine ? 36u : (allowExtendedReach ? 28u : 22u);
+    const bool isEmergencySawmill = (type == BuildingType::Sawmill && sawmillEmergency);
+    const bool allowExtendedReach = isMine || type == BuildingType::Farm || isEmergencySawmill;
+    const unsigned maxAllowedDist = (isMine || isEmergencySawmill) ? 36u : (allowExtendedReach ? 28u : 22u);
     if(minDist == std::numeric_limits<unsigned>::max() || minDist > maxAllowedDist)
         return 500.0;
 

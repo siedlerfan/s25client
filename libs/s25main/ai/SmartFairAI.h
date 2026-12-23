@@ -103,6 +103,11 @@ private:
         unsigned activeConstructionSites = 0;
         unsigned activeMilitaryExpansionSites = 0;
 
+        unsigned connectedFinishedSawmills = 0;
+        unsigned connectedSawmillSites = 0;
+        bool sawmillEmergency = false;
+        bool needsEmergencySawmillSite = false;
+
         unsigned getTotalMines() const { return coalMines + ironMines + graniteMines + goldMines; }
         unsigned getOreMines() const { return coalMines + ironMines + goldMines; }
     };
@@ -149,6 +154,8 @@ private:
                                                   unsigned maxOreMines = 12u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
                                  MilitaryRole role = MilitaryRole::Any) const;
+    void updateSawmillConnectivityState(unsigned currentGF);
+    bool cancelCompetingSitesForSawmillEmergency(const EconomyState& eco);
     void planNextBuilding(const EconomyState& eco);
 
     bool isGoldDiscovered() const;
@@ -255,7 +262,7 @@ private:
     double evaluateFisherySite(MapPoint pos) const;
     double evaluateHunterSite(MapPoint pos) const;
     double evaluateFarmSite(MapPoint pos, const EconomyState& eco) const;
-    double evaluateFoodProcessingSite(MapPoint pos, BuildingType type) const;
+    double evaluateFoodProcessingSite(MapPoint pos, BuildingType type, bool sawmillEmergency = false) const;
     double evaluateMineSite(MapPoint pos, BuildingType mineType) const;
     double evaluateIndustrySite(MapPoint pos, BuildingType type) const;
     double evaluateCatapultSite(MapPoint pos) const;
@@ -266,7 +273,7 @@ private:
     double evaluateDirectionalExpansionBonus(MapPoint pos) const;
     double evaluateOpenMeadowExpansionBonus(MapPoint pos) const;
 
-    void applyBuildOrderIfNeeded(unsigned currentGF);
+    void applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSawmill);
     void applyMilitarySettingsIfNeeded(unsigned currentGF);
     void enforceGoldPolicy(unsigned currentGF);
     void setBuildingTroopLimits(const nobMilitary* mil, const std::array<unsigned, 5>& limits);
@@ -282,7 +289,7 @@ private:
                                       unsigned stagnationGF, bool depletedEndgame, bool activeBuildup,
                                       bool allowAttrition, unsigned& outAttackCount, bool& outIsAttrition) const;
 
-    double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type) const;
+    double computeRoadConnectionPenalty(MapPoint buildingPos, BuildingType type, bool sawmillEmergency = false) const;
     double computeFootprintOpportunityPenalty(MapPoint pos, BuildingType type) const;
     bool hasExploredSignWithResource(MapPoint pos, BuildingType desiredMineType, unsigned& outAmount) const;
     unsigned countFarmableTilesInRadius2(MapPoint pos) const;
@@ -335,6 +342,7 @@ private:
     std::array<unsigned, 4> pendingMineReplacementGF_ = {0u, 0u, 0u, 0u};
     std::unordered_map<unsigned, BuildingType> trackedActiveMines_;
     std::unordered_map<unsigned, LostMineSpot> lostMineSpots_;
+    std::unordered_map<unsigned, unsigned> disconnectedSawmillFirstSeenGF_;
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 
@@ -355,6 +363,7 @@ private:
 
     MapPoint lastPlannedSitePos_ = MapPoint::invalid();
     unsigned lastPlannedSiteGF_ = 0u;
+    bool hasEverHadFinishedSawmill_ = false;
 
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
@@ -371,6 +380,7 @@ private:
     unsigned lastObservedOwnMilCount_ = 0u;
     bool militarySettingsApplied_ = false;
     bool buildOrderApplied_ = false;
+    bool buildOrderSawmillEmergency_ = false;
 
     unsigned nextConnectGF_ = 0u;
     unsigned nextPlanGF_ = 0u;
