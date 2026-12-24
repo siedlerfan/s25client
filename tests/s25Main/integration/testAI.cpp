@@ -5,10 +5,12 @@
 #include "PointOutput.h"
 #include "RttrForeachPt.h"
 #include "ai/AIPlayer.h"
+#include "ai/SmartFairAI.h"
 #include "ai/aijh/AIPlayerJH.h"
 #include "buildings/noBuilding.h"
 #include "buildings/noBuildingSite.h"
 #include "buildings/nobBaseWarehouse.h"
+#include "buildings/nobHQ.h"
 #include "buildings/nobMilitary.h"
 #include "factories/AIFactory.h"
 #include "factories/BuildingFactory.h"
@@ -19,6 +21,8 @@
 #include "worldFixtures/WorldWithGCExecution.h"
 #include "worldFixtures/terrainHelpers.h"
 #include "nodeObjs/noFlag.h"
+#include "nodeObjs/noGranite.h"
+#include "nodeObjs/noSign.h"
 #include "nodeObjs/noTree.h"
 #include "gameTypes/GameTypesOutput.h"
 #include "gameTypes/MineResourceBehavior.h"
@@ -510,6 +514,255 @@ BOOST_FIXTURE_TEST_CASE(DoBuildMilitaryBuildingsOutsideComputerBarrier, BiggerWo
           },
           true));
 }
- 
+
+namespace {
+using SmartFairWorldFixture = WorldWithGCExecution<1, 32, 32>;
+
+void setupBasicSmartFairEconomyWorld(GameWorld& world, MapPoint hqPos, unsigned stonesCount)
+{
+    // Place trees and granite outside immediate HQ radius-2 so woodcutters, quarries, and Castle spots all fit
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(6, -4)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-6, -4)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    world.initAfterLoad();
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 24;
+    inv[GoodType::Stones] = stonesCount;
+    inv[GoodType::Gold] = 4;
+    inv[GoodType::Coal] = 8;
+    hq->addToInventory(inv, true);
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsTrainingFortressInSameTurnAsMint, SmartFairWorldFixture)
+{
+    setupBasicSmartFairEconomyWorld(world, hqPos, 16u);
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    bool mintBuilt = false;
+    bool fortressPresentOnMintTurn = false;
+
+    for(unsigned gf = 0; gf < 2500;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        const bool hadMintBefore = playerHasBld(player, BuildingType::Mint);
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        const bool hasMintNow = playerHasBld(player, BuildingType::Mint);
+        const bool hasFortressNow = playerHasBld(player, BuildingType::Fortress);
+        if(!hadMintBefore && hasMintNow)
+        {
+            mintBuilt = true;
+            fortressPresentOnMintTurn = hasFortressNow;
+            break;
+        }
+    }
+
+    BOOST_TEST(mintBuilt);
+    BOOST_TEST(fortressPresentOnMintTurn);
+    BOOST_TEST(playerHasBld(player, BuildingType::Fortress));
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsTrainingFortressWithMintEvenWithLowStones, SmartFairWorldFixture)
+{
+    // Start with only 3 stones (below the old 6-stone threshold)
+    setupBasicSmartFairEconomyWorld(world, hqPos, 3u);
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    bool mintBuilt = false;
+    bool fortressPresentOnMintTurn = false;
+
+    for(unsigned gf = 0; gf < 2500;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        const bool hadMintBefore = playerHasBld(player, BuildingType::Mint);
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        const bool hasMintNow = playerHasBld(player, BuildingType::Mint);
+        const bool hasFortressNow = playerHasBld(player, BuildingType::Fortress);
+        if(!hadMintBefore && hasMintNow)
+        {
+            mintBuilt = true;
+            fortressPresentOnMintTurn = hasFortressNow;
+            break;
+        }
+    }
+
+    BOOST_TEST(mintBuilt);
+    BOOST_TEST(fortressPresentOnMintTurn);
+    BOOST_TEST(playerHasBld(player, BuildingType::Fortress));
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_RebuildsDestroyedTrainingFortressWhileMintExists, SmartFairWorldFixture)
+{
+    setupBasicSmartFairEconomyWorld(world, hqPos, 16u);
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    // Wait until both Mint and Fortress exist
+    for(unsigned gf = 0; gf < 2500;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+        if(playerHasBld(player, BuildingType::Mint) && playerHasBld(player, BuildingType::Fortress))
+            break;
+    }
+    BOOST_TEST_REQUIRE(playerHasBld(player, BuildingType::Mint));
+    BOOST_TEST_REQUIRE(playerHasBld(player, BuildingType::Fortress));
+
+    // Destroy all fortresses/fortress sites while Mint remains
+    std::vector<MapPoint> fortPositions;
+    for(const noBuildingSite* site : player.getBuildingRegister().getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::Fortress)
+            fortPositions.push_back(site->getPos());
+    }
+    for(const nobMilitary* mil : player.getBuildingRegister().getMilitaryBuildings())
+    {
+        if(mil && mil->getBuildingType() == BuildingType::Fortress)
+            fortPositions.push_back(mil->getPos());
+    }
+    for(const MapPoint pos : fortPositions)
+        this->DestroyBuilding(pos);
+    BOOST_TEST_REQUIRE(!playerHasBld(player, BuildingType::Fortress));
+
+    // SmartFairAI must promptly place a replacement training fortress
+    for(unsigned gf = 0; gf < 600;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+        if(playerHasBld(player, BuildingType::Fortress))
+            break;
+    }
+    BOOST_TEST(playerHasBld(player, BuildingType::Fortress));
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsTrainingFortressInSameTurnAsMintAfterGoldDiscovery, SmartFairWorldFixture)
+{
+    // Place trees, granite, and a mineable mountain patch with discovered gold and coal signs (0 starting gold)
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(6, 4)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-6, 4)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    const DescIdx<TerrainDesc> mineableTerrain = getMineableTerrain(world.getDescription());
+    const MapPoint mountainCenter = world.makeMapPoint(hqPos + Position(0, -7));
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(mountainCenter, 3))
+    {
+        MapNode& node = world.getNodeWriteable(pt);
+        node.t1 = node.t2 = mineableTerrain;
+    }
+    const MapPoint goldPos = mountainCenter;
+    const MapPoint coalPos = world.makeMapPoint(mountainCenter + Position(2, 0));
+    world.getNodeWriteable(goldPos).resources = Resource(ResourceType::Gold, 7);
+    world.getNodeWriteable(coalPos).resources = Resource(ResourceType::Coal, 7);
+    world.setNO(goldPos, new noSign(goldPos, Resource(ResourceType::Gold, 7)));
+    world.setNO(coalPos, new noSign(coalPos, Resource(ResourceType::Coal, 7)));
+    world.initAfterLoad();
+    BOOST_TEST_REQUIRE(world.getBQ(goldPos, curPlayer) == BuildingQuality::Mine);
+    BOOST_TEST_REQUIRE(world.getBQ(coalPos, curPlayer) == BuildingQuality::Mine);
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 28;
+    inv[GoodType::Stones] = 16;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    inv[GoodType::Coal] = 4;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    bool mintPlaced = false;
+    bool fortressPresentOnMintTurn = false;
+    bool bothFinished = false;
+
+    for(unsigned gf = 0; gf < 12000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        const bool hadMintBefore = playerHasBld(player, BuildingType::Mint);
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        const bool hasMintNow = playerHasBld(player, BuildingType::Mint);
+        const bool hasFortressNow = playerHasBld(player, BuildingType::Fortress);
+        if(!hadMintBefore && hasMintNow)
+        {
+            mintPlaced = true;
+            fortressPresentOnMintTurn = hasFortressNow;
+        }
+
+        const bool finishedMint = !player.getBuildingRegister().getBuildings(BuildingType::Mint).empty();
+        bool finishedFortWithCoins = false;
+        for(const nobMilitary* mil : player.getBuildingRegister().getMilitaryBuildings())
+        {
+            if(mil && mil->getBuildingType() == BuildingType::Fortress && !mil->isGoldDisabled())
+            {
+                finishedFortWithCoins = true;
+                break;
+            }
+        }
+        if(finishedMint && finishedFortWithCoins)
+        {
+            bothFinished = true;
+            break;
+        }
+    }
+
+    BOOST_TEST(mintPlaced);
+    BOOST_TEST(fortressPresentOnMintTurn);
+    BOOST_TEST(bothFinished);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
  
