@@ -215,6 +215,8 @@ BOOST_AUTO_TEST_CASE(SettingsFunctions)
 
     SET_AND_CHECK(speed, GS_VERYSLOW, GameSpeed::VerySlow);
     SET_AND_CHECK(speed, GS_FAST, GameSpeed::Fast);
+    SET_AND_CHECK(speed, GS_SPEED5, GameSpeed::Speed5);
+    SET_AND_CHECK(speed, GS_SPEED6, GameSpeed::Speed6);
     SET_AND_CHECK(objective, GO_TOTALDOMINATION, GameObjective::TotalDomination);
     SET_AND_CHECK(objective, GO_CONQUER3_4, GameObjective::Conquer3_4);
     SET_AND_CHECK(startWares, SWR_LOW, StartWares::Low);

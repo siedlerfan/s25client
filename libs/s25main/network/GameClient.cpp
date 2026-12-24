@@ -53,6 +53,7 @@
 #include "s25util/strFuncs.h"
 #include "s25util/utf8.h"
 #include <boost/filesystem.hpp>
+#include <algorithm>
 #include <helpers/chronoIO.h>
 #include <memory>
 
@@ -202,8 +203,8 @@ void GameClient::run()
     } else if(state == ClientState::Game)
         executeGameFrame();
 
-    // maximal 10 Pakete verschicken
-    mainPlayer.sendMsgs(10);
+    // Flush queued packets (allow more packets during gameplay for multi-GF high-speed ticks)
+    mainPlayer.sendMsgs((state == ClientState::Game) ? 32 : 10);
 
     mainPlayer.executeMsgs(*this);
 }
@@ -1170,12 +1171,19 @@ void GameClient::increaseSpeed(const bool wraparound)
 {
     const auto curSpeed = framesinfo.gfLengthReq;
     // Note: Higher speed = lower gf_length value
-    // Go from debug speed directly back to min speed, else in fixed steps
+    // Find the next faster (smaller gf_length) level from SPEED_LEVELS, or fall through to MAX_SPEED_DEBUG
     static_assert(MIN_SPEED_DEBUG > MIN_SPEED);
-    if(framesinfo.gfLengthReq > MIN_SPEED)
-        setNewSpeed(MIN_SPEED); // NOLINT(bugprone-branch-clone)
-    else
-        setNewSpeed((framesinfo.gfLengthReq - 1ms) / SPEED_STEP * SPEED_STEP);
+    static_assert(MAX_SPEED_DEBUG < MAX_SPEED);
+    std::chrono::milliseconds nextSpeed = MAX_SPEED_DEBUG;
+    for(const auto level : SPEED_LEVELS)
+    {
+        if(level < curSpeed)
+        {
+            nextSpeed = level;
+            break;
+        }
+    }
+    setNewSpeed(nextSpeed);
     // If unchanged we capped at max speed, so wrap around if requested
     if(wraparound && framesinfo.gfLengthReq == curSpeed)
         setNewSpeed(MIN_SPEED);
@@ -1183,16 +1191,24 @@ void GameClient::increaseSpeed(const bool wraparound)
 
 void GameClient::decreaseSpeed()
 {
-    if((DEBUG_MODE || replayMode) && framesinfo.gfLengthReq >= MIN_SPEED)
-        setNewSpeed(MIN_SPEED_DEBUG);
-    else
-        setNewSpeed(framesinfo.gfLengthReq / SPEED_STEP * SPEED_STEP + SPEED_STEP);
+    const auto curSpeed = framesinfo.gfLengthReq;
+    // Find the next slower (larger gf_length) level from SPEED_LEVELS, or fall through to MIN_SPEED_DEBUG
+    std::chrono::milliseconds nextSpeed = MIN_SPEED_DEBUG;
+    for(auto it = SPEED_LEVELS.rbegin(); it != SPEED_LEVELS.rend(); ++it)
+    {
+        if(*it > curSpeed)
+        {
+            nextSpeed = *it;
+            break;
+        }
+    }
+    setNewSpeed(nextSpeed);
 }
 
 void GameClient::setNewSpeed(std::chrono::milliseconds gfLength)
 {
-    static_assert(MIN_SPEED >= SPEED_GF_LENGTHS[GameSpeed::VeryFast], "Not all speeds reachable");
-    static_assert(MAX_SPEED <= SPEED_GF_LENGTHS[GameSpeed::VerySlow], "Not all speeds reachable");
+    static_assert(MAX_SPEED <= SPEED_GF_LENGTHS[GameSpeed::Speed6], "Not all speeds reachable");
+    static_assert(MIN_SPEED >= SPEED_GF_LENGTHS[GameSpeed::VerySlow], "Not all speeds reachable");
     const auto minSpeed = (replayMode || DEBUG_MODE) ? MIN_SPEED_DEBUG : MIN_SPEED;
     const auto maxSpeed = (replayMode || DEBUG_MODE) ? MAX_SPEED_DEBUG : MAX_SPEED;
     const auto oldSpeed = framesinfo.gfLengthReq;
@@ -1278,7 +1294,7 @@ void GameClient::executeGameFrame()
     if(framesinfo.isPaused)
         return; // Pause
 
-    FramesInfo::UsedClock::time_point currentTime = FramesInfo::UsedClock::now();
+    const FramesInfo::UsedClock::time_point currentTime = FramesInfo::UsedClock::now();
 
     if(framesinfo.forcePauseLen.count())
     {
@@ -1288,11 +1304,23 @@ void GameClient::executeGameFrame()
             return; // Pause
     }
 
-    const unsigned curGF = getGFNumber();
-    const bool isSkipping = skiptogf > curGF;
-    // Is it time for the next GF? If we are skipping, it is always time for the next GF
-    if(isSkipping || (currentTime - framesinfo.lastTime) >= framesinfo.gf_length)
+    constexpr unsigned maxGFsPerCall = 32;
+    constexpr auto maxExecDuration = 25ms;
+
+    for(unsigned executedGFs = 0; executedGFs < maxGFsPerCall; ++executedGFs)
     {
+        if(state != ClientState::Game || framesinfo.isPaused || !game)
+            break;
+
+        const unsigned curGF = getGFNumber();
+        const bool isSkipping = skiptogf > curGF;
+        // Is it time for the next GF? If we are skipping, it is always time for the next GF
+        if(!isSkipping && (currentTime - framesinfo.lastTime) < framesinfo.gf_length)
+            break;
+        // Keep the UI responsive if simulation takes too long on high speeds
+        if(executedGFs > 0 && (FramesInfo::UsedClock::now() - currentTime) >= maxExecDuration)
+            break;
+
         try
         {
             if(isSkipping)
@@ -1325,6 +1353,8 @@ void GameClient::executeGameFrame()
                         // Do not reset frameTime or lastTime as this will mess up interpolation for drawing
                         framesinfo.forcePauseStart = currentTime;
                         framesinfo.forcePauseLen = (rand() * 4 * framesinfo.gf_length) / RAND_MAX;
+                        if(framesinfo.frameTime >= framesinfo.gf_length)
+                            framesinfo.frameTime = framesinfo.gf_length - decltype(framesinfo.gf_length)(1);
                         return;
                     }
 
@@ -1355,28 +1385,32 @@ void GameClient::executeGameFrame()
         {
             systemChat((boost::format(_("Error during execution of lua script: %1%\nGame stopped!")) % e.what()).str());
             onError(ClientError::InvalidMap);
+            return;
         }
         if(skiptogf == getGFNumber())
             skiptogf = 0;
+        if(isSkipping)
+            break; // Skip callers (e.g. skipGF) expect 1 GF per call
     }
+
+    if(state != ClientState::Game)
+        return;
+
     framesinfo.frameTime =
       std::chrono::duration_cast<decltype(framesinfo.frameTime)>(currentTime - framesinfo.lastTime);
     // Check remaining time until next GF
     if(framesinfo.frameTime >= framesinfo.gf_length)
     {
-        // This can happen, if we don't call this method in intervals less than gf_length or gf_length has changed
-        // TODO: Run multiple GFs per call.
-        // For now just make sure it is less than gf_length by skipping some simulation time,
-        // until we are only a bit less than 1 GF behind
-        // However we allow the simulation to lack behind for a few frames, so if there was a single spike we can still
-        // catch up in the next visual frames
+        // This can happen if CPU cannot keep up within maxGFsPerCall/maxExecDuration or gf_length just changed.
+        // Make sure frameTime is less than gf_length by skipping excess simulation time once we fall too far behind.
         using DurationType = decltype(framesinfo.gf_length);
         constexpr auto maxLackFrames = 5;
 
         RTTR_Assert(framesinfo.gf_length > DurationType::zero());
         const auto maxFrameTime = framesinfo.gf_length - DurationType(1);
+        const auto maxLackDuration = std::max<std::chrono::milliseconds>(maxLackFrames * framesinfo.gf_length, 100ms);
 
-        if(framesinfo.frameTime > maxLackFrames * framesinfo.gf_length)
+        if(framesinfo.frameTime > maxLackDuration)
             framesinfo.lastTime += framesinfo.frameTime - maxFrameTime; // Skip simulation time until caught up
         framesinfo.frameTime = maxFrameTime;
     }

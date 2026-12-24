@@ -62,6 +62,10 @@ void LuaInterfaceSettings::registerClasses(kaguya::State& state)
     ADD_LUA_CONST(Normal);
     ADD_LUA_CONST(Fast);
     ADD_LUA_CONST(VeryFast);
+    ADD_LUA_CONST(Speed3);
+    ADD_LUA_CONST(Speed4);
+    ADD_LUA_CONST(Speed5);
+    ADD_LUA_CONST(Speed6);
 #undef ADD_LUA_CONST
 
 #define ADD_LUA_CONST(name) state["GO_" + s25util::toUpper(#name)] = GameObjective::name

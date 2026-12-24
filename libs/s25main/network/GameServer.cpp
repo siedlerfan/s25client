@@ -38,6 +38,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/nowide/convert.hpp>
 #include <boost/nowide/fstream.hpp>
+#include <algorithm>
 #include <helpers/chronoIO.h>
 #include <iomanip>
 #include <iterator>
@@ -302,12 +303,13 @@ void GameServer::run()
         player.executeMsgs(*this);
     }
     // Send afterwards as most messages are relayed which should be done as fast as possible
+    const int maxMsgs = (state == ServerState::Game) ? 32 : 10;
     for(GameServerPlayer& player : networkPlayers)
     {
         // Ignore kicked players
         if(!player.socket.isValid())
             continue;
-        player.sendMsgs(10);
+        player.sendMsgs(maxMsgs);
     }
     helpers::eraseIf(networkPlayers, [](const auto& player) { return !player.socket.isValid(); });
 
@@ -583,10 +585,12 @@ bool GameServer::startGame()
 
 unsigned GameServer::calcNWFLength(std::chrono::milliseconds minDuration) const
 {
-    constexpr unsigned maxNumGF = 20;
+    // Ensure a reasonable minimum real-time NWF interval even when starting at very short GF lengths
+    const auto effectiveMinDuration = std::max(minDuration, SPEED_GF_LENGTHS[GameSpeed::VeryFast]);
+    constexpr unsigned maxNumGF = 100;
     for(unsigned i = 1; i < maxNumGF; ++i)
     {
-        if(i * framesinfo.gf_length >= minDuration)
+        if(i * framesinfo.gf_length >= effectiveMinDuration)
             return i;
     }
     return maxNumGF;
@@ -675,12 +679,19 @@ void GameServer::executeGameFrame()
     RTTR_Assert(state == ServerState::Game);
 
     const auto currentTime = FramesInfo::UsedClock::now();
-    const auto passedTime = currentTime - framesinfo.lastTime;
+    constexpr unsigned maxGFsPerCall = 32;
 
-    const bool isSkipping = skiptogf > currentGF;
-    // Check if GF has passed
-    if(passedTime >= framesinfo.gf_length || isSkipping)
+    for(unsigned executedGFs = 0; executedGFs < maxGFsPerCall; ++executedGFs)
     {
+        if(state != ServerState::Game || framesinfo.isPaused)
+            return;
+
+        const auto passedTime = currentTime - framesinfo.lastTime;
+        const bool isSkipping = skiptogf > currentGF;
+        // Check if GF has passed
+        if(!isSkipping && passedTime < framesinfo.gf_length)
+            break;
+
         if(currentGF == nwfInfo.getNextNWF()) // NWF passed?
         {
             if(checkForLaggingPlayers())
@@ -700,25 +711,30 @@ void GameServer::executeGameFrame()
         // Advance GF
         ++currentGF;
 
-        constexpr auto maxBacklogFrames = 5u;
-        const auto maxBacklogDuration = maxBacklogFrames * framesinfo.gf_length;
         if(isSkipping)
         {
             // Synchronize clock exactly so next non-skipped GF follows the regular pace
             framesinfo.lastTime = currentTime;
-        } else if(passedTime > framesinfo.gf_length + maxBacklogDuration)
-        {
-            // We are significantly behind and likely cannot catch up.
-            // Discard excess latency while retaining the maximum backlog of maxBacklogFrames GFs.
-            framesinfo.lastTime = currentTime - maxBacklogDuration;
-        } else
-        {
-            // Ideally passedTime exactly equals gf_length (1 GF) but usually is bigger.
-            // Advance clock by exactly one GF rather than setting lastTime = curTime (== lastTime + passedTime).
-            // This compensates small scheduling delays by allowing the next GF to run slightly earlier
-            // and maintains a constant average duration per GF.
-            framesinfo.lastTime += framesinfo.gf_length;
+            break;
         }
+        // Ideally passedTime exactly equals gf_length (1 GF) but usually is bigger.
+        // Advance clock by exactly one GF rather than setting lastTime = curTime (== lastTime + passedTime).
+        // This compensates small scheduling delays by allowing the next GF to run slightly earlier
+        // and maintains a constant average duration per GF.
+        framesinfo.lastTime += framesinfo.gf_length;
+    }
+
+    if(state != ServerState::Game || framesinfo.isPaused || skiptogf > currentGF)
+        return;
+
+    constexpr auto maxBacklogFrames = 5u;
+    const auto maxBacklogDuration = std::max<std::chrono::milliseconds>(maxBacklogFrames * framesinfo.gf_length, 100ms);
+    const auto remainingTime = currentTime - framesinfo.lastTime;
+    if(remainingTime > framesinfo.gf_length + maxBacklogDuration)
+    {
+        // We are significantly behind and likely cannot catch up.
+        // Discard excess latency while retaining the maximum backlog duration.
+        framesinfo.lastTime = currentTime - maxBacklogDuration;
     }
 }
 

@@ -459,7 +459,7 @@ void dskGameInterface::msgPaintAfter()
     }
 
     // Draw speed indicator icon
-    const int speedStep = static_cast<int>(REFERENCE_SPEED / 10ms) - static_cast<int>(GAMECLIENT.getGFLength() / 10ms);
+    const int speedStep = getSpeedStep(GAMECLIENT.getGFLength());
 
     if(speedStep != 0)
     {

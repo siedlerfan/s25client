@@ -12,11 +12,15 @@ enum class GameSpeed : uint8_t
     Slow,
     Normal,
     Fast,
-    VeryFast
+    VeryFast,
+    Speed3,
+    Speed4,
+    Speed5,
+    Speed6
 };
 constexpr auto maxEnumValue(GameSpeed)
 {
-    return GameSpeed::VeryFast;
+    return GameSpeed::Speed6;
 }
 
 enum class GameObjective : uint8_t

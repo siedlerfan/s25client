@@ -399,7 +399,7 @@ BOOST_AUTO_TEST_CASE(CanSetNewSpeed)
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 40ms);
 }
 
-BOOST_AUTO_TEST_CASE(IncreaseSpeed_DecreasesGF_WhenDivisibleBy10_By10)
+BOOST_AUTO_TEST_CASE(IncreaseSpeed_StepsThroughSpeedLevels)
 {
     GameClient client;
 
@@ -413,13 +413,21 @@ BOOST_AUTO_TEST_CASE(IncreaseSpeed_DecreasesGF_WhenDivisibleBy10_By10)
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 20ms);
     client.increaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 10ms);
+    client.increaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 5ms);
+    client.increaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 2ms);
 }
 
-BOOST_AUTO_TEST_CASE(DecreaseSpeed_IncreasesGF_WhenDivisible10_By10)
+BOOST_AUTO_TEST_CASE(DecreaseSpeed_StepsThroughSpeedLevels)
 {
     GameClient client;
 
-    client.setNewSpeed(10ms);
+    client.setNewSpeed(2ms);
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 2ms);
+    client.decreaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 5ms);
+    client.decreaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 10ms);
     client.decreaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 20ms);
@@ -431,7 +439,7 @@ BOOST_AUTO_TEST_CASE(DecreaseSpeed_IncreasesGF_WhenDivisible10_By10)
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 50ms);
 }
 
-BOOST_AUTO_TEST_CASE(IncreaseSpeed_DecreasesGF_WhenNotDivisibleBy10_RoundsDownTo10)
+BOOST_AUTO_TEST_CASE(IncreaseSpeed_MovesToNextFasterLevel_WhenBetweenLevels)
 {
     GameClient client;
 
@@ -444,9 +452,19 @@ BOOST_AUTO_TEST_CASE(IncreaseSpeed_DecreasesGF_WhenNotDivisibleBy10_RoundsDownTo
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 12ms);
     client.increaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 10ms);
+
+    client.setNewSpeed(7ms);
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 7ms);
+    client.increaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 5ms);
+
+    client.setNewSpeed(3ms);
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 3ms);
+    client.increaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 2ms);
 }
 
-BOOST_AUTO_TEST_CASE(DecreaseSpeed_IncreasesGF_WhenNotDivisibleBy10_RoundsUpTo10)
+BOOST_AUTO_TEST_CASE(DecreaseSpeed_MovesToNextSlowerLevel_WhenBetweenLevels)
 {
     GameClient client;
 
@@ -459,13 +477,38 @@ BOOST_AUTO_TEST_CASE(DecreaseSpeed_IncreasesGF_WhenNotDivisibleBy10_RoundsUpTo10
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 12ms);
     client.decreaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == 20ms);
+
+    client.setNewSpeed(7ms);
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 7ms);
+    client.decreaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 10ms);
+
+    client.setNewSpeed(3ms);
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 3ms);
+    client.decreaseSpeed();
+    BOOST_TEST_REQUIRE(client.getGFLengthReq() == 5ms);
+}
+
+BOOST_AUTO_TEST_CASE(GetSpeedStep_ReturnsExpectedDisplayStep)
+{
+    BOOST_TEST(getSpeedStep(80ms) == -3);
+    BOOST_TEST(getSpeedStep(70ms) == -2);
+    BOOST_TEST(getSpeedStep(60ms) == -1);
+    BOOST_TEST(getSpeedStep(50ms) == 0);
+    BOOST_TEST(getSpeedStep(40ms) == 1);
+    BOOST_TEST(getSpeedStep(30ms) == 2);
+    BOOST_TEST(getSpeedStep(20ms) == 3);
+    BOOST_TEST(getSpeedStep(10ms) == 4);
+    BOOST_TEST(getSpeedStep(5ms) == 5);
+    BOOST_TEST(getSpeedStep(2ms) == 6);
+    BOOST_TEST(getSpeedStep(1ms) == 7);
 }
 
 BOOST_AUTO_TEST_CASE(IncreaseSpeed_WrapsAround_OrCaps)
 {
     GameClient client;
 
-    client.setNewSpeed(MAX_SPEED + 2ms);
+    client.setNewSpeed(MAX_SPEED + 1ms);
     client.increaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == MAX_SPEED);
     client.increaseSpeed();
@@ -514,9 +557,6 @@ BOOST_AUTO_TEST_CASE(ChangeSpeed_to_Min_or_Max_directly_when_outside)
 
     client.setNewSpeed(MAX_SPEED_DEBUG);
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == MAX_SPEED_DEBUG);
-    client.decreaseSpeed();
-    BOOST_TEST_REQUIRE(client.getGFLengthReq() == MAX_SPEED);
-    client.setNewSpeed((MAX_SPEED_DEBUG + MAX_SPEED) / 2); // Any speed between
     client.decreaseSpeed();
     BOOST_TEST_REQUIRE(client.getGFLengthReq() == MAX_SPEED);
 }

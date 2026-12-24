@@ -263,13 +263,17 @@ dskGameLobby::dskGameLobby(ServerType serverType, std::shared_ptr<GameLobby> gam
     }
 
     addText(ID_txtSpeed, DrawPoint(400, 315), _("Speed:"), COLOR_YELLOW, FontStyle{}, NormalFont);
-    combo = addComboBox(ID_cbSpeed, DrawPoint(600, 310), Extent(180, 20), TextureColor::Grey, NormalFont, 100,
+    combo = addComboBox(ID_cbSpeed, DrawPoint(600, 310), Extent(180, 20), TextureColor::Grey, NormalFont, 160,
                         !gameLobby_->isHost());
     combo->addItem(_("Very slow"));
     combo->addItem(_("Slow"));
     combo->addItem(_("Normal"));
     combo->addItem(_("Fast"));
     combo->addItem(_("Very fast"));
+    combo->addItem(std::string(_("Fast")) + " 3 (2.5x)");
+    combo->addItem(std::string(_("Fast")) + " 4 (5x)");
+    combo->addItem(std::string(_("Fast")) + " 5 (10x)");
+    combo->addItem(std::string(_("Fast")) + " 6 (25x)");
 
     // Karte laden, um Kartenvorschau anzuzeigen
     if(!gameLobby_->isSavegame())
