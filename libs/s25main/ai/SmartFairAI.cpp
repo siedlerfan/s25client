@@ -48,7 +48,7 @@ constexpr unsigned TARGET_BREWERIES = 1u;
 constexpr unsigned TARGET_DONKEY_BREEDERS = 1u;
 constexpr unsigned FARM_MIN_TILES_NORMAL = 7u;
 constexpr unsigned FARM_MIN_TILES_FALLBACK = 5u;
-constexpr unsigned FARM_MIN_TILES_EMERGENCY = 4u;
+constexpr unsigned FARM_MIN_TILES_EMERGENCY = 3u;
 constexpr unsigned MAX_STOREHOUSES = 6u;
 constexpr unsigned MAX_FRONT_FORTRESSES = 4u;
 constexpr unsigned MAX_BORDER_WATCHTOWERS = 2u;
@@ -1196,6 +1196,14 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     eco.bakeries = static_cast<unsigned>(aii.getBuildings(BuildingType::Bakery).size());
     eco.pigFarms = static_cast<unsigned>(aii.getBuildings(BuildingType::PigFarm).size());
     eco.slaughterhouses = static_cast<unsigned>(aii.getBuildings(BuildingType::Slaughterhouse).size());
+    eco.finishedFisheries = eco.fisheries;
+    eco.finishedHunters = eco.hunters;
+    eco.finishedFarms = eco.farms;
+    eco.finishedWells = eco.wells;
+    eco.finishedMills = eco.mills;
+    eco.finishedBakeries = eco.bakeries;
+    eco.finishedPigFarms = eco.pigFarms;
+    eco.finishedSlaughterhouses = eco.slaughterhouses;
     eco.breweries = static_cast<unsigned>(aii.getBuildings(BuildingType::Brewery).size());
     eco.donkeyBreeders = static_cast<unsigned>(aii.getBuildings(DONKEY_BREEDER_TYPE).size());
 
@@ -1388,67 +1396,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const auto tryBorderTrainingFortress = [&]() -> std::optional<BuildRequest> {
         if(shouldBuildBorderTrainingFortress(eco))
             return BuildRequest{BuildingType::Fortress, MilitaryRole::TrainingBorderExpansion};
-        return std::nullopt;
-    };
-
-    const auto selectFarmComplexStep = [&](unsigned targetFarms, unsigned targetBreadChains,
-                                           unsigned targetMeatChains) -> std::optional<BuildRequest> {
-        const unsigned cappedFarms = std::min(targetFarms, MAX_FARMS);
-        const unsigned cappedBread = std::min(targetBreadChains, TARGET_BREAD_CHAINS);
-        const unsigned cappedMeat = std::min(targetMeatChains, TARGET_MEAT_CHAINS);
-
-        // Unvollstaendige Brotkette (Muehle steht/im Bau, aber zugehoerige Baeckerei oder Brunnen fehlt noch)
-        // sofort komplettieren, auch wenn die Muehle zwischenzeitlich das Getreide bereits zu Mehl gemahlen hat
-        const unsigned targetBreadWells = std::min(cappedBread, std::max(eco.mills, eco.bakeries));
-        const bool incompleteBreadChain =
-          (eco.mills > eco.bakeries && eco.bakeries < cappedBread)
-          || (eco.mills > 0u && eco.wells < targetBreadWells);
-
-        // Nur die erste Brotkette bei Getreide >= 6, einen echten Getreide-Stau (>= 14) oder eine angefangene
-        // Brotkette vorziehen, damit der rasche Hof-Ausbau auf 4..8 Bauernhoefe nicht ausgebremst wird (4A)
-        const bool firstBreadMissing = (eco.farms >= 1u && cappedBread >= 1u && (eco.mills == 0u || eco.bakeries == 0u));
-        const bool waitForProcessors =
-          incompleteBreadChain || (firstBreadMissing && eco.grain >= 6u) || (eco.farms >= 1u && eco.grain >= 14u);
-        if(eco.farms < cappedFarms && !waitForProcessors && canPlace(BuildingType::Farm))
-            return BuildRequest{BuildingType::Farm};
-
-        // Verarbeiter immer an die real vorhandenen Hoefe koppeln (kein Deadlock, falls kein weiterer Hofplatz frei ist)
-        if(eco.farms > 0u)
-        {
-            const bool grainSurplus = (eco.grain >= 8u);
-            const unsigned desiredMills = std::min(cappedBread, eco.farms);
-            const unsigned desiredBakeries =
-              std::min(cappedBread, std::max(eco.mills, grainSurplus ? eco.farms : 0u));
-            const unsigned desiredPigs =
-              (eco.farms >= 2u || grainSurplus) ? std::min(cappedMeat, eco.farms) : 0u;
-
-            if(eco.mills < desiredMills && canPlace(BuildingType::Mill))
-                return BuildRequest{BuildingType::Mill};
-
-            // Zur gesetzten Muehle direkt Baeckerei und Brunnen nachziehen (Brotketten-Trio zeitgleich)
-            if(eco.bakeries < desiredBakeries && canPlace(BuildingType::Bakery))
-                return BuildRequest{BuildingType::Bakery};
-
-            const unsigned waterConsumers = std::max(desiredBakeries, eco.bakeries) + eco.breweries
-                                            + std::max(desiredPigs, eco.pigFarms) + eco.donkeyBreeders;
-            const unsigned neededWells = std::min(8u, std::max(desiredMills, waterConsumers));
-            if(eco.wells < neededWells && canPlace(BuildingType::Well))
-                return BuildRequest{BuildingType::Well};
-
-            if(eco.pigFarms < desiredPigs && canPlace(BuildingType::PigFarm))
-                return BuildRequest{BuildingType::PigFarm};
-
-            // Metzgerei direkt 1:1 pro vorhandener Schweinezucht nachziehen
-            const unsigned desiredSlaughter = std::min(cappedMeat, eco.pigFarms);
-            if(eco.slaughterhouses < desiredSlaughter && canPlace(BuildingType::Slaughterhouse))
-                return BuildRequest{BuildingType::Slaughterhouse};
-        }
-
-        // Fallback bei Getreide-Ueberschuss: Sobald alle Verarbeiter dieser Stufe stehen (max. 2 Brot + 2 Fleisch),
-        // trotzdem weitere Bauernhoefe bis zur Zielgroesse (8 Hoefe / 8 Start-Sensen) bauen
-        if(eco.farms < cappedFarms && canPlace(BuildingType::Farm))
-            return BuildRequest{BuildingType::Farm};
-
         return std::nullopt;
     };
 
@@ -1648,9 +1595,13 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
         return BuildRequest{*replMine};
 
-    // Begonnene Brotkette (Muehle bereits gesetzt) sofort mit Baeckerei & Brunnen zeitgleich komplettieren
-    if(const std::optional<BuildingType> breadStep = selectIncompleteBreadChainStep(eco))
-        return BuildRequest{*breadStep};
+    // Freigeschaltetes oder begonnenes Nahrungs-Trio (Brot 1/2, Fleisch 1/2) sofort eng beieinander komplettieren
+    if(const std::optional<BuildingType> foodTrioStep = selectIncompleteFoodChainStep(eco))
+    {
+        const bool needsStones = (*foodTrioStep != BuildingType::Well);
+        if(!awaitingFirstBorderFortress || !needsStones || eco.stones >= 10u)
+            return BuildRequest{*foodTrioStep};
+    }
 
     // Regelmaessiger Katapult-Bau-Takt (2C: bei wartender erster Schutzburg keine Steine vorab verbrauchen)
     if((!awaitingFirstBorderFortress || eco.stones >= 16u) && isCatapultDue(eco) && canPlace(BuildingType::Catapult))
@@ -1709,8 +1660,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Fishery};
     if(eco.hunters < 1 && canPlace(BuildingType::Hunter))
         return BuildRequest{BuildingType::Hunter};
-    if(eco.farms < 1u && canPlace(BuildingType::Farm))
-        return BuildRequest{BuildingType::Farm};
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 1u))
+        return step;
 
     // Allgemeine Berg-Expansion: zum Berg vorbauen, solange noch Minenplaetze / entdeckte Erzadern erschlossen werden muessen
     if(needsMountainExpansion(eco))
@@ -1753,8 +1704,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const bool coalSupplyReadyForIron = (eco.coalMines >= 1u) || !canPlace(BuildingType::CoalMine);
     const unsigned desiredIronChain = std::min(TARGET_IRON_MINES, std::max(eco.ironMines, ironDiscovered ? 1u : 0u));
 
-    // Stufe 4a: Schneller Nahrungs-Grundstock (1.-2. Hof + 1. Brotkette) direkt vorziehen (4A)
-    if(const std::optional<BuildRequest> step = selectFarmComplexStep(2u, 1u, 0u))
+    // Stufe 4a: Schneller Nahrungs-Grundstock (Schritte 1 & 2: Hof #1 + Brot-Trio #1, Hof #2 + Brot-Trio #2)
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 2u))
         return step;
 
     // Stufe 4b: Erste 6 Erzminen zuegig hochziehen (4B) + 1. Eisenverarbeitung direkt ankoppeln
@@ -1804,8 +1755,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Stufe 4c: Zuegiger Ausbau auf 4 Bauernhoefe + 2 Brotketten + 1 Fleischkette (4A)
-    if(const std::optional<BuildRequest> step = selectFarmComplexStep(4u, TARGET_BREAD_CHAINS, 1u))
+    // Stufe 4c: Zuegiger Ausbau bis Bauernhof #4 + Brotketten #1/#2 + Fleischketten #1/#2 (Schritte 1..4)
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 4u))
         return step;
 
     // Genau 1 Brauerei bauen, sobald die erste Brotkette steht UND eine Waffenschmiede arbeitet/gebaut wird
@@ -1815,12 +1766,22 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
       (eco.farms >= 1u && eco.bakeries >= 1u)
       && ((finishedArmories >= 1u) || (eco.armories >= 1u && (finishedIronMines >= 1u || eco.iron >= 2u))
           || (eco.hqSwords >= 5u && eco.hqShields >= 5u && eco.beer <= 2u));
-    if(wantsBrewery && eco.breweries < TARGET_BREWERIES)
+    if(wantsBrewery && eco.breweries < TARGET_BREWERIES && canPlace(BuildingType::Brewery))
+        return BuildRequest{BuildingType::Brewery};
+    if(eco.breweries >= 1u)
     {
-        if(eco.wells < eco.bakeries + 1u && canPlace(BuildingType::Well))
+        const unsigned targetTotalWells =
+          std::min(8u, std::max(eco.mills, eco.bakeries) + std::max(eco.pigFarms, eco.slaughterhouses)
+                         + eco.breweries + eco.donkeyBreeders);
+        if(eco.wells < targetTotalWells && canPlace(BuildingType::Well))
             return BuildRequest{BuildingType::Well};
-        if(canPlace(BuildingType::Brewery))
-            return BuildRequest{BuildingType::Brewery};
+    }
+
+    // Schritt 5 vorziehen, sobald alle 4 Trios platziert sind und Getreide knapp wird (< 6)
+    if(eco.grain < 6u)
+    {
+        if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 6u))
+            return step;
     }
 
     // Stufe 5a: Mittlerer Bergbau zuegig bis 9 Erzminen skalieren (4B)
@@ -1842,20 +1803,9 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Mint};
     }
 
-    // Bedarfssteuerung Getreide: Wenn Verbraucher trockenlaufen, flexibel zusaetzliche Bauernhoefe nachbauen
-    const unsigned grainConsumers = eco.mills + eco.pigFarms + eco.breweries + eco.donkeyBreeders;
-    if(eco.farms >= 1u && eco.farms < MAX_FARMS && grainConsumers >= 2u && eco.grain < 5u
-       && eco.farms < grainConsumers + 2u && canPlace(BuildingType::Farm))
-    {
-        return BuildRequest{BuildingType::Farm};
-    }
-
-    // Stufe 5b: Proaktive Nahrungs-Skalierung auf 6 Bauernhoefe + volle 2 Brot- & 2 Fleischketten (4A)
-    if(const std::optional<BuildRequest> step =
-         selectFarmComplexStep(6u, TARGET_BREAD_CHAINS, TARGET_MEAT_CHAINS))
-    {
+    // Stufe 5b: Proaktive Nahrungs-Skalierung auf 6 Bauernhoefe + volle 2 Brot- & 2 Fleischketten (Schritt 5)
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 6u))
         return step;
-    }
 
     // Fischer & Jaeger dynamisch nach Kuesten-/Wildangebot, Reichsgroesse & Nahrungsbedarf skalieren
     const unsigned desiredFisheries = getDesiredFisheries(eco);
@@ -1900,11 +1850,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     }
 
     // Stufe 6b: Proaktiver Bauernhof-Vollausbau auf Zielgroesse 8 vor sekundaeren Fuellern (4A)
-    if(const std::optional<BuildRequest> step =
-         selectFarmComplexStep(MAX_FARMS, TARGET_BREAD_CHAINS, TARGET_MEAT_CHAINS))
-    {
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, MAX_FARMS))
         return step;
-    }
 
     // Zusaetzliche Steinbrueche auf steinreichen Karten & im Mid-/Lategame nachziehen
     if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
@@ -1971,36 +1918,42 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
 unsigned SmartFairAI::getFoodProductionCapacity(const EconomyState& eco) const
 {
-    const unsigned breadScore = std::min(eco.farms, eco.bakeries) * 2u
-                                + ((eco.farms > eco.bakeries && eco.mills > eco.bakeries) ? 1u : 0u);
-    const unsigned meatScore = std::min(eco.pigFarms, eco.slaughterhouses) * 2u;
-    const unsigned baseProtein = eco.fisheries + eco.hunters;
-    const unsigned stockBonus = (eco.foodTotal >= 14u) ? 2u : ((eco.foodTotal >= 8u) ? 1u : 0u);
-    return breadScore + meatScore + baseProtein + stockBonus;
+    const unsigned finishedBread = std::min(eco.finishedMills, eco.finishedBakeries);
+    const unsigned finishedMeat = std::min(eco.finishedPigFarms, eco.finishedSlaughterhouses);
+    const unsigned activeChains = std::min(eco.finishedFarms, finishedBread + finishedMeat);
+    const unsigned extraGrainBonus = (eco.finishedFarms > activeChains) ? std::min(2u, eco.finishedFarms - activeChains) : 0u;
+    const unsigned baseProtein = eco.finishedFisheries + eco.finishedHunters;
+    return activeChains * 3u + extraGrainBonus + baseProtein;
 }
 
 unsigned SmartFairAI::getAllowedOreMines(const EconomyState& eco) const
 {
     const bool hasBasicFood =
-      (eco.fisheries >= 1u || eco.hunters >= 1u || eco.bakeries >= 1u || eco.foodTotal >= 3u);
+      (eco.finishedFisheries >= 1u || eco.finishedHunters >= 1u || eco.finishedBakeries >= 1u
+       || eco.finishedSlaughterhouses >= 1u || eco.foodTotal >= 3u);
     if(!hasBasicFood)
         return (eco.goldMines == 0u) ? 1u : 2u;
 
     const unsigned foodCap = getFoodProductionCapacity(eco);
+    const unsigned finishedChains =
+      std::min(eco.finishedFarms, std::min(eco.finishedMills, eco.finishedBakeries)
+                                    + std::min(eco.finishedPigFarms, eco.finishedSlaughterhouses));
 
-    // Ab 4 Bauernhoefen / starker Nahrungsversorgung vollen Endstand (12 Erzminen) freigeben (4B+)
-    if((eco.farms >= 4u && (eco.bakeries >= 2u || eco.slaughterhouses >= 1u || foodCap >= 7u))
-       || foodCap >= 9u || eco.foodTotal >= 16u)
+    // Vollen Endstand (12 Erzminen) erst freigeben, wenn echte fertige Nahrungsketten stehen
+    if((finishedChains >= 3u && eco.finishedFarms >= 4u) || foodCap >= 11u
+       || (finishedChains >= 2u && eco.foodTotal >= 24u))
     {
         return MAX_ORE_MINES;
     }
 
-    // Ab 2 Bauernhoefen oder guter Nahrung sofort auf 9 Erzminen skalieren (4B)
-    if(eco.farms >= 2u || foodCap >= 4u || eco.foodTotal >= 10u)
+    if(finishedChains >= 2u || foodCap >= 7u || (finishedChains >= 1u && eco.foodTotal >= 20u))
         return 9u;
 
-    // Direkt mit Basis-Nahrung (Fischer/Jaeger/Startvorrat) bereits bis zu 6 Erzminen freigeben (4B)
-    return 6u;
+    if(finishedChains >= 1u || foodCap >= 4u)
+        return 6u;
+
+    // Startphase vor der ersten fertigen Brotkette: genug fuer Gold + Kohle + Eisen + 2. Kohle
+    return 4u;
 }
 
 std::optional<BuildingType> SmartFairAI::selectUrgentMineReplacement(const EconomyState& eco) const
@@ -2039,60 +1992,329 @@ std::optional<BuildingType> SmartFairAI::selectUrgentMineReplacement(const Econo
     return std::nullopt;
 }
 
-std::optional<BuildingType> SmartFairAI::selectIncompleteBreadChainStep(const EconomyState& eco) const
+namespace {
+void sortPointsDeterministically(std::vector<MapPoint>& pts)
 {
-    if(eco.mills == 0u)
-        return std::nullopt;
+    std::sort(pts.begin(), pts.end(), [](MapPoint a, MapPoint b) {
+        if(a.y != b.y)
+            return a.y < b.y;
+        return a.x < b.x;
+    });
+}
 
-    const unsigned desiredBakeries = std::min(eco.mills, TARGET_BREAD_CHAINS);
-    if(eco.bakeries < desiredBakeries && hasValidSiteForBuilding(BuildingType::Bakery, eco))
-        return BuildingType::Bakery;
-
-    // Pruefen, ob eine bestehende Muehle oder Baeckerei (inkl. Baustellen) noch keinen nahen Brunnen hat
-    bool breadNodeMissingWell = false;
-    auto checkHasNearbyWell = [&](MapPoint pt) -> bool {
-        return distanceToNearestBuildingOrSite(pt, BuildingType::Well) <= 8u;
-    };
-    for(const nobUsual* mill : aii.getBuildings(BuildingType::Mill))
+std::vector<MapPoint> collectBuildingAndSitePositions(const AIInterface& aii, BuildingType type,
+                                                      bool finishedOnly = false)
+{
+    std::vector<MapPoint> result;
+    for(const nobUsual* bld : aii.getBuildings(type))
     {
-        if(mill && !checkHasNearbyWell(mill->getPos()))
-        {
-            breadNodeMissingWell = true;
-            break;
-        }
+        if(bld && bld->getPos().isValid())
+            result.push_back(bld->getPos());
     }
-    if(!breadNodeMissingWell)
-    {
-        for(const nobUsual* bakery : aii.getBuildings(BuildingType::Bakery))
-        {
-            if(bakery && !checkHasNearbyWell(bakery->getPos()))
-            {
-                breadNodeMissingWell = true;
-                break;
-            }
-        }
-    }
-    if(!breadNodeMissingWell)
+    if(!finishedOnly)
     {
         for(const noBuildingSite* site : aii.getBuildingSites())
         {
-            if(!site)
+            if(site && site->getBuildingType() == type && site->getPos().isValid())
+                result.push_back(site->getPos());
+        }
+    }
+    sortPointsDeterministically(result);
+    return result;
+}
+
+struct MatchPair
+{
+    unsigned dist = 0u;
+    size_t anchorIdx = 0u;
+    size_t partnerIdx = 0u;
+};
+
+std::vector<std::optional<size_t>> greedyClosestMatch(const GameWorldBase& gwb, const std::vector<MapPoint>& anchors,
+                                                      const std::vector<MapPoint>& partners, unsigned maxDist)
+{
+    std::vector<MatchPair> pairs;
+    pairs.reserve(anchors.size() * partners.size());
+    for(size_t ai = 0u; ai < anchors.size(); ++ai)
+    {
+        for(size_t pi = 0u; pi < partners.size(); ++pi)
+        {
+            const unsigned d = gwb.calcDistance(anchors[ai], partners[pi]);
+            if(d <= maxDist)
+                pairs.push_back(MatchPair{d, ai, pi});
+        }
+    }
+    std::sort(pairs.begin(), pairs.end(), [](const MatchPair& a, const MatchPair& b) {
+        if(a.dist != b.dist)
+            return a.dist < b.dist;
+        if(a.anchorIdx != b.anchorIdx)
+            return a.anchorIdx < b.anchorIdx;
+        return a.partnerIdx < b.partnerIdx;
+    });
+
+    std::vector<std::optional<size_t>> anchorToPartner(anchors.size(), std::nullopt);
+    std::vector<bool> partnerUsed(partners.size(), false);
+    for(const MatchPair& p : pairs)
+    {
+        if(anchorToPartner[p.anchorIdx].has_value() || partnerUsed[p.partnerIdx])
+            continue;
+        anchorToPartner[p.anchorIdx] = p.partnerIdx;
+        partnerUsed[p.partnerIdx] = true;
+    }
+    return anchorToPartner;
+}
+} // namespace
+
+std::vector<MapPoint> SmartFairAI::getUnassignedFarmPositions() const
+{
+    std::vector<MapPoint> farms = collectBuildingAndSitePositions(aii, BuildingType::Farm, true);
+    if(farms.empty())
+        farms = collectBuildingAndSitePositions(aii, BuildingType::Farm, false);
+    if(farms.empty())
+        return farms;
+
+    std::vector<MapPoint> processors = collectBuildingAndSitePositions(aii, BuildingType::Mill, false);
+    const std::vector<MapPoint> pigFarms = collectBuildingAndSitePositions(aii, BuildingType::PigFarm, false);
+    processors.insert(processors.end(), pigFarms.begin(), pigFarms.end());
+    sortPointsDeterministically(processors);
+
+    const std::vector<std::optional<size_t>> matches = greedyClosestMatch(gwb, farms, processors, 14u);
+    std::vector<MapPoint> unassigned;
+    for(size_t i = 0u; i < farms.size(); ++i)
+    {
+        if(!matches[i].has_value())
+            unassigned.push_back(farms[i]);
+    }
+    return unassigned.empty() ? farms : unassigned;
+}
+
+std::vector<MapPoint> SmartFairAI::getUnassignedBuildingPositions(BuildingType anchorType, BuildingType partnerType,
+                                                                    unsigned maxDist) const
+{
+    const std::vector<MapPoint> anchors = collectBuildingAndSitePositions(aii, anchorType, false);
+    if(anchors.empty())
+        return anchors;
+    const std::vector<MapPoint> partners = collectBuildingAndSitePositions(aii, partnerType, false);
+    const std::vector<std::optional<size_t>> matches = greedyClosestMatch(gwb, anchors, partners, maxDist);
+
+    std::vector<MapPoint> unassigned;
+    for(size_t i = 0u; i < anchors.size(); ++i)
+    {
+        if(!matches[i].has_value())
+            unassigned.push_back(anchors[i]);
+    }
+    return unassigned.empty() ? anchors : unassigned;
+}
+
+std::vector<SmartFairAI::UnservedWaterConsumer> SmartFairAI::getUnservedWaterConsumers() const
+{
+    const std::vector<MapPoint> mills = collectBuildingAndSitePositions(aii, BuildingType::Mill, false);
+    const std::vector<MapPoint> bakeries = collectBuildingAndSitePositions(aii, BuildingType::Bakery, false);
+    const std::vector<MapPoint> pigFarms = collectBuildingAndSitePositions(aii, BuildingType::PigFarm, false);
+    const std::vector<MapPoint> slaughterhouses =
+      collectBuildingAndSitePositions(aii, BuildingType::Slaughterhouse, false);
+    const std::vector<MapPoint> breweries = collectBuildingAndSitePositions(aii, BuildingType::Brewery, false);
+    const std::vector<MapPoint> donkeys = collectBuildingAndSitePositions(aii, DONKEY_BREEDER_TYPE, false);
+    const std::vector<MapPoint> wells = collectBuildingAndSitePositions(aii, BuildingType::Well, false);
+
+    // Baeckerei -> naechste gepaarte Muehle (fuer Dreiecks-Bonus bei der Brunnenplatzierung)
+    const std::vector<std::optional<size_t>> bakeryToMill = greedyClosestMatch(gwb, bakeries, mills, 8u);
+    // Schweinezucht -> naechste gepaarte Metzgerei (fuer Dreiecks-Bonus bei der Brunnenplatzierung)
+    const std::vector<std::optional<size_t>> pigToSlaughter =
+      greedyClosestMatch(gwb, pigFarms, slaughterhouses, 8u);
+
+    std::vector<UnservedWaterConsumer> consumers;
+    std::vector<MapPoint> consumerPositions;
+    consumers.reserve(bakeries.size() + pigFarms.size() + breweries.size() + donkeys.size());
+    consumerPositions.reserve(consumers.capacity());
+
+    for(size_t i = 0u; i < bakeries.size(); ++i)
+    {
+        const MapPoint partner = bakeryToMill[i].has_value() ? mills[*bakeryToMill[i]] : MapPoint::invalid();
+        consumers.push_back(UnservedWaterConsumer{BuildingType::Bakery, bakeries[i], partner});
+        consumerPositions.push_back(bakeries[i]);
+    }
+    for(size_t i = 0u; i < pigFarms.size(); ++i)
+    {
+        const MapPoint partner =
+          pigToSlaughter[i].has_value() ? slaughterhouses[*pigToSlaughter[i]] : MapPoint::invalid();
+        consumers.push_back(UnservedWaterConsumer{BuildingType::PigFarm, pigFarms[i], partner});
+        consumerPositions.push_back(pigFarms[i]);
+    }
+    for(const MapPoint pos : breweries)
+    {
+        consumers.push_back(UnservedWaterConsumer{BuildingType::Brewery, pos, MapPoint::invalid()});
+        consumerPositions.push_back(pos);
+    }
+    for(const MapPoint pos : donkeys)
+    {
+        consumers.push_back(UnservedWaterConsumer{DONKEY_BREEDER_TYPE, pos, MapPoint::invalid()});
+        consumerPositions.push_back(pos);
+    }
+
+    const std::vector<std::optional<size_t>> matchedWells = greedyClosestMatch(gwb, consumerPositions, wells, 10u);
+    std::vector<UnservedWaterConsumer> unserved;
+    for(size_t i = 0u; i < consumers.size(); ++i)
+    {
+        if(!matchedWells[i].has_value())
+            unserved.push_back(consumers[i]);
+    }
+    return unserved;
+}
+
+bool SmartFairAI::hasUnservedConsumerWithNearbyWellSpot(BuildingType consumerType) const
+{
+    for(const UnservedWaterConsumer& c : getUnservedWaterConsumers())
+    {
+        if(c.type != consumerType)
+            continue;
+        if(distanceToNearestBuildingOrSite(c.pos, BuildingType::Well) <= 7u)
+            continue;
+
+        for(const MapPoint nb : gwb.getPointsInRadius(c.pos, 7))
+        {
+            if(!nb.isValid() || nb == c.pos || !aii.isOwnTerritory(nb))
                 continue;
-            const BuildingType bt = site->getBuildingType();
-            if((bt == BuildingType::Mill || bt == BuildingType::Bakery) && !checkHasNearbyWell(site->getPos()))
+            if(gwb.calcDistance(c.pos, nb) < 2u || isNearAnyFarm(nb, 3))
+                continue;
+            const BuildingQuality nbq = aii.getBuildingQuality(nb);
+            if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
+                return true;
+        }
+    }
+    return false;
+}
+
+std::optional<BuildingType> SmartFairAI::selectIncompleteFoodChainStep(const EconomyState& eco) const
+{
+    const auto canPlace = [&](BuildingType bt) { return hasValidSiteForBuilding(bt, eco); };
+    const unsigned extraConsumers = eco.breweries + eco.donkeyBreeders;
+
+    // Trio 1: Brotkette #1 (Muehle -> Baeckerei -> Brunnen), sobald Bauernhof #1 fertig ist
+    if(eco.finishedFarms >= 1u || eco.mills >= 1u || eco.bakeries >= 1u)
+    {
+        if(eco.mills < 1u)
+        {
+            if(canPlace(BuildingType::Mill))
+                return BuildingType::Mill;
+        } else
+        {
+            if(eco.bakeries < 1u && canPlace(BuildingType::Bakery))
+                return BuildingType::Bakery;
+            const unsigned minWells = std::min(8u, 1u + extraConsumers);
+            if((eco.wells < minWells || (eco.wells < 8u && hasUnservedConsumerWithNearbyWellSpot(BuildingType::Bakery)))
+               && canPlace(BuildingType::Well))
             {
-                breadNodeMissingWell = true;
-                break;
+                return BuildingType::Well;
             }
         }
     }
 
-    const unsigned minBreadWells = std::min(TARGET_BREAD_CHAINS, std::max(eco.mills, eco.bakeries));
-    if((eco.wells < minBreadWells || (breadNodeMissingWell && eco.wells < 8u))
-       && hasValidSiteForBuilding(BuildingType::Well, eco))
+    // Trio 2: Brotkette #2 (Muehle -> Baeckerei -> Brunnen), sobald Bauernhof #2 fertig ist
+    if(eco.finishedFarms >= 2u || eco.mills >= 2u || eco.bakeries >= 2u)
     {
-        return BuildingType::Well;
+        if(eco.mills < 2u)
+        {
+            if(canPlace(BuildingType::Mill))
+                return BuildingType::Mill;
+        } else
+        {
+            if(eco.bakeries < 2u && canPlace(BuildingType::Bakery))
+                return BuildingType::Bakery;
+            const unsigned minWells = std::min(8u, 2u + extraConsumers);
+            if((eco.wells < minWells || (eco.wells < 8u && hasUnservedConsumerWithNearbyWellSpot(BuildingType::Bakery)))
+               && canPlace(BuildingType::Well))
+            {
+                return BuildingType::Well;
+            }
+        }
     }
+
+    // Trio 3: Fleischkette #1 (Schweinezucht -> Metzgerei -> Brunnen), sobald Bauernhof #3 fertig ist
+    //         und beide Brotketten platziert sind
+    if((eco.finishedFarms >= 3u && eco.mills >= TARGET_BREAD_CHAINS && eco.bakeries >= TARGET_BREAD_CHAINS)
+       || eco.pigFarms >= 1u || eco.slaughterhouses >= 1u)
+    {
+        if(eco.pigFarms < 1u)
+        {
+            if(canPlace(BuildingType::PigFarm))
+                return BuildingType::PigFarm;
+        } else
+        {
+            if(eco.slaughterhouses < 1u && canPlace(BuildingType::Slaughterhouse))
+                return BuildingType::Slaughterhouse;
+            const unsigned breadCount = std::min(TARGET_BREAD_CHAINS, std::max(eco.mills, eco.bakeries));
+            const unsigned minWells = std::min(8u, breadCount + 1u + extraConsumers);
+            if((eco.wells < minWells
+                || (eco.wells < 8u && hasUnservedConsumerWithNearbyWellSpot(BuildingType::PigFarm)))
+               && canPlace(BuildingType::Well))
+            {
+                return BuildingType::Well;
+            }
+        }
+    }
+
+    // Trio 4: Fleischkette #2 (Schweinezucht -> Metzgerei -> Brunnen), sobald Bauernhof #4 fertig ist
+    //         und Brotketten #1/#2 + Fleischkette #1 platziert sind
+    if((eco.finishedFarms >= 4u && eco.mills >= TARGET_BREAD_CHAINS && eco.bakeries >= TARGET_BREAD_CHAINS
+        && eco.pigFarms >= 1u && eco.slaughterhouses >= 1u)
+       || eco.pigFarms >= 2u || eco.slaughterhouses >= 2u)
+    {
+        if(eco.pigFarms < 2u)
+        {
+            if(canPlace(BuildingType::PigFarm))
+                return BuildingType::PigFarm;
+        } else
+        {
+            if(eco.slaughterhouses < 2u && canPlace(BuildingType::Slaughterhouse))
+                return BuildingType::Slaughterhouse;
+            const unsigned breadCount = std::min(TARGET_BREAD_CHAINS, std::max(eco.mills, eco.bakeries));
+            const unsigned minWells = std::min(8u, breadCount + 2u + extraConsumers);
+            if((eco.wells < minWells
+                || (eco.wells < 8u && hasUnservedConsumerWithNearbyWellSpot(BuildingType::PigFarm)))
+               && canPlace(BuildingType::Well))
+            {
+                return BuildingType::Well;
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectFoodChainStep(const EconomyState& eco,
+                                                                          unsigned maxFarms) const
+{
+    const unsigned cappedFarms = std::min(maxFarms, MAX_FARMS);
+
+    // Immer zuerst ein freigeschaltetes oder angefangenes Trio (Brot 1/2, Fleisch 1/2) komplettieren
+    if(const std::optional<BuildingType> trioStep = selectIncompleteFoodChainStep(eco))
+        return BuildRequest{*trioStep};
+
+    const bool trio1Placed = (eco.mills >= 1u && eco.bakeries >= 1u && eco.wells >= 1u);
+    const bool trio2Placed = (eco.mills >= 2u && eco.bakeries >= 2u && eco.wells >= 2u);
+    const bool trio3Placed = (trio2Placed && eco.pigFarms >= 1u && eco.slaughterhouses >= 1u && eco.wells >= 3u);
+    const bool trio4Placed = (trio3Placed && eco.pigFarms >= 2u && eco.slaughterhouses >= 2u && eco.wells >= 4u);
+
+    // Strikte 5-Schritte-Reihenfolge: erst warten, bis der vorherige Bauernhof fertig ist und sein Trio steht
+    if(eco.farms == 1u && !trio1Placed && eco.finishedFarms < 1u)
+        return std::nullopt;
+    if(eco.farms == 2u && !trio2Placed && eco.finishedFarms < 2u)
+        return std::nullopt;
+    if(eco.farms == 3u && !trio3Placed && eco.finishedFarms < 3u)
+        return std::nullopt;
+    if(eco.farms >= 4u && !trio4Placed && eco.finishedFarms < 4u)
+        return std::nullopt;
+
+    if(eco.farms == 3u && eco.pigFarms < 1u)
+        return std::nullopt;
+
+    // Schritt 5 (Hoefe 5..8): hoechstens 2 Hof-Baustellen gleichzeitig, damit Bauarbeiter nicht zersplittern
+    if(eco.farms >= 4u && (eco.farms - eco.finishedFarms) >= 2u)
+        return std::nullopt;
+
+    if(eco.farms < cappedFarms && hasValidSiteForBuilding(BuildingType::Farm, eco))
+        return BuildRequest{BuildingType::Farm};
 
     return std::nullopt;
 }
@@ -2221,9 +2443,11 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(wantsFirstMintPair)
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
-    // Reservierter Zusatz-Slot fuer die Komplettierung einer begonnenen Brotkette (Baeckerei & Brunnen zeitgleich zur Muehle)
-    const bool completingBreadChain = selectIncompleteBreadChainStep(eco).has_value();
-    if(completingBreadChain && eco.boards >= 4u && eco.stones >= 2u)
+    // Reservierter Zusatz-Slot fuer die Komplettierung einer aktiven Brot- oder Fleischkette (Trio sofort buendeln)
+    const std::optional<BuildingType> pendingFoodChainStep = selectIncompleteFoodChainStep(eco);
+    const bool completingFoodChain = pendingFoodChainStep.has_value();
+    const unsigned minStonesForFoodStep = (pendingFoodChainStep == BuildingType::Well) ? 0u : 2u;
+    if(completingFoodChain && eco.boards >= 2u && eco.stones >= minStonesForFoodStep)
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
     // Im Saegewerk-Notfall, beim gekoppelten Muenzpraegerei+Ausbildungsburg-Zug oder bei fehlender Ausbildungsburg
@@ -2283,11 +2507,14 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         }
     }
 
+    const bool isFoodTrioTarget =
+      targetType == BuildingType::Mill || targetType == BuildingType::Bakery || targetType == BuildingType::PigFarm
+      || targetType == BuildingType::Slaughterhouse || targetType == BuildingType::Well;
     const bool isHighPriorityBuild =
       isMineBuildingType(targetType) || targetType == BuildingType::Mint || targetType == BuildingType::Fortress
       || (targetType == BuildingType::Watchtower
           && (targetRole == MilitaryRole::BorderStronghold || targetRole == MilitaryRole::TrainingFallback))
-      || ((targetType == BuildingType::Bakery || targetType == BuildingType::Well) && completingBreadChain)
+      || (isFoodTrioTarget && completingFoodChain && !(hasGoldMineSite && eco.boards < 6u))
       || (targetType == BuildingType::Woodcutter && eco.woodcutters < 2u)
       || (targetType == BuildingType::Sawmill && (eco.sawmills < 1u || eco.needsEmergencySawmillSite))
       || (targetType == BuildingType::Quarry && eco.quarries < 1u);
@@ -7347,6 +7574,38 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) cons
     if(isNearCoreEconomy(pos, 24))
         score += 12.0;
 
+    // Sanfter Bonus (nur wenn genuegend Gruenland vorhanden), falls ausserhalb der Ackerzone (Radius 4..8)
+    // direkt Bauplaetze fuer das zugehoerige Verarbeiter-Trio bereitstehen
+    if(eco.farms < 4u)
+    {
+        unsigned castleSpots = 0u;
+        unsigned houseSpots = 0u;
+        unsigned hutSpots = 0u;
+        for(const MapPoint nb : gwb.getPointsInRadius(pos, 8))
+        {
+            if(!nb.isValid() || !aii.isOwnTerritory(nb))
+                continue;
+            const unsigned d = gwb.calcDistance(pos, nb);
+            if(d < 4u || isNearAnyFarm(nb, 3))
+                continue;
+            const BuildingQuality nbq = aii.getBuildingQuality(nb);
+            if(canFitBuildingOnBQ(BuildingType::PigFarm, nbq))
+                ++castleSpots;
+            if(canFitBuildingOnBQ(BuildingType::Mill, nbq))
+                ++houseSpots;
+            if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
+                ++hutSpots;
+        }
+        if(eco.farms < 2u)
+        {
+            if(houseSpots >= 2u && hutSpots >= 3u)
+                score += 14.0;
+        } else if(castleSpots >= 1u && houseSpots >= 2u && hutSpots >= 3u)
+        {
+            score += 18.0;
+        }
+    }
+
     // Sanfter Bonus (nur wenn genuegend Gruenland vorhanden), falls Muehle/Baeckerei/Brunnen guenstig liegen
     const unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
     const unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
@@ -7393,6 +7652,22 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
     }
 
     const unsigned infDist = std::numeric_limits<unsigned>::max();
+    const auto findClosestPoint = [&](const std::vector<MapPoint>& pts) -> std::pair<unsigned, MapPoint> {
+        unsigned bestDist = infDist;
+        MapPoint bestPt = MapPoint::invalid();
+        for(const MapPoint pt : pts)
+        {
+            if(!pt.isValid())
+                continue;
+            const unsigned d = gwb.calcDistance(pos, pt);
+            if(d < bestDist)
+            {
+                bestDist = d;
+                bestPt = pt;
+            }
+        }
+        return {bestDist, bestPt};
+    };
 
     switch(type)
     {
@@ -7420,11 +7695,9 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         }
         case BuildingType::Mill:
         {
-            // Muehle bevorzugt nahe eines noch unversorgten Bauernhofs (direkt ausserhalb der Ackerzone)
+            // Muehle nahe eines noch unversorgten Bauernhofs (weder Muehle noch Schweinezucht zugeordnet)
             // sowie an einer Stelle, die direkt daneben (Radius 2..6) Platz fuer Baeckerei & Brunnen bietet
-            unsigned farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm, BuildingType::Mill, 9u);
-            if(farmDist == infDist)
-                farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm);
+            const unsigned farmDist = findClosestPoint(getUnassignedFarmPositions()).first;
             if(farmDist <= 6u)
                 score += 55.0;
             else if(farmDist <= 9u)
@@ -7434,11 +7707,11 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             else if(farmDist < infDist)
                 score -= std::min(25.0, static_cast<double>(farmDist - 14u) * 1.5);
 
-            const unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
+            const unsigned bakeryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Bakery, BuildingType::Mill, 7u);
             if(bakeryDist <= 8u)
                 score += static_cast<double>(10u - bakeryDist) * 7.5;
 
-            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well, BuildingType::Bakery, 7u);
             if(wellDist <= 8u)
                 score += static_cast<double>(10u - wellDist) * 5.0;
 
@@ -7470,44 +7743,51 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         }
         case BuildingType::Bakery:
         {
-            // Baeckerei zwingend moeglichst eng an noch unversorgter Muehle UND Brunnen platzieren (Trio-Cluster)
-            unsigned millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Bakery, 7u);
-            if(millDist == infDist)
-                millDist = distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
+            // Baeckerei zwingend moeglichst eng an noch unversorgter Muehle (1:1-Zuordnung) UND Brunnen platzieren
+            const auto [millDist, targetMillPos] =
+              findClosestPoint(getUnassignedBuildingPositions(BuildingType::Mill, BuildingType::Bakery, 12u));
+            const unsigned wellAtMillDist =
+              targetMillPos.isValid() ? distanceToNearestBuildingOrSite(targetMillPos, BuildingType::Well) : infDist;
             const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
 
             if(millDist <= 5u)
-                score += static_cast<double>(10u - millDist) * 16.0;
+                score += static_cast<double>(10u - millDist) * 18.0;
             else if(millDist <= 8u)
                 score += static_cast<double>(10u - millDist) * 10.0;
             else if(millDist < infDist)
-                score -= std::min(55.0, static_cast<double>(millDist - 8u) * 5.0);
+                score -= std::min(60.0, static_cast<double>(millDist - 8u) * 5.0);
 
-            if(wellDist <= 6u)
-                score += static_cast<double>(9u - wellDist) * 12.0;
-            else if(wellDist <= 8u)
-                score += static_cast<double>(10u - wellDist) * 8.0;
-            else if(wellDist < infDist)
-                score -= std::min(30.0, static_cast<double>(wellDist - 8u) * 2.5);
-
-            if(millDist <= 5u && wellDist <= 5u)
-                score += 35.0;
-            else if(millDist <= 5u && wellDist > 6u)
+            if(targetMillPos.isValid() && wellAtMillDist <= 5u)
             {
-                // Falls noch kein Brunnen steht, Standorte mit freiem Brunnenplatz direkt daneben bevorzugen
-                for(const MapPoint nb : gwb.getPointsInRadius(pos, 5))
+                if(wellDist <= 5u)
+                    score += 35.0;
+                else if(wellDist <= 7u)
+                    score += static_cast<double>(9u - wellDist) * 8.0;
+            } else if(millDist <= 5u && targetMillPos.isValid())
+            {
+                // Falls an dieser Muehle noch kein Brunnen steht, Standorte bevorzugen, die einen gemeinsamen
+                // Hut-Platz (Radius 2..5 zu Muehle UND Baeckerei) frei lassen
+                bool hasSharedWellSpot = false;
+                for(const MapPoint nb : gwb.getPointsInRadius(targetMillPos, 5))
                 {
-                    if(!nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
+                    if(!nb.isValid() || nb == pos || nb == targetMillPos || !aii.isOwnTerritory(nb))
                         continue;
-                    if(gwb.calcDistance(pos, nb) < 2u || isNearAnyFarm(nb, 3))
+                    if(gwb.calcDistance(pos, nb) < 2u || gwb.calcDistance(pos, nb) > 5u
+                       || gwb.calcDistance(targetMillPos, nb) < 2u || isNearAnyFarm(nb, 3))
+                    {
                         continue;
+                    }
                     const BuildingQuality nbq = aii.getBuildingQuality(nb);
                     if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
                     {
-                        score += 18.0;
+                        hasSharedWellSpot = true;
                         break;
                     }
                 }
+                if(hasSharedWellSpot)
+                    score += 22.0;
+                else
+                    score -= 25.0;
             }
             break;
         }
@@ -7516,78 +7796,187 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             if(aii.getBuildingQuality(pos) == BuildingQuality::Mine)
                 return -1.0;
 
+            const std::vector<UnservedWaterConsumer> unserved = getUnservedWaterConsumers();
+            unsigned bestUnservedBakeryDist = infDist;
+            MapPoint bestBakeryPartner = MapPoint::invalid();
+            unsigned bestUnservedPigDist = infDist;
+            MapPoint bestPigPartner = MapPoint::invalid();
+            unsigned bestUnservedBreweryDist = infDist;
+            unsigned bestUnservedDonkeyDist = infDist;
+            unsigned distinctClustersServed = 0u;
+            bool hasUnservedFoodConsumer = false;
+
+            for(const UnservedWaterConsumer& c : unserved)
+            {
+                const unsigned d = gwb.calcDistance(pos, c.pos);
+                if(d <= 6u)
+                    ++distinctClustersServed;
+                switch(c.type)
+                {
+                    case BuildingType::Bakery:
+                        hasUnservedFoodConsumer = true;
+                        if(d < bestUnservedBakeryDist)
+                        {
+                            bestUnservedBakeryDist = d;
+                            bestBakeryPartner = c.partnerPos;
+                        }
+                        break;
+                    case BuildingType::PigFarm:
+                        hasUnservedFoodConsumer = true;
+                        if(d < bestUnservedPigDist)
+                        {
+                            bestUnservedPigDist = d;
+                            bestPigPartner = c.partnerPos;
+                        }
+                        break;
+                    case BuildingType::Brewery:
+                        if(d < bestUnservedBreweryDist)
+                            bestUnservedBreweryDist = d;
+                        break;
+                    case DONKEY_BREEDER_TYPE:
+                        if(d < bestUnservedDonkeyDist)
+                            bestUnservedDonkeyDist = d;
+                        break;
+                    default: break;
+                }
+            }
+
             const unsigned otherWellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
             if(otherWellDist <= 3u)
-                score -= 20.0;
+                score -= (distinctClustersServed >= 2u) ? 10.0 : 20.0;
 
-            // Brunnen eng an noch unversorgte Muehle / Baeckerei / Brauerei / Schweinezucht andocken
-            const unsigned unservedMillDist =
-              distanceToNearestBuildingOrSite(pos, BuildingType::Mill, BuildingType::Well, 7u);
-            const unsigned unservedBakeryDist =
-              distanceToNearestBuildingOrSite(pos, BuildingType::Bakery, BuildingType::Well, 7u);
+            if(bestUnservedBakeryDist <= 5u)
+                score += static_cast<double>(8u - bestUnservedBakeryDist) * 18.0;
+            else if(bestUnservedBakeryDist <= 7u)
+                score += static_cast<double>(9u - bestUnservedBakeryDist) * 10.0;
+            if(bestUnservedBakeryDist <= 6u && bestBakeryPartner.isValid()
+               && gwb.calcDistance(pos, bestBakeryPartner) <= 6u)
+            {
+                score += 40.0;
+            }
 
-            unsigned millDist =
-              (unservedMillDist != infDist) ? unservedMillDist : distanceToNearestBuildingOrSite(pos, BuildingType::Mill);
-            unsigned bakeryDist = (unservedBakeryDist != infDist)
-                                    ? unservedBakeryDist
-                                    : distanceToNearestBuildingOrSite(pos, BuildingType::Bakery);
+            if(bestUnservedPigDist <= 5u)
+                score += static_cast<double>(8u - bestUnservedPigDist) * 18.0;
+            else if(bestUnservedPigDist <= 7u)
+                score += static_cast<double>(9u - bestUnservedPigDist) * 10.0;
+            if(bestUnservedPigDist <= 6u && bestPigPartner.isValid()
+               && gwb.calcDistance(pos, bestPigPartner) <= 6u)
+            {
+                score += 40.0;
+            }
 
-            unsigned breweryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Brewery, BuildingType::Well, 6u);
-            if(breweryDist == infDist)
-                breweryDist = distanceToNearestBuildingOrSite(pos, BuildingType::Brewery);
+            if(bestUnservedBreweryDist <= 7u)
+                score += static_cast<double>(9u - bestUnservedBreweryDist) * 9.0;
+            if(bestUnservedDonkeyDist <= 7u)
+                score += static_cast<double>(9u - bestUnservedDonkeyDist) * 7.0;
 
-            unsigned pigDist = distanceToNearestBuildingOrSite(pos, BuildingType::PigFarm, BuildingType::Well, 6u);
-            if(pigDist == infDist)
-                pigDist = distanceToNearestBuildingOrSite(pos, BuildingType::PigFarm);
+            // Solange eine unversorgte Brot- oder Fleischkette existiert, weit entfernte Brunnen stark abwerten
+            if(hasUnservedFoodConsumer && bestUnservedBakeryDist > 6u && bestUnservedPigDist > 6u)
+                score -= 45.0;
 
-            unsigned donkeyDist = distanceToNearestBuildingOrSite(pos, DONKEY_BREEDER_TYPE, BuildingType::Well, 6u);
-            if(donkeyDist == infDist)
-                donkeyDist = distanceToNearestBuildingOrSite(pos, DONKEY_BREEDER_TYPE);
-
-            if(unservedBakeryDist <= 5u)
-                score += static_cast<double>(8u - unservedBakeryDist) * 18.0;
-            else if(bakeryDist <= 7u)
-                score += static_cast<double>(9u - bakeryDist) * 10.0;
-
-            if(unservedMillDist <= 5u)
-                score += static_cast<double>(8u - unservedMillDist) * 14.0;
-            else if(millDist <= 7u)
-                score += static_cast<double>(9u - millDist) * 9.0;
-
-            // Starker Dreiecks-Bonus fuer Brunnen direkt zwischen Muehle UND Baeckerei
-            if(millDist <= 6u && bakeryDist <= 6u)
-                score += 35.0;
-
-            if(breweryDist <= 7u)
-                score += static_cast<double>(9u - breweryDist) * 7.0;
-            if(pigDist <= 7u)
-                score += static_cast<double>(9u - pigDist) * 6.0;
-            if(donkeyDist <= 7u)
-                score += static_cast<double>(9u - donkeyDist) * 5.0;
-
-            // Solange eine unversorgte Muehle/Baeckerei existiert, weit abseits gelegene Brunnenplaetze abwerten
-            if((unservedMillDist != infDist || unservedBakeryDist != infDist) && millDist > 7u && bakeryDist > 7u)
-                score -= 35.0;
-
-            if(millDist > 10u && bakeryDist > 10u && breweryDist > 10u && pigDist > 10u && donkeyDist > 10u)
+            if(bestUnservedBakeryDist > 10u && bestUnservedPigDist > 10u && bestUnservedBreweryDist > 10u
+               && bestUnservedDonkeyDist > 10u)
+            {
                 score -= 25.0;
+            }
             break;
         }
         case BuildingType::PigFarm:
         {
-            const unsigned farmDist = distanceToNearestBuildingOrSite(pos, BuildingType::Farm);
-            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
-            if(farmDist <= 9u)
-                score += static_cast<double>(11u - farmDist) * 4.5;
-            if(wellDist <= 7u)
-                score += static_cast<double>(9u - wellDist) * 4.5;
+            // Schweinezucht (Castle-Groesse) nahe eines noch unversorgten Bauernhofs (1:1-Zuordnung)
+            // und an einem Platz mit direktem Raum (Radius 2..6, bevorzugt >= 3) fuer Metzgerei + Brunnen
+            const unsigned farmDist = findClosestPoint(getUnassignedFarmPositions()).first;
+            if(farmDist <= 6u)
+                score += 55.0;
+            else if(farmDist <= 9u)
+                score += 40.0 - static_cast<double>(farmDist - 6u) * 5.0;
+            else if(farmDist <= 14u)
+                score += 20.0 - static_cast<double>(farmDist - 9u) * 3.0;
+            else if(farmDist < infDist)
+                score -= std::min(25.0, static_cast<double>(farmDist - 14u) * 1.5);
+
+            unsigned nearbySlaughterSpots = 0u;
+            unsigned safeSlaughterSpots = 0u;
+            unsigned nearbyWellSpots = 0u;
+            unsigned safeWellSpots = 0u;
+            for(const MapPoint nb : gwb.getPointsInRadius(pos, 6))
+            {
+                if(!nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
+                    continue;
+                const unsigned d = gwb.calcDistance(pos, nb);
+                if(d < 2u || isNearAnyFarm(nb, 3))
+                    continue;
+                const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                if(canFitBuildingOnBQ(BuildingType::Slaughterhouse, nbq))
+                {
+                    ++nearbySlaughterSpots;
+                    if(d >= 3u)
+                        ++safeSlaughterSpots;
+                }
+                if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
+                {
+                    ++nearbyWellSpots;
+                    if(d >= 3u)
+                        ++safeWellSpots;
+                }
+            }
+            if(safeSlaughterSpots >= 1u && safeWellSpots >= 2u)
+                score += 60.0;
+            else if(nearbySlaughterSpots >= 1u && nearbyWellSpots >= 2u)
+                score += 42.0;
+            else if(nearbySlaughterSpots >= 1u && nearbyWellSpots >= 1u)
+                score += 22.0;
+            else
+                score -= 45.0;
+
+            // Ackerland-Schutz: bestes Gruenland fuer Bauernhoefe freihalten, falls Rand-Castle-Plaetze existieren
+            const unsigned meadowTiles = countFarmableTilesInRadius2(pos);
+            if(meadowTiles >= FARM_MIN_TILES_NORMAL)
+                score -= 24.0 + static_cast<double>(meadowTiles - 6u) * 4.5;
+            else if(meadowTiles >= FARM_MIN_TILES_FALLBACK)
+                score -= 12.0;
             break;
         }
         case BuildingType::Slaughterhouse:
         {
-            const unsigned pigDist = distanceToNearestBuildingOrSite(pos, BuildingType::PigFarm);
-            if(pigDist <= 8u)
-                score += static_cast<double>(10u - pigDist) * 8.0;
+            // Metzgerei zwingend eng an noch unversorgter Schweinezucht (1:1-Zuordnung) UND Brunnen platzieren
+            const auto [pigDist, targetPigPos] = findClosestPoint(
+              getUnassignedBuildingPositions(BuildingType::PigFarm, BuildingType::Slaughterhouse, 12u));
+            const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
+
+            if(pigDist <= 5u)
+                score += static_cast<double>(10u - pigDist) * 18.0;
+            else if(pigDist <= 8u)
+                score += static_cast<double>(10u - pigDist) * 10.0;
+            else if(pigDist < infDist)
+                score -= std::min(60.0, static_cast<double>(pigDist - 8u) * 5.0);
+
+            if(wellDist <= 6u)
+            {
+                score += static_cast<double>(9u - wellDist) * 10.0;
+                if(pigDist <= 5u && wellDist <= 5u)
+                    score += 35.0;
+            } else if(pigDist <= 5u && targetPigPos.isValid())
+            {
+                bool hasSharedWellSpot = false;
+                for(const MapPoint nb : gwb.getPointsInRadius(targetPigPos, 5))
+                {
+                    if(!nb.isValid() || nb == pos || nb == targetPigPos || !aii.isOwnTerritory(nb))
+                        continue;
+                    if(gwb.calcDistance(pos, nb) < 2u || gwb.calcDistance(targetPigPos, nb) < 2u || isNearAnyFarm(nb, 3))
+                        continue;
+                    const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                    if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
+                    {
+                        hasSharedWellSpot = true;
+                        break;
+                    }
+                }
+                if(hasSharedWellSpot)
+                    score += 22.0;
+                else
+                    score -= 25.0;
+            }
             break;
         }
         case BuildingType::Brewery:
@@ -8550,15 +8939,15 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSaw
     // erhalten von der Engine vorrangig Bretter & Steine gegenueber nachrangigen Nebenbaustellen.
     // Im Saegewerk-Notfall rutscht BuildingType::Sawmill dynamisch auf absoluten Platz 1 (Index 0).
     constexpr std::array<BuildingType, 28> priorityPrefix = {
-      BuildingType::GoldMine,       BuildingType::CoalMine,     BuildingType::IronMine,
-      BuildingType::Mint,           BuildingType::Fortress,     BuildingType::Watchtower,
-      BuildingType::Woodcutter,     BuildingType::Sawmill,      BuildingType::Quarry,
-      BuildingType::GraniteMine,    BuildingType::Ironsmelter,  BuildingType::Armory,
-      BuildingType::Storehouse,     BuildingType::Catapult,     BuildingType::Farm,
-      BuildingType::Well,           BuildingType::Mill,         BuildingType::Bakery,
-      BuildingType::Fishery,        BuildingType::Hunter,       BuildingType::PigFarm,
-      BuildingType::Slaughterhouse, BuildingType::Brewery,      BuildingType::Guardhouse,
-      BuildingType::Barracks,       BuildingType::Forester,     BuildingType::Metalworks,
+      BuildingType::GoldMine,       BuildingType::CoalMine,       BuildingType::IronMine,
+      BuildingType::Mint,           BuildingType::Fortress,       BuildingType::Watchtower,
+      BuildingType::Woodcutter,     BuildingType::Sawmill,        BuildingType::Quarry,
+      BuildingType::Fishery,        BuildingType::Hunter,         BuildingType::Farm,
+      BuildingType::Mill,           BuildingType::Bakery,         BuildingType::PigFarm,
+      BuildingType::Slaughterhouse, BuildingType::Well,           BuildingType::GraniteMine,
+      BuildingType::Ironsmelter,    BuildingType::Armory,         BuildingType::Storehouse,
+      BuildingType::Catapult,       BuildingType::Brewery,        BuildingType::Guardhouse,
+      BuildingType::Barracks,       BuildingType::Forester,       BuildingType::Metalworks,
       DONKEY_BREEDER_TYPE,
     };
 
@@ -10162,25 +10551,51 @@ unsigned SmartFairAI::countFarmableTilesInRadius2(MapPoint pos) const
     if(!pos.isValid())
         return 0u;
 
-    const MapPoint farmFlag = gwb.getNeighbour(pos, Direction::SouthEast);
     unsigned farmable = 0u;
 
     for(const MapPoint pt : gwb.getPointsInRadius(pos, 2))
     {
-        if(!pt.isValid() || pt == pos || pt == farmFlag)
+        if(!pt.isValid() || gwb.calcDistance(pos, pt) != 2u)
             continue;
         if(!aii.isOwnTerritory(pt))
             continue;
-        if(!aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing))
-            continue;
 
-        // Strassen, steile Haenge, Minen und benachbarte Fahnen ueber Bauqualitaet ausschliessen
-        const BuildingQuality bq = aii.getBuildingQuality(pt);
-        if(bq != BuildingQuality::Hut && bq != BuildingQuality::House && bq != BuildingQuality::Castle
-           && bq != BuildingQuality::Harbor)
+        const NodalObjectType noType = gwb.getNO(pt)->getType();
+        if(noType != NodalObjectType::Nothing && noType != NodalObjectType::Environment
+           && noType != NodalObjectType::Grainfield)
         {
             continue;
         }
+
+        // Entspricht nofFarmer::getNewFieldPointQuality: keine Strassen auf dem Feld
+        bool hasRoad = false;
+        for(const auto dir : helpers::EnumRange<Direction>{})
+        {
+            if(gwb.getPointRoad(pt, dir) != PointRoad::None)
+            {
+                hasRoad = true;
+                break;
+            }
+        }
+        if(hasRoad)
+            continue;
+
+        // Keine direkt angrenzenden Gebaeude, Baustellen oder Weinfelder
+        bool blockedByNeighbour = false;
+        for(const MapPoint nb : gwb.getNeighbours(pt))
+        {
+            if(!nb.isValid())
+                continue;
+            const NodalObjectType nbType = gwb.getNO(nb)->getType();
+            if(nbType == NodalObjectType::Building || nbType == NodalObjectType::Buildingsite
+               || nbType == NodalObjectType::Grapefield)
+            {
+                blockedByNeighbour = true;
+                break;
+            }
+        }
+        if(blockedByNeighbour)
+            continue;
 
         // Echter Gruenland-Check (alle 6 Dreiecke Vital -> schliesst Sand, Wueste, Strand, Berg aus)
         if(!isVitalMeadowTile(gwb, aii, pt))

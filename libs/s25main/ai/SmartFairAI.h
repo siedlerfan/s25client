@@ -83,6 +83,14 @@ private:
         unsigned bakeries = 0;
         unsigned pigFarms = 0;
         unsigned slaughterhouses = 0;
+        unsigned finishedFisheries = 0;
+        unsigned finishedHunters = 0;
+        unsigned finishedFarms = 0;
+        unsigned finishedWells = 0;
+        unsigned finishedMills = 0;
+        unsigned finishedBakeries = 0;
+        unsigned finishedPigFarms = 0;
+        unsigned finishedSlaughterhouses = 0;
         unsigned breweries = 0;
         unsigned donkeyBreeders = 0;
 
@@ -145,12 +153,25 @@ private:
         bool wasBuildableLastTick = false;
     };
 
+    struct UnservedWaterConsumer
+    {
+        BuildingType type = BuildingType::Bakery;
+        MapPoint pos = MapPoint::invalid();
+        MapPoint partnerPos = MapPoint::invalid();
+    };
+
     EconomyState analyzeEconomy() const;
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     unsigned getFoodProductionCapacity(const EconomyState& eco) const;
     unsigned getAllowedOreMines(const EconomyState& eco) const;
     std::optional<BuildingType> selectUrgentMineReplacement(const EconomyState& eco) const;
-    std::optional<BuildingType> selectIncompleteBreadChainStep(const EconomyState& eco) const;
+    std::optional<BuildingType> selectIncompleteFoodChainStep(const EconomyState& eco) const;
+    std::optional<BuildRequest> selectFoodChainStep(const EconomyState& eco, unsigned maxFarms) const;
+    std::vector<MapPoint> getUnassignedFarmPositions() const;
+    std::vector<MapPoint> getUnassignedBuildingPositions(BuildingType anchorType, BuildingType partnerType,
+                                                         unsigned maxDist) const;
+    std::vector<UnservedWaterConsumer> getUnservedWaterConsumers() const;
+    bool hasUnservedConsumerWithNearbyWellSpot(BuildingType consumerType) const;
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
                                                   unsigned maxOreMines = 12u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
