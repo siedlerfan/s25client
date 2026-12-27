@@ -163,6 +163,15 @@ private:
         MapPoint partnerPos = MapPoint::invalid();
     };
 
+    struct TrainingFortSlot
+    {
+        MapPoint pos = MapPoint::invalid();
+        bool isFallback = false;
+        unsigned pinnedGF = 0u;
+        unsigned heldGeneralLimit = 9u;
+        unsigned rotationHoldUntilGF = 0u;
+    };
+
     EconomyState analyzeEconomy() const;
     void updateWeaponFocusMode(const EconomyState& eco);
     void updateEconomyExpansionStage(const EconomyState& eco);
@@ -203,6 +212,17 @@ private:
     bool isGoldDiscovered() const;
     bool hasClaimableGoldForInfra() const;
     bool wantsTrainingFortress(const EconomyState& eco) const;
+    unsigned getMaxTrainingFortresses() const;
+    unsigned getDesiredTrainingFortressCount(const EconomyState& eco) const;
+    unsigned countDedicatedTrainingFortressesOrSites() const;
+    bool wantsSecondTrainingFortress(const EconomyState& eco) const;
+    bool hasValidSecondTrainingFortressSite(const EconomyState& eco) const;
+    bool isTrainingFortressPos(MapPoint pos) const;
+    bool isTrainingFortress(const nobMilitary* mil) const;
+    bool hasFallbackTrainingFortress() const;
+    bool isTrainingFortressPositionThreatened(MapPoint pos, const nobMilitary* mil = nullptr) const;
+    bool isTrainingFortressThreatened(const nobMilitary* mil) const;
+    unsigned countSafeBacklandFortresses() const;
     bool hasMintOrSite() const;
     bool hasDedicatedTrainingFortressOrSite() const;
     bool hasRealTrainingFortress() const;
@@ -263,6 +283,7 @@ private:
     const nobMilitary* findMilitaryBuildingAt(MapPoint pos) const;
     bool hasMilitarySiteAt(MapPoint pos) const;
     void updateTrainingFortress();
+    std::vector<const nobMilitary*> findTrainingFortresses() const;
     const nobMilitary* findTrainingFortress() const;
 
     void updateTrackedMines(unsigned currentGF);
@@ -391,11 +412,10 @@ private:
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 
-    std::optional<MapPoint> trainingFortPos_;
-    bool trainingFortIsFallback_ = false;
-    unsigned trainingFortPinnedGF_ = 0u;
-    unsigned trainingHeldGeneralLimit_ = 9u;
-    unsigned trainingRotationHoldUntilGF_ = 0u;
+    std::vector<TrainingFortSlot> trainingForts_;
+    std::optional<MapPoint> pendingReplacementTrainingPos_;
+    unsigned pendingReplacementTrainingGF_ = 0u;
+    bool secondTrainingFortUnlocked_ = false;
     unsigned goldInfraFirstNeededGF_ = 0u;
 
     bool armoriesPausedForCongestion_ = false;
