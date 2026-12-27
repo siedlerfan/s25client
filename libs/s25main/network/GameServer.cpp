@@ -752,14 +752,20 @@ void GameServer::executeNWF()
         std::vector<unsigned> checksumHashes;
         checksumHashes.reserve(networkPlayers.size());
         for(const GameServerPlayer& player : networkPlayers)
-            checksumHashes.push_back(nwfInfo.getPlayerCmds(player.playerId).checksum.getHash());
+        {
+            if(playerInfos[player.playerId].isUsed())
+                checksumHashes.push_back(nwfInfo.getPlayerCmds(player.playerId).checksum.getHash());
+        }
         sendToAll(GameMessage_Server_Async(checksumHashes));
 
         // Request async logs
         for(GameServerPlayer& player : networkPlayers)
         {
-            asyncLogs.push_back(AsyncLog(player.playerId, nwfInfo.getPlayerCmds(player.playerId).checksum));
-            player.sendMsgAsync(new GameMessage_GetAsyncLog());
+            if(playerInfos[player.playerId].isUsed())
+            {
+                asyncLogs.push_back(AsyncLog(player.playerId, nwfInfo.getPlayerCmds(player.playerId).checksum));
+                player.sendMsgAsync(new GameMessage_GetAsyncLog());
+            }
         }
     }
     const NWFServerInfo serverInfo = nwfInfo.getServerInfo();
@@ -789,19 +795,26 @@ void GameServer::executeNWF()
 
 bool GameServer::checkForAsync()
 {
-    if(networkPlayers.empty())
-        return false;
+    const AsyncChecksum* refChecksum = nullptr;
+    unsigned refPlayerId = 0;
     bool isAsync = false;
-    const AsyncChecksum& refChecksum = nwfInfo.getPlayerCmds(networkPlayers.front().playerId).checksum;
     for(const GameServerPlayer& player : networkPlayers)
     {
+        if(!playerInfos[player.playerId].isUsed())
+            continue;
         const AsyncChecksum& curChecksum = nwfInfo.getPlayerCmds(player.playerId).checksum;
+        if(!refChecksum)
+        {
+            refChecksum = &curChecksum;
+            refPlayerId = player.playerId;
+            continue;
+        }
 
         // Checksummen nicht gleich?
-        if(curChecksum != refChecksum)
+        if(curChecksum != *refChecksum)
         {
             LOG.write(_("Async at GF %1% of player %2% vs %3%. Checksums:\n%4%\n%5%\n\n")) % currentGF % player.playerId
-              % networkPlayers.front().playerId % curChecksum % refChecksum;
+              % refPlayerId % curChecksum % *refChecksum;
             isAsync = true;
         }
     }
@@ -828,7 +841,7 @@ bool GameServer::checkForLaggingPlayers()
         return false;
     for(GameServerPlayer& player : networkPlayers)
     {
-        if(nwfInfo.getPlayerInfo(player.playerId).isLagging)
+        if(playerInfos[player.playerId].isUsed() && nwfInfo.getPlayerInfo(player.playerId).isLagging)
             player.setLagging();
     }
     return true;
@@ -1316,7 +1329,7 @@ bool GameServer::onGameMessage(const GameMessage_GameCommand& msg)
 {
     int targetPlayerId = getTargetPlayer(msg);
     if((state != ServerState::Game && state != ServerState::Loading) || targetPlayerId < 0
-       || (state == ServerState::Loading && !msg.cmds.gcs.empty()))
+       || !playerInfos[targetPlayerId].isUsed() || (state == ServerState::Loading && !msg.cmds.gcs.empty()))
     {
         kickPlayer(msg.senderPlayerID, KickReason::InvalidMsg, __LINE__);
         return true;

@@ -547,12 +547,26 @@ int main(int argc, char** argv)
         result = e.code;
     } catch(const std::exception& e)
     {
-        bnw::cerr << "An exception occurred: " << e.what() << std::endl;
+        try
+        {
+            const LogTarget target = (LOG.getFileWriter()) ? LogTarget::FileAndStderr : LogTarget::Stderr;
+            LOG.write("An exception occurred: %1%\n", target) % e.what();
+        } catch(...)
+        {
+            bnw::cerr << "An exception occurred: " << e.what() << std::endl;
+        }
         handleException(nullptr);
         result = 1;
     } catch(...)
     {
-        bnw::cerr << "An unknown exception occurred" << std::endl;
+        try
+        {
+            const LogTarget target = (LOG.getFileWriter()) ? LogTarget::FileAndStderr : LogTarget::Stderr;
+            LOG.write("An unknown exception occurred\n", target);
+        } catch(...)
+        {
+            bnw::cerr << "An unknown exception occurred" << std::endl;
+        }
         handleException(nullptr);
         result = 1;
     }
