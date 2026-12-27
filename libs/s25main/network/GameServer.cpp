@@ -399,6 +399,7 @@ void GameServer::stop()
     // player verabschieden
     playerInfos.clear();
     networkPlayers.clear();
+    hostHumanName_.clear();
 
     // aufräumen
     framesinfo.clear();
@@ -995,7 +996,34 @@ bool GameServer::onGameMessage(const GameMessage_Player_State& msg)
         return true;
     JoinPlayerInfo& player = playerInfos[playerID];
     const PlayerState oldPs = player.ps;
-    if(playerID != msg.senderPlayerID)
+    const bool isLocalHostSelfToggle =
+      (playerID == msg.senderPlayerID) && config.servertype == ServerType::Local && isHost(msg.senderPlayerID)
+      && mapinfo.type != MapType::Savegame;
+
+    if(isLocalHostSelfToggle)
+    {
+        if(oldPs == PlayerState::Occupied && !player.name.empty())
+            hostHumanName_ = player.name;
+
+        if(oldPs == PlayerState::Locked && msg.ps == PlayerState::Free)
+        {
+            player.ps = PlayerState::Occupied;
+            player.aiInfo = AI::Info();
+            if(!hostHumanName_.empty())
+            {
+                player.name = hostHumanName_;
+                sendToAll(GameMessage_Player_Name(playerID, player.name));
+            }
+        } else if(msg.ps == PlayerState::Free)
+        {
+            player.ps = PlayerState::AI;
+            player.aiInfo = AI::Info(AI::Type::Default, AI::Level::Easy);
+        } else
+        {
+            player.ps = msg.ps;
+            player.aiInfo = msg.aiInfo;
+        }
+    } else if(playerID != msg.senderPlayerID)
     {
         // Remove the player currently occupying the target slot, if any
         if(getNetworkPlayer(playerID))
@@ -1059,6 +1087,8 @@ bool GameServer::onGameMessage(const GameMessage_Player_Name& msg)
     LOG.writeToFile("CLIENT%d >>> SERVER: NMS_PLAYER_NAME(%s)\n") % playerID % msg.playername;
 
     playerInfos[playerID].name = msg.playername;
+    if(playerInfos[playerID].isHost && playerInfos[playerID].ps == PlayerState::Occupied)
+        hostHumanName_ = msg.playername;
     sendToAll(GameMessage_Player_Name(playerID, msg.playername));
     playerDataChanged(playerID);
 
@@ -1465,11 +1495,16 @@ void GameServer::cancelCountdown()
 bool GameServer::arePlayersReady() const
 {
     // All slots filled and human players are ready
+    unsigned numUsedPlayers = 0;
     for(const JoinPlayerInfo& player : playerInfos)
     {
         if(player.ps == PlayerState::Free || (player.isHuman() && !player.isReady))
             return false;
+        if(player.isUsed())
+            ++numUsedPlayers;
     }
+    if(numUsedPlayers == 0)
+        return false;
 
     // Ensure unique colors except for scripted maps where duplicate colors can be intentional
     if(!mapinfo.luaFilepath.empty())

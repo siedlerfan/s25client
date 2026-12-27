@@ -5,6 +5,7 @@
 #include "Game.h"
 #include "GameMessage_Chat.h"
 #include "GameMessage_GameCommand.h"
+#include "GamePlayer.h"
 #include "NWFInfo.h"
 #include "ReplayInfo.h"
 #include "ai/AIPlayer.h"
@@ -47,6 +48,7 @@ void GameClient::executeNWF()
         for(auto& msg : ai.getAIInterface().fetchChatMessages())
             mainPlayer.sendMsgAsync(msg.release());
     }
-    mainPlayer.sendMsgAsync(new GameMessage_GameCommand(0xFF, checksum, gameCommands_));
+    if(getPlayer(getPlayerId()).isUsed())
+        mainPlayer.sendMsgAsync(new GameMessage_GameCommand(0xFF, checksum, gameCommands_));
     gameCommands_.clear();
 }

@@ -166,6 +166,7 @@ private:
     std::vector<GameServerPlayer> networkPlayers;
     NWFInfo nwfInfo;
     GlobalGameSettings ggs_;
+    std::string hostHumanName_;
 
     /// der Spielstartcountdown
     class CountDown

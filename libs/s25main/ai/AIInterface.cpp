@@ -297,7 +297,7 @@ bool AIInterface::findPathOnRoads(const noRoadNode& start, const noRoadNode& tar
 
 const nobHQ* AIInterface::getHeadquarter() const
 {
-    return gwb.getSpecObj<nobHQ>(player_.getHQPos());
+    return player_.getHQ();
 }
 
 bool AIInterface::isBuildingNearby(BuildingType bldType, const MapPoint pt, unsigned maxDistance) const

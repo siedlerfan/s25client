@@ -63,7 +63,7 @@ unsigned getNumAlivePlayers(const GameWorldBase& world)
     unsigned numPlayersAlive = 0;
     for(const auto& player : world.getPlayers())
     {
-        if(!player.isDefeated())
+        if(player.isUsed() && !player.isDefeated())
             ++numPlayersAlive;
     }
     return numPlayersAlive;
@@ -120,7 +120,7 @@ void Game::checkObjective()
     for(unsigned i = 0; i < world_.getNumPlayers(); ++i)
     {
         const GamePlayer& player = world_.getPlayer(i);
-        if(player.isDefeated())
+        if(!player.isUsed() || player.isDefeated())
             continue;
         const unsigned points = player.getStatisticCurrentValue(StatisticType::Country);
         if(points > maxPoints)
@@ -140,7 +140,7 @@ void Game::checkObjective()
                     continue;
                 curTeam = curTeam | getPlayerMask(j);
                 const GamePlayer& teamPlayer = world_.getPlayer(j);
-                if(!teamPlayer.isDefeated())
+                if(teamPlayer.isUsed() && !teamPlayer.isDefeated())
                     teamPoints += teamPlayer.getStatisticCurrentValue(StatisticType::Country);
             }
             if(teamPoints > maxTeamPoints)

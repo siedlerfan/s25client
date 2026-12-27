@@ -438,16 +438,17 @@ void dskGameLobby::updatePlayerRow(const unsigned row)
             getCtrl<ctrlPreviewMinimap>(ID_miniMap)->setPlayerColor(row, 0);
     }
 
-    // Spielername, beim Hosts Spielerbuttons, aber nich beim ihm selber, er kann sich ja nich selber kicken!
-    if(gameLobby_->isHost() && !player.isHost && isChangeAllowed("playerState"))
+    // Spielername: Host darf fremde Slots sowie im lokalen Einzelspieler (kein Savegame) auch seinen eigenen umschalten
+    const bool allowHostSelfToggle = player.isHost && isSinglePlayer() && !gameLobby_->isSavegame();
+    if(gameLobby_->isHost() && (!player.isHost || allowHostSelfToggle) && isChangeAllowed("playerState"))
         group->addTextButton(ID_btPlayerState, DrawPoint(30, cy), Extent(180, 22), tc, name, NormalFont);
     else
         group->addTextDeepening(ID_btPlayerState, DrawPoint(30, cy), Extent(180, 22), tc, name, NormalFont,
                                 COLOR_YELLOW);
     auto* text = group->getCtrl<ctrlBaseText>(ID_btPlayerState);
 
-    // Is das der Host? Dann farblich markieren
-    if(player.isHost)
+    // Ist das der Host als menschlicher Spieler? Dann farblich markieren
+    if(player.isHost && player.ps == PlayerState::Occupied)
         text->setTextColor(0xFF00FF00);
 
     // Bei geschlossenem nicht sichtbar
@@ -733,7 +734,8 @@ void dskGameLobby::msgButtonClick(const unsigned ctrl_id)
                 if(!checkOptions())
                     return;
 
-                setPlayerReady(localPlayerId_, true);
+                if(gameLobby_->getPlayer(localPlayerId_).ps == PlayerState::Occupied)
+                    setPlayerReady(localPlayerId_, true);
                 if(lua)
                     lua->eventPlayerReady(localPlayerId_);
                 if(ready->getText() == _("Start game"))

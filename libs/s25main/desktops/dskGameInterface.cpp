@@ -171,9 +171,21 @@ dskGameInterface::dskGameInterface(std::shared_ptr<Game> game, std::shared_ptr<c
 
 void dskGameInterface::initPlayer()
 {
-    // Jump to players HQ if it exists
+    // Jump to players HQ if it exists, otherwise to the first active player's HQ (spectator mode)
     if(worldViewer.getPlayer().getHQPos().isValid())
         gwv.moveToMapPt(worldViewer.getPlayer().getHQPos());
+    else
+    {
+        for(unsigned i = 0; i < worldViewer.getNumPlayers(); ++i)
+        {
+            const MapPoint hqPos = worldViewer.getWorld().getPlayer(i).getHQPos();
+            if(hqPos.isValid())
+            {
+                gwv.moveToMapPt(hqPos);
+                break;
+            }
+        }
+    }
 
     evBld = worldViewer.getWorld().getNotifications().subscribe<BuildingNote>([this](const auto& note) {
         if(note.player == worldViewer.getPlayerId())

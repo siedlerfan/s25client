@@ -366,10 +366,11 @@ void GameClient::gameLoaded()
                     sendNothingNC(id);
                 }
             }
-            if(isAIBattleModeOn())
+            if(isAIBattleModeOn() && getPlayer(getPlayerId()).ps != PlayerState::AI)
                 toggleHumanAIPlayer(aiBattlePlayers_[getPlayerId()]);
         }
-        sendNothingNC();
+        if(getPlayer(getPlayerId()).ps == PlayerState::Occupied)
+            sendNothingNC();
     }
 }
 
@@ -1788,8 +1789,9 @@ unsigned GameClient::getLastReplayGF() const
 
 bool GameClient::addGC(gc::GameCommandPtr gc)
 {
-    // Nicht in der Pause oder wenn er besiegt wurde
-    if(framesinfo.isPaused || getPlayer(getPlayerId()).isDefeated() || isReplayModeOn())
+    // Nicht in der Pause, wenn besiegt, als Zuschauer oder wenn eine KI diesen Slot steuert
+    const GamePlayer& localPlayer = getPlayer(getPlayerId());
+    if(framesinfo.isPaused || localPlayer.isDefeated() || localPlayer.ps != PlayerState::Occupied || isReplayModeOn())
         return false;
 
     gameCommands_.push_back(gc);

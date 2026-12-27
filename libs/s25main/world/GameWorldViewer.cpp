@@ -130,8 +130,8 @@ bool GameWorldViewer::isAllVisible() const
     if(GAMECLIENT.isReplayModeOn() && GAMECLIENT.isReplayFOWDisabled())
         return true;
 
-    // Spieler schon tot? Dann auch alles sichtbar?
-    if(getPlayer().isDefeated())
+    // Spieler schon tot oder kein menschlicher Spieler (Nur-KI- / Zuschauermodus)? Dann alles sichtbar
+    if(getPlayer().isDefeated() || (!GAMECLIENT.isReplayModeOn() && getPlayer().ps != PlayerState::Occupied))
         return true;
     return false;
 }

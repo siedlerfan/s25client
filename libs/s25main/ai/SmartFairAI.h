@@ -100,6 +100,7 @@ private:
         unsigned ironMines = 0;
         unsigned graniteMines = 0;
         unsigned goldMines = 0;
+        unsigned productiveMines = 0;
         unsigned ironSmelters = 0;
         unsigned metalworks = 0;
         unsigned armories = 0;
@@ -164,6 +165,13 @@ private:
 
     EconomyState analyzeEconomy() const;
     void updateWeaponFocusMode(const EconomyState& eco);
+    void updateEconomyExpansionStage(const EconomyState& eco);
+    bool isStage2EconomyUnlocked() const;
+    unsigned getTotalToolsOrdered() const;
+    unsigned getTargetBreadChains() const;
+    unsigned getTargetMeatChains() const;
+    unsigned getMaxFarms() const;
+    unsigned getMaxWells(const EconomyState& eco) const;
     unsigned getTargetGoldMines() const;
     unsigned getTargetIronMines() const;
     unsigned getTargetCoalMines() const;
@@ -421,6 +429,8 @@ private:
     bool buildOrderWeaponFocus_ = false;
     bool allGeneralsWeaponFocus_ = false;
     bool hasEverEnteredWeaponFocus_ = false;
+    bool economyExpansionActive_ = false;
+    bool expansionToolBatchOrdered_ = false;
 
     unsigned nextConnectGF_ = 0u;
     unsigned nextPlanGF_ = 0u;
