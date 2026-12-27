@@ -968,14 +968,20 @@ void dskGameLobby::changeTeam(const unsigned player, const Team team)
 {
     constexpr helpers::EnumArray<const char*, Team> teams = {"-", "?", "1", "2", "3", "4", "1-2", "1-3", "1-4"};
 
-    getCtrl<ctrlGroup>(ID_grpPlayerStart + player)->getCtrl<ctrlBaseText>(ID_btTeam)->setText(teams[team]);
+    if(auto* group = getCtrl<ctrlGroup>(ID_grpPlayerStart + player))
+    {
+        if(auto* ctrl = group->getCtrl<ctrlBaseText>(ID_btTeam))
+            ctrl->setText(teams[team]);
+    }
 }
 
 void dskGameLobby::changeReady(const unsigned player, const bool ready)
 {
-    auto* check = getCtrl<ctrlGroup>(ID_grpPlayerStart + player)->getCtrl<ctrlCheck>(ID_chkReady);
-    if(check)
-        check->setChecked(ready);
+    if(auto* group = getCtrl<ctrlGroup>(ID_grpPlayerStart + player))
+    {
+        if(auto* check = group->getCtrl<ctrlCheck>(ID_chkReady))
+            check->setChecked(ready);
+    }
 
     if(player == localPlayerId_)
     {
@@ -989,22 +995,35 @@ void dskGameLobby::changeReady(const unsigned player, const bool ready)
 
 void dskGameLobby::changeNation(const unsigned player, const Nation nation)
 {
-    getCtrl<ctrlGroup>(ID_grpPlayerStart + player)->getCtrl<ctrlBaseText>(ID_btNation)->setText(_(NationNames[nation]));
+    if(auto* group = getCtrl<ctrlGroup>(ID_grpPlayerStart + player))
+    {
+        if(auto* ctrl = group->getCtrl<ctrlBaseText>(ID_btNation))
+            ctrl->setText(_(NationNames[nation]));
+    }
 }
 
 void dskGameLobby::changePortrait(const unsigned player, const unsigned portraitIndex)
 {
     RTTR_Assert(portraitIndex < Portraits.size());
     const auto& portrait = Portraits[portraitIndex];
-    auto* ctrl = getCtrl<ctrlGroup>(ID_grpPlayerStart + player)->getCtrl<ctrlBaseImage>(ID_btPortrait);
-    ctrl->setImage(LOADER.getImageN(portrait.resourceId, portrait.resourceIndex));
-    auto* ctrlButton = getCtrl<ctrlGroup>(ID_grpPlayerStart + player)->getCtrl<ctrlImageButton>(ID_btPortrait);
-    if(ctrlButton)
+    auto* group = getCtrl<ctrlGroup>(ID_grpPlayerStart + player);
+    if(!group)
+        return;
+    if(auto* ctrl = group->getCtrl<ctrlBaseImage>(ID_btPortrait))
+        ctrl->setImage(LOADER.getImageN(portrait.resourceId, portrait.resourceIndex));
+    if(auto* ctrlButton = group->getCtrl<ctrlImageButton>(ID_btPortrait))
         ctrlButton->setTooltip(_(portrait.name));
 }
 
 void dskGameLobby::changePing(unsigned playerId)
 {
+    auto* group = getCtrl<ctrlGroup>(ID_grpPlayerStart + playerId);
+    if(!group)
+        return;
+    auto* pingCtrl = group->getCtrl<ctrlVarDeepening>(ID_txtPing);
+    if(!pingCtrl)
+        return;
+
     unsigned color = COLOR_RED;
 
     // Farbe bestimmen
@@ -1014,12 +1033,16 @@ void dskGameLobby::changePing(unsigned playerId)
         color = COLOR_YELLOW;
 
     // und setzen
-    getCtrl<ctrlGroup>(ID_grpPlayerStart + playerId)->getCtrl<ctrlVarDeepening>(ID_txtPing)->setTextColor(color);
+    pingCtrl->setTextColor(color);
 }
 
 void dskGameLobby::changeColor(const unsigned player, const unsigned color)
 {
-    getCtrl<ctrlGroup>(ID_grpPlayerStart + player)->getCtrl<ctrlBaseColor>(ID_btColor)->setColor(color);
+    if(auto* group = getCtrl<ctrlGroup>(ID_grpPlayerStart + player))
+    {
+        if(auto* ctrl = group->getCtrl<ctrlBaseColor>(ID_btColor))
+            ctrl->setColor(color);
+    }
 
     // Minimap-Startfarbe ändern
     if(getCtrl<ctrlPreviewMinimap>(ID_miniMap))
