@@ -53,8 +53,8 @@ constexpr unsigned WEAPON_MAX_TOTAL_MINES = WEAPON_MAX_ORE_MINES + WEAPON_MAX_GR
 constexpr unsigned WEAPON_MAX_MINTS = 1u;
 constexpr unsigned WEAPON_TARGET_BREWERIES = 2u;
 
-// Stufe-2-Wirtschaftsskalierung auf grossen Karten / im langen Spiel (ab 10 produktiven Minen)
-constexpr unsigned STAGE2_TRIGGER_PRODUCTIVE_MINES = 10u;
+// Stufe-2-Wirtschaftsskalierung auf grossen Karten / im langen Spiel (ab 9 produktiven Minen)
+constexpr unsigned STAGE2_TRIGGER_PRODUCTIVE_MINES = 9u;
 constexpr unsigned STAGE2_EXTRA_IRON_MINES = 4u;
 constexpr unsigned STAGE2_EXTRA_COAL_MINES = 6u;
 constexpr unsigned STAGE2_EXTRA_BREAD_CHAINS = 2u;
@@ -1805,7 +1805,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
         return BuildRequest{*replMine};
 
-    // Stufe-2-Wirtschaftsskalierung: sobald 10 produktive Minen laufen, sofort eine Schlosserei fuer die Werkzeugwelle bauen
+    // Stufe-2-Wirtschaftsskalierung: sobald 9 produktive Minen laufen, sofort eine Schlosserei fuer die Werkzeugwelle bauen
     if(economyExpansionActive_ && eco.metalworks < 1u && (eco.ironSmelters >= 1u || eco.iron >= 1u) && eco.boards >= 4u
        && canPlace(BuildingType::Metalworks))
     {
