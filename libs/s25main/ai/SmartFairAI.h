@@ -66,6 +66,8 @@ private:
         unsigned hqPrivates = 0;
         unsigned hqNonGenerals = 0;
         unsigned hqGenerals = 0;
+        unsigned totalNonGenerals = 0;
+        unsigned totalGenerals = 0;
         std::array<unsigned, 5> hqByRank = {0u, 0u, 0u, 0u, 0u};
 
         bool toolShortage = false;
@@ -161,6 +163,16 @@ private:
     };
 
     EconomyState analyzeEconomy() const;
+    void updateWeaponFocusMode(const EconomyState& eco);
+    unsigned getTargetGoldMines() const;
+    unsigned getTargetIronMines() const;
+    unsigned getTargetCoalMines() const;
+    unsigned getMaxGraniteMines() const;
+    unsigned getMaxOreMines() const;
+    unsigned getMaxTotalMines() const;
+    unsigned getTargetMineCount(BuildingType bt) const;
+    unsigned getMaxMints() const;
+    unsigned getTargetBreweries() const;
     std::optional<BuildRequest> selectNextBuildingType(const EconomyState& eco) const;
     unsigned getFoodProductionCapacity(const EconomyState& eco) const;
     unsigned getAllowedOreMines(const EconomyState& eco) const;
@@ -406,6 +418,9 @@ private:
     bool militarySettingsApplied_ = false;
     bool buildOrderApplied_ = false;
     bool buildOrderSawmillEmergency_ = false;
+    bool buildOrderWeaponFocus_ = false;
+    bool allGeneralsWeaponFocus_ = false;
+    bool hasEverEnteredWeaponFocus_ = false;
 
     unsigned nextConnectGF_ = 0u;
     unsigned nextPlanGF_ = 0u;
