@@ -46,6 +46,14 @@ private:
     {
         BuildingType type;
         MilitaryRole role = MilitaryRole::Any;
+        bool clearingWoodcutter = false;
+    };
+
+    struct ExpansionGainEstimate
+    {
+        unsigned newVisibleWalkable = 0u;
+        unsigned newInvisible = 0u;
+        unsigned newMountainTargets = 0u;
     };
 
     struct EconomyState
@@ -204,10 +212,15 @@ private:
     std::optional<BuildingType> selectMineToBuild(const EconomyState& eco, bool hasFoodForMines,
                                                   unsigned maxOreMines = 12u) const;
     bool hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco,
-                                 MilitaryRole role = MilitaryRole::Any) const;
+                                 MilitaryRole role = MilitaryRole::Any, bool clearingWoodcutter = false) const;
     void updateSawmillConnectivityState(unsigned currentGF);
     bool cancelCompetingSitesForSawmillEmergency(const EconomyState& eco);
     void planNextBuilding(const EconomyState& eco);
+
+    unsigned getStandardWoodcutterTarget(const EconomyState& eco) const;
+    unsigned getMaxWoodcuttersWithClearing(const EconomyState& eco) const;
+    bool isTreeCoveredByWoodcutter(MapPoint treePos, unsigned workRadius) const;
+    bool needsClearingWoodcutter(const EconomyState& eco, bool urgentOnly) const;
 
     bool isGoldDiscovered() const;
     bool hasClaimableGoldForInfra() const;
@@ -275,6 +288,7 @@ private:
     bool needsBorderFortress(const EconomyState& eco) const;
     bool needsBorderWatchtower(const EconomyState& eco) const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
+    ExpansionGainEstimate estimateNewClaimedTerritory(MapPoint pos, BuildingType type) const;
     bool isForwardEarlyWarningFortress(const nobMilitary* mil) const;
     bool canSafelyDemolishMilitary(const nobMilitary* mil) const;
 
@@ -319,8 +333,8 @@ private:
     std::optional<MapPoint> findCloserRoadSplitPoint(MapPoint startFlagPos, unsigned maxDistExclusive) const;
 
     double scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco,
-                             MilitaryRole role = MilitaryRole::Any) const;
-    double evaluateWoodcutterSite(MapPoint pos) const;
+                             MilitaryRole role = MilitaryRole::Any, bool clearingWoodcutter = false) const;
+    double evaluateWoodcutterSite(MapPoint pos, bool clearingMode = false) const;
     double evaluateForesterSite(MapPoint pos) const;
     double evaluateQuarrySite(MapPoint pos) const;
     double evaluateFisherySite(MapPoint pos) const;
@@ -376,6 +390,9 @@ private:
     void refreshMapCaches() const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
     const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
+    const std::vector<MapPoint>& getForestedMountainPoints() const;
+    const std::vector<MapPoint>& getBorderForestPoints() const;
+    const std::vector<MapPoint>& getFlatForestPoints() const;
     const std::vector<MapPoint>& getVisibleGoldSignPoints() const;
     const std::vector<MapPoint>& getUnclaimedOreSignPoints() const;
     const std::vector<MapPoint>& getEnemyBorderPoints() const;
@@ -402,6 +419,7 @@ private:
     std::unordered_map<unsigned, unsigned> deadEndFlagTicks_;
     std::unordered_set<unsigned> depletedMineSpots_;
     std::unordered_set<unsigned> pausedForesters_;
+    std::unordered_set<unsigned> clearingWoodcutterSpots_;
     std::unordered_set<unsigned> roadSplitAttempted_;
     std::unordered_set<unsigned> knownOwnedMilitary_;
     std::array<unsigned, 4> pendingMineReplacements_ = {0u, 0u, 0u, 0u};
@@ -417,6 +435,7 @@ private:
     unsigned pendingReplacementTrainingGF_ = 0u;
     bool secondTrainingFortUnlocked_ = false;
     unsigned goldInfraFirstNeededGF_ = 0u;
+    unsigned lastForestedMountainCount_ = 0u;
 
     bool armoriesPausedForCongestion_ = false;
     bool ironsmeltersPaused_ = false;
@@ -463,6 +482,9 @@ private:
 
     mutable std::vector<MapPoint> candidateCache_;
     mutable std::vector<MapPoint> unclaimedMountainCache_;
+    mutable std::vector<MapPoint> forestedMountainCache_;
+    mutable std::vector<MapPoint> borderForestCache_;
+    mutable std::vector<MapPoint> flatForestCache_;
     mutable std::vector<MapPoint> visibleGoldSignCache_;
     mutable std::vector<MapPoint> unclaimedOreSignCache_;
     mutable std::vector<MapPoint> enemyBorderCache_;

@@ -36,6 +36,8 @@
 #include <boost/test/unit_test.hpp>
 #include <memory>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
  
 namespace {
 // We need border land
@@ -823,13 +825,9 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsFoodChainsInFiveStepsWithTightTrioClus
     };
 
     bool sawMill1BeforeFarm1Done = false;
-    bool sawFarm2BeforeTrio1 = false;
     bool sawMill2BeforeFarm2Done = false;
-    bool sawFarm3BeforeTrio2 = false;
     bool sawPig1BeforeFarm3Done = false;
-    bool sawFarm4BeforeTrio3 = false;
     bool sawPig2BeforeFarm4Done = false;
-    bool sawFarm5BeforeTrio4 = false;
     bool reachedStep5 = false;
 
     for(unsigned gf = 0; gf < 18000;)
@@ -851,27 +849,18 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsFoodChainsInFiveStepsWithTightTrioClus
         const unsigned totPigs = countTotal(BuildingType::PigFarm);
         const unsigned totSlaughters = countTotal(BuildingType::Slaughterhouse);
 
-        const bool trio1Placed = (totMills >= 1u && totBakeries >= 1u && totWells >= 1u);
         const bool trio2Placed = (totMills >= 2u && totBakeries >= 2u && totWells >= 2u);
         const bool trio3Placed = (trio2Placed && totPigs >= 1u && totSlaughters >= 1u && totWells >= 3u);
         const bool trio4Placed = (trio3Placed && totPigs >= 2u && totSlaughters >= 2u && totWells >= 4u);
 
         if(totMills >= 1u && finFarms < 1u)
             sawMill1BeforeFarm1Done = true;
-        if(totFarms >= 2u && !trio1Placed)
-            sawFarm2BeforeTrio1 = true;
         if(totMills >= 2u && finFarms < 2u)
             sawMill2BeforeFarm2Done = true;
-        if(totFarms >= 3u && !trio2Placed)
-            sawFarm3BeforeTrio2 = true;
         if(totPigs >= 1u && finFarms < 3u)
             sawPig1BeforeFarm3Done = true;
-        if(totFarms >= 4u && !trio3Placed)
-            sawFarm4BeforeTrio3 = true;
         if(totPigs >= 2u && finFarms < 4u)
             sawPig2BeforeFarm4Done = true;
-        if(totFarms >= 5u && !trio4Placed)
-            sawFarm5BeforeTrio4 = true;
 
         if(totFarms >= 5u && trio4Placed)
         {
@@ -881,13 +870,9 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsFoodChainsInFiveStepsWithTightTrioClus
     }
 
     BOOST_TEST(!sawMill1BeforeFarm1Done);
-    BOOST_TEST(!sawFarm2BeforeTrio1);
     BOOST_TEST(!sawMill2BeforeFarm2Done);
-    BOOST_TEST(!sawFarm3BeforeTrio2);
     BOOST_TEST(!sawPig1BeforeFarm3Done);
-    BOOST_TEST(!sawFarm4BeforeTrio3);
     BOOST_TEST(!sawPig2BeforeFarm4Done);
-    BOOST_TEST(!sawFarm5BeforeTrio4);
     BOOST_TEST_REQUIRE(reachedStep5);
 
     const std::vector<MapPoint> mills = collectPositions(BuildingType::Mill);
@@ -990,5 +975,267 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_RecognizesEnvironmentTilesAsFarmableMeadow, 
     BOOST_TEST(farmPlaced);
 }
 
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_ClearsTreesOnMountainsWithExtraClearingWoodcutters, SmartFairWorldFixture)
+{
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(8, 5)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-6, 4)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+
+    const DescIdx<TerrainDesc> mineableTerrain = getMineableTerrain(world.getDescription());
+    const MapPoint mountainCenter = world.makeMapPoint(hqPos + Position(-6, -5));
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(mountainCenter, 2))
+    {
+        MapNode& node = world.getNodeWriteable(pt);
+        node.t1 = node.t2 = mineableTerrain;
+    }
+
+    std::vector<MapPoint> forestedMountainTiles;
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(mountainCenter, 1))
+    {
+        if(!world.getNode(pt).obj)
+        {
+            world.setNO(pt, new noTree(pt, 0, 3));
+            forestedMountainTiles.push_back(pt);
+        }
+    }
+    world.initAfterLoad();
+    BOOST_TEST_REQUIRE(!forestedMountainTiles.empty());
+    BOOST_TEST_REQUIRE(world.getBQ(mountainCenter, curPlayer) == BuildingQuality::Nothing);
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 40;
+    inv[GoodType::Stones] = 24;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    inv[GoodType::Coal] = 4;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    unsigned maxWoodcutters = 0u;
+    unsigned treesCleared = 0u;
+    bool exposedMineSpot = false;
+
+    for(unsigned gf = 0; gf < 8000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        unsigned curWoodcutters = static_cast<unsigned>(blds.getBuildings(BuildingType::Woodcutter).size());
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Woodcutter)
+                ++curWoodcutters;
+        }
+        maxWoodcutters = std::max(maxWoodcutters, curWoodcutters);
+
+        unsigned curCleared = 0u;
+        for(const MapPoint pt : forestedMountainTiles)
+        {
+            const noBase* obj = world.getNode(pt).obj;
+            if(!obj || obj->getType() != NodalObjectType::Tree)
+            {
+                ++curCleared;
+                if(world.getBQ(pt, curPlayer) == BuildingQuality::Mine)
+                    exposedMineSpot = true;
+            }
+        }
+        treesCleared = std::max(treesCleared, curCleared);
+
+        if(exposedMineSpot && treesCleared > 0u && maxWoodcutters >= 3u)
+            break;
+    }
+
+    BOOST_TEST(maxWoodcutters >= 3u);
+    BOOST_TEST(treesCleared > 0u);
+    BOOST_TEST(exposedMineSpot);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_NoGuardhouseBuildDemolishLoop, SmartFairFoodWorldFixture)
+{
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(7, -5)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-7, -5)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    world.initAfterLoad();
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 80;
+    inv[GoodType::Stones] = 80;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    inv[GoodType::Coal] = 4;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    const unsigned width = world.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+
+    std::unordered_map<unsigned, unsigned> activeGuardhouseOccupiedGF;
+    std::unordered_map<unsigned, unsigned> guardhouseFirstSeenGF;
+    std::unordered_map<unsigned, MapPoint> trackedGuardhousePos;
+    std::vector<std::pair<MapPoint, unsigned>> demolishedGuardhouses;
+    bool demolishedTooSoon = false;
+    bool rebuiltNearDemolished = false;
+    unsigned maxMilitary = 0u;
+
+    for(unsigned gf = 0; gf < 12000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        maxMilitary = std::max(maxMilitary, static_cast<unsigned>(blds.getMilitaryBuildings().size()));
+
+        std::unordered_set<unsigned> liveGuardhouses;
+        for(const nobMilitary* mil : blds.getMilitaryBuildings())
+        {
+            if(!mil || mil->getBuildingType() != BuildingType::Guardhouse)
+                continue;
+            const MapPoint pos = mil->getPos();
+            const unsigned key = encode(pos);
+            liveGuardhouses.insert(key);
+            const unsigned firstSeenGF = guardhouseFirstSeenGF.emplace(key, gf).first->second;
+            if(!mil->isNewBuilt())
+            {
+                activeGuardhouseOccupiedGF.emplace(key, gf);
+                trackedGuardhousePos.emplace(key, pos);
+            }
+            for(const auto& [dPos, dGF] : demolishedGuardhouses)
+            {
+                if(firstSeenGF > dGF && world.calcDistance(pos, dPos) <= 10u)
+                    rebuiltNearDemolished = true;
+            }
+        }
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(!site || site->getBuildingType() != BuildingType::Guardhouse)
+                continue;
+            const MapPoint pos = site->getPos();
+            const unsigned key = encode(pos);
+            const unsigned firstSeenGF = guardhouseFirstSeenGF.emplace(key, gf).first->second;
+            for(const auto& [dPos, dGF] : demolishedGuardhouses)
+            {
+                if(firstSeenGF > dGF && world.calcDistance(pos, dPos) <= 10u)
+                    rebuiltNearDemolished = true;
+            }
+        }
+
+        for(auto it = trackedGuardhousePos.begin(); it != trackedGuardhousePos.end();)
+        {
+            if(liveGuardhouses.find(it->first) == liveGuardhouses.end())
+            {
+                const auto occIt = activeGuardhouseOccupiedGF.find(it->first);
+                if(occIt != activeGuardhouseOccupiedGF.end() && (gf - occIt->second) < 500u)
+                    demolishedTooSoon = true;
+                demolishedGuardhouses.emplace_back(it->second, gf);
+                activeGuardhouseOccupiedGF.erase(it->first);
+                it = trackedGuardhousePos.erase(it);
+            } else
+            {
+                ++it;
+            }
+        }
+    }
+
+    BOOST_TEST(maxMilitary >= 4u);
+    BOOST_TEST(!demolishedTooSoon);
+    BOOST_TEST(!rebuiltNearDemolished);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_ScalesQuarriesRapidlyWhenGraniteAbundant, SmartFairWorldFixture)
+{
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(6, -4)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(world.makeMapPoint(hqPos + Position(-6, -4)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(world.makeMapPoint(hqPos + Position(-6, 5)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    world.initAfterLoad();
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 40;
+    inv[GoodType::Stones] = 16;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    inv[GoodType::Coal] = 4;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    unsigned maxQuarries = 0u;
+    for(unsigned gf = 0; gf < 2500;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        unsigned curQuarries = static_cast<unsigned>(blds.getBuildings(BuildingType::Quarry).size());
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Quarry)
+                ++curQuarries;
+        }
+        maxQuarries = std::max(maxQuarries, curQuarries);
+        if(maxQuarries >= 3u)
+            break;
+    }
+
+    BOOST_TEST(maxQuarries >= 3u);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
- 

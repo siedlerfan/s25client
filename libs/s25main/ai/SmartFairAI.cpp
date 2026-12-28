@@ -13,8 +13,12 @@
 #include "buildings/nobMilitary.h"
 #include "buildings/nobUsual.h"
 #include "figures/nofActiveSoldier.h"
+#include "figures/nofFarmhand.h"
 #include "figures/nofPassiveSoldier.h"
 #include "gameData/BuildingConsts.h"
+#include "gameData/MilitaryConsts.h"
+#include "gameData/TerrainDesc.h"
+#include "gameData/WorldDescription.h"
 #include "gameTypes/BuildingQuality.h"
 #include "gameTypes/InventorySetting.h"
 #include "gameTypes/Resource.h"
@@ -22,6 +26,7 @@
 #include "nodeObjs/noFlag.h"
 #include "nodeObjs/noRoadNode.h"
 #include "nodeObjs/noSign.h"
+#include "nodeObjs/noTree.h"
 #include "world/GameWorldBase.h"
 #include <algorithm>
 #include <cmath>
@@ -74,7 +79,8 @@ constexpr unsigned STAGE2_ORDER_PICKAXES = 10u;
 constexpr unsigned STAGE2_ORDER_ROLLINGPINS = 2u;
 constexpr unsigned STAGE2_ORDER_CLEAVERS = 2u;
 
-constexpr unsigned MAX_QUARRIES = 7u;
+constexpr unsigned MAX_QUARRIES = 8u;
+constexpr unsigned MAX_EXTRA_CLEARING_WOODCUTTERS = 4u;
 constexpr unsigned MAX_FISHERIES = 6u;
 constexpr unsigned MAX_HUNTERS = 4u;
 constexpr unsigned MAX_FARMS = 8u;
@@ -109,6 +115,7 @@ constexpr unsigned CATAPULT_MIN_DIST_PEACE = 16u;
 constexpr unsigned EXPANSION_INTERVAL_EARLY_GF = 220u;
 constexpr unsigned EXPANSION_INTERVAL_LATE_GF = 400u;
 constexpr unsigned OFFENSIVE_EXPANSION_INTERVAL_GF = 200u;
+constexpr unsigned STANDARD_EXPANSION_COOLDOWN_GF = 120u;
 constexpr unsigned BLOCKED_SITE_COOLDOWN_GF = 2500u;
 constexpr unsigned TEMP_UNREACHABLE_COOLDOWN_GF = 350u;
 constexpr unsigned TEMP_UNREACHABLE_MINE_COOLDOWN_GF = 60u;
@@ -118,9 +125,9 @@ constexpr unsigned SAWMILL_DISCONNECT_GRACE_GF = 30u;
 constexpr unsigned SAWMILL_SITE_FRESH_GRACE_GF = 45u;
 constexpr unsigned SAWMILL_EMERGENCY_CANCEL_BOARDS_THRESHOLD = 5u;
 constexpr unsigned SAWMILL_EMERGENCY_METALWORKS_PAUSE_BOARDS = 8u;
-constexpr unsigned DEMOLISHED_MILITARY_COOLDOWN_GF = 3500u;
-constexpr unsigned DEMOLISHED_MILITARY_EXCLUSION_RADIUS = 9u;
-constexpr unsigned MILITARY_MIN_AGE_BEFORE_DEMOLISH_GF = 400u;
+constexpr unsigned DEMOLISHED_MILITARY_COOLDOWN_GF = 6000u;
+constexpr unsigned DEMOLISHED_MILITARY_EXCLUSION_RADIUS = 11u;
+constexpr unsigned MILITARY_MIN_AGE_BEFORE_DEMOLISH_GF = 500u;
 constexpr unsigned LOST_MINE_SPOT_EXPIRY_GF = 12000u;
 constexpr unsigned LOST_MINE_GEOLOGIST_COOLDOWN_GF = 180u;
 constexpr unsigned MOUNTAIN_PROBE_COOLDOWN_GF = 180u;
@@ -710,6 +717,67 @@ bool isVitalMeadowTile(const GameWorldBase& gwb, const AIInterface& aii, MapPoin
         return isVital;
     // Fallback, falls keine direkte Terrain-API verfuegbar ist
     return aii.calcResourceValue(pt, AIResource::Plantspace) >= 24;
+}
+
+unsigned getWoodcutterWorkRadius(const GameWorldBase& gwb)
+{
+    return std::max(4u, nofFarmhand::getWorkRadius(gwb.getGGS(), Job::Woodcutter));
+}
+
+unsigned getStonemasonWorkRadius(const GameWorldBase& gwb)
+{
+    return std::max(4u, nofFarmhand::getWorkRadius(gwb.getGGS(), Job::Stonemason));
+}
+
+unsigned getMilitaryRadiusForType(BuildingType bt)
+{
+    switch(bt)
+    {
+        case BuildingType::Barracks: return MILITARY_RADIUS[0];
+        case BuildingType::Guardhouse: return MILITARY_RADIUS[1];
+        case BuildingType::Watchtower: return MILITARY_RADIUS[2];
+        case BuildingType::Fortress: return MILITARY_RADIUS[3];
+        case BuildingType::Headquarters: return HQ_RADIUS;
+        case BuildingType::HarborBuilding: return HARBOR_RADIUS;
+        default: return 0u;
+    }
+}
+
+bool isMineableMountainTerrain(const GameWorldBase& gwb, MapPoint pt)
+{
+    if(!pt.isValid())
+        return false;
+    const WorldDescription& desc = gwb.getDescription();
+    for(const DescIdx<TerrainDesc> tIdx : gwb.getTerrainsAround(pt))
+    {
+        if(desc.get(tIdx).getBQ() != TerrainBQ::Mine)
+            return false;
+    }
+    const MapPoint se = gwb.getNeighbour(pt, Direction::SouthEast);
+    if(!se.isValid())
+        return false;
+    return gwb.getNode(se).altitude <= gwb.getNode(pt).altitude + 3u;
+}
+
+bool isMountainBlockingTree(const GameWorldBase& gwb, const AIInterface& aii, MapPoint pt)
+{
+    if(!pt.isValid() || aii.getSurfaceResource(pt) != AISurfaceResource::Wood)
+        return false;
+    return isMineableMountainTerrain(gwb, pt)
+           || isMineableMountainTerrain(gwb, gwb.getNeighbour(pt, Direction::NorthWest));
+}
+
+bool isFlatBuildableTerrain(const GameWorldBase& gwb, MapPoint pt)
+{
+    if(!pt.isValid())
+        return false;
+    const WorldDescription& desc = gwb.getDescription();
+    for(const DescIdx<TerrainDesc> tIdx : gwb.getTerrainsAround(pt))
+    {
+        if(desc.get(tIdx).getBQ() != TerrainBQ::Castle)
+            return false;
+    }
+    return true;
 }
 
 /// Liefert die Anzahl der aktuell auf einer Fahne wartenden Waren (0..8)
@@ -1549,8 +1617,8 @@ unsigned SmartFairAI::getTargetBreweries() const
 
 std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(const EconomyState& eco) const
 {
-    const auto canPlace = [&](BuildingType bt, MilitaryRole role = MilitaryRole::Any) {
-        return hasValidSiteForBuilding(bt, eco, role);
+    const auto canPlace = [&](BuildingType bt, MilitaryRole role = MilitaryRole::Any, bool clearingWc = false) {
+        return hasValidSiteForBuilding(bt, eco, role, clearingWc);
     };
 
     // Absolute Notfall-Prioritaet: Kein ans Haupt-Wegenetz (HQ/Lagerhaus) angebundenes fertiges Saegewerk vorhanden!
@@ -1626,6 +1694,14 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(eco.quarries < 1 && canPlace(BuildingType::Quarry))
         return BuildRequest{BuildingType::Quarry};
 
+    const unsigned desiredQuarries = getDesiredQuarries(eco);
+    const unsigned accessibleGranite = getAccessibleGraniteCount();
+    if(accessibleGranite >= 10u && eco.quarries < std::min(desiredQuarries, 2u) && eco.boards >= 4u
+       && canPlace(BuildingType::Quarry))
+    {
+        return BuildRequest{BuildingType::Quarry};
+    }
+
     // Zwingende Kopplung: Sobald eine Muenzpraegerei existiert/im Bau ist und noch keine Ausbildungsburg steht,
     // die Ausbildungsburg sofort ohne Rohstoff- oder Rodungsverzoegerung noch vor Expansion & Foerster setzen
     if(hasMint && !hasDedicatedTrainingFortressOrSite())
@@ -1648,7 +1724,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
     const unsigned targetGoldMines = getTargetGoldMines();
     const unsigned targetIronMines = getTargetIronMines();
-    const unsigned targetCoalMines = getTargetCoalMines();
     const unsigned maxGraniteMines = getMaxGraniteMines();
     const unsigned excessIronForFallback =
       (!allGeneralsWeaponFocus_ && eco.ironMines > targetIronMines) ? (eco.ironMines - targetIronMines) : 0u;
@@ -1677,6 +1752,17 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(!savingForTrainingFort && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
     }
+
+    // Bei reichen Steinvorkommen direkt nach Grundwirtschaft & Erstexpansion zuegig auf 2..4 Steinmetze skalieren
+    const unsigned earlyStageQuarryTarget =
+      std::min(desiredQuarries,
+               (accessibleGranite >= 28u) ? 4u : ((accessibleGranite >= 16u) ? 3u : ((accessibleGranite >= 8u) ? 2u : 1u)));
+    if(eco.quarries < earlyStageQuarryTarget && eco.boards >= 4u && canPlace(BuildingType::Quarry))
+        return BuildRequest{BuildingType::Quarry};
+
+    // Dringende Rodungs-Holzfaeller (bewaldete Berge / blockierte Baustellen / blockierte Expansion) sofort setzen
+    if(needsClearingWoodcutter(eco, true) && canPlace(BuildingType::Woodcutter, MilitaryRole::Any, true))
+        return BuildRequest{BuildingType::Woodcutter, MilitaryRole::Any, true};
 
     // Stufe 2: Hoechste Gold-Prioritaet & gezielte Sicherung aller gesichteten Goldvorraete (3B)
     const bool goldDiscovered = isGoldDiscovered();
@@ -1750,9 +1836,19 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
                 return BuildRequest{BuildingType::Fortress, chosenRole};
             }
             // Solange noch KEINE echte Ausbildungsburg steht (unabhaengig von einer gepinnten Not-Baracke/Wachstube!),
-            // Steine & Bretter verbindlich ansparen; nur steinfreie Minen bei Bretter-Ueberschuss durchlassen
+            // Steine & Bretter verbindlich ansparen; steinfreie Minen/Steinbrueche/Rodungs-Holzfaeller durchlassen
             if(!hasRealTrainingFortress() && canProduceBoardsForTraining && canProduceStonesForTraining)
             {
+                if(eco.stones < 6u && eco.boards >= 4u)
+                {
+                    if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+                        return BuildRequest{BuildingType::Quarry};
+                    if(needsClearingWoodcutter(eco, true)
+                       && canPlace(BuildingType::Woodcutter, MilitaryRole::Any, true))
+                    {
+                        return BuildRequest{BuildingType::Woodcutter, MilitaryRole::Any, true};
+                    }
+                }
                 if(eco.stones < 6u && eco.boards >= 8u)
                 {
                     if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
@@ -1768,6 +1864,13 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         } else if(clearingBackland && !hasRealTrainingFortress() && eco.stones < 7u && canProduceBoardsForTraining
                   && canProduceStonesForTraining)
         {
+            if(eco.boards >= 4u)
+            {
+                if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+                    return BuildRequest{BuildingType::Quarry};
+                if(needsClearingWoodcutter(eco, true) && canPlace(BuildingType::Woodcutter, MilitaryRole::Any, true))
+                    return BuildRequest{BuildingType::Woodcutter, MilitaryRole::Any, true};
+            }
             // Waehrend der kurzen Rodungs-Wartezeit keine Steine fuer andere Gebaeude verbrauchen
             return std::nullopt;
         } else if(claimableGold && !clearingBackland && !hasAnyCastleSpot() && !hasTrainingWatchtowerOrSite()
@@ -1798,6 +1901,13 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
         if(countFrontFortresses(true) == 0u && canProduceBoards && canProduceStones)
         {
+            if(eco.stones < 7u && eco.boards >= 4u)
+            {
+                if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+                    return BuildRequest{BuildingType::Quarry};
+                if(needsClearingWoodcutter(eco, true) && canPlace(BuildingType::Woodcutter, MilitaryRole::Any, true))
+                    return BuildRequest{BuildingType::Woodcutter, MilitaryRole::Any, true};
+            }
             // Minen kosten 0 Steine: solange wir auf Steine fuer die Frontburg warten und genug Bretter
             // uebrig sind, dringenden Minen-Ersatz (z.B. nach Gebietsverlust) nicht ausbremsen
             if(eco.stones < 7u && eco.boards >= 8u)
@@ -1837,8 +1947,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{*foodTrioStep};
     }
 
-    // Regelmaessiger Katapult-Bau-Takt (2C: bei wartender erster Schutzburg keine Steine vorab verbrauchen)
-    if((!awaitingFirstBorderFortress || eco.stones >= 16u) && isCatapultDue(eco) && canPlace(BuildingType::Catapult))
+    // Regelmaessiger Katapult-Bau-Takt (2C: bei wartender erster Schutzburg keine Steine vorab verbrauchen;
+    // im Frieden erst nach den ersten 4 Bauernhoefen bauen)
+    if((!awaitingFirstBorderFortress || eco.stones >= 16u) && (hasActiveReachableFront() || eco.farms >= 4u)
+       && isCatapultDue(eco) && canPlace(BuildingType::Catapult))
         return BuildRequest{BuildingType::Catapult};
 
     // Falls eine bestehende Ausbildungsburg echt bedroht/Fallback ist, im sicheren Hinterland Ersatz nachbauen
@@ -1864,7 +1976,16 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(eco.boards >= 4u && eco.stones >= 7u)
             return BuildRequest{BuildingType::Fortress, MilitaryRole::BorderStronghold};
         if(countFrontFortresses(true) == 0u && eco.boards >= 3u && eco.stones >= 4u && canProduceBoards && canProduceStones)
+        {
+            if(eco.boards >= 4u)
+            {
+                if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+                    return BuildRequest{BuildingType::Quarry};
+                if(needsClearingWoodcutter(eco, true) && canPlace(BuildingType::Woodcutter, MilitaryRole::Any, true))
+                    return BuildRequest{BuildingType::Woodcutter, MilitaryRole::Any, true};
+            }
             return std::nullopt;
+        }
     }
     if(wantsBorderFortress && !canBuildBorderFortress && eco.boards >= 4u && eco.stones >= 6u
        && needsBorderWatchtower(eco) && hasValidBorderStrongholdSite(BuildingType::Watchtower, eco))
@@ -1886,7 +2007,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
     // Frueher Expansions-Puls vor der Wirtschaft, solange Reich noch klein ist oder kein Berg erschlossen wurde
     const bool wantsPeriodicExpansion = needsPeriodicExpansion(eco);
-    if(wantsPeriodicExpansion && (eco.militaryBuildings < 5u || !hasAnyOwnedMineSpot()))
+    if(wantsPeriodicExpansion
+       && (eco.militaryBuildings < 4u || (eco.farms >= 2u && (eco.militaryBuildings < 5u || !hasAnyOwnedMineSpot()))))
     {
         if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
             return trainBorder;
@@ -1896,13 +2018,15 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Stufe 3: Schnelle Protein-Nahrung & erster Bauernhof frueh starten (4A), damit Felder zeitig wachsen
-    if(eco.fisheries < 2 && canPlace(BuildingType::Fishery))
+    // Stufe 3: Schneller Start der ersten Fischerei & Bauernhoefe #1/#2 (4A), damit Felder zeitig wachsen
+    if(eco.fisheries < 1u && canPlace(BuildingType::Fishery))
         return BuildRequest{BuildingType::Fishery};
-    if(eco.hunters < 1 && canPlace(BuildingType::Hunter))
-        return BuildRequest{BuildingType::Hunter};
-    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 1u))
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 2u))
         return step;
+    if(eco.fisheries < 2u && canPlace(BuildingType::Fishery))
+        return BuildRequest{BuildingType::Fishery};
+    if(eco.hunters < 1u && canPlace(BuildingType::Hunter))
+        return BuildRequest{BuildingType::Hunter};
 
     // Allgemeine Berg-Expansion: zum Berg vorbauen, solange noch Minenplaetze / entdeckte Erzadern erschlossen werden muessen
     if(needsMountainExpansion(eco))
@@ -1915,20 +2039,18 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
     }
 
-    // Holz- und Steinproduktion kompakt skalieren (fruehe Steinbrueche auf 2-3 begrenzen, um Hoefe/Minen nicht zu verzoegern)
+    // Holz- und Steinproduktion zuegig skalieren (inkl. Rodungs-Holzfaeller fuer Grenz-/Bauplatz-Wald)
     if(eco.woodcutters < 4 && canPlace(BuildingType::Woodcutter))
         return BuildRequest{BuildingType::Woodcutter};
     if(eco.sawmills < 2 && eco.woodcutters >= 3 && canPlace(BuildingType::Sawmill))
         return BuildRequest{BuildingType::Sawmill};
     if(eco.foresters < 2 && !goldInfraPending && canPlace(BuildingType::Forester))
         return BuildRequest{BuildingType::Forester};
+    if(needsClearingWoodcutter(eco, false) && canPlace(BuildingType::Woodcutter, MilitaryRole::Any, true))
+        return BuildRequest{BuildingType::Woodcutter, MilitaryRole::Any, true};
 
-    const unsigned desiredQuarries = getDesiredQuarries(eco);
-    const unsigned accessibleGranite = getAccessibleGraniteCount();
-    const unsigned earlyQuarryCap = (accessibleGranite >= 24u) ? 3u : 2u;
-    const unsigned earlyQuarryTarget =
-      (eco.stones < 12u) ? std::min(desiredQuarries, 4u) : std::min(desiredQuarries, earlyQuarryCap);
-    if(eco.quarries < earlyQuarryTarget && canPlace(BuildingType::Quarry))
+    const unsigned midQuarryTarget = std::min(desiredQuarries, (accessibleGranite >= 38u) ? 6u : 5u);
+    if(eco.quarries < midQuarryTarget && canPlace(BuildingType::Quarry))
         return BuildRequest{BuildingType::Quarry};
 
     // Rechtzeitiges, regelmaessig verteiltes Zwischenlager bei Expansion (2C: keine Steine vor erster Schutzburg binden)
@@ -1947,8 +2069,15 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     const unsigned desiredIronChain = std::min(targetIronMines, std::max(eco.ironMines, ironDiscovered ? 1u : 0u));
     const unsigned targetBreweries = getTargetBreweries();
 
-    // Stufe 4a: Schneller Nahrungs-Grundstock (Schritte 1 & 2: Hof #1 + Brot-Trio #1, Hof #2 + Brot-Trio #2)
-    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 2u))
+    // Stufe 4a: Erste Kohle- & Eisenmine frueh ansetzen, dann sofort Bauernhoefe #3/#4 + Trios hochziehen
+    if(hasFoodForMines && eco.getOreMines() < allowedOreMines && eco.getTotalMines() < maxTotalMines)
+    {
+        if(eco.coalMines < 1u && canPlace(BuildingType::CoalMine))
+            return BuildRequest{BuildingType::CoalMine};
+        if(eco.ironMines < 1u && canPlace(BuildingType::IronMine))
+            return BuildRequest{BuildingType::IronMine};
+    }
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 4u))
         return step;
 
     // Stufe 4b: Erzminen hochziehen (im Waffenfokus direkt auf Zielstand) + Eisenverarbeitung
@@ -2013,6 +2142,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Metalworks};
     }
 
+    // Stufe 4c: Bauernhoefe #5/#6 proaktiv vor dem weiteren Minen- & Midgame-Expansions-Ausbau hochziehen
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 6u))
+        return step;
+
     // 3A: Midgame-Expansions-Puls parallel zum Wirtschaftsaufbau (verhindert Stillstand bis Stufe 6)
     if(wantsPeriodicExpansion && eco.boards >= 6u && eco.stones >= 4u)
     {
@@ -2023,10 +2156,6 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
     }
-
-    // Stufe 4c: Zuegiger Ausbau bis Bauernhof #4 + Brotketten #1/#2 + Fleischketten #1/#2 (Schritte 1..4)
-    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 4u))
-        return step;
 
     // Brauereien (1 normal, 2 im Waffenfokus, 3..4 in Stufe 2) + zugehoerige Brunnen nachziehen
     const unsigned finishedIronMines = static_cast<unsigned>(aii.getBuildings(BuildingType::IronMine).size());
@@ -2050,14 +2179,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Well};
     }
 
-    // Schritt 5 vorziehen, sobald alle 4 Trios platziert sind und Getreide knapp wird (< 6)
-    if(eco.grain < 6u)
-    {
-        if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 6u))
-            return step;
-    }
+    // Stufe 5a: Volle Steinbruch-Skalierung + mittlerer Bergbau bis zum aktuellen Erzminen-Limit (4B)
+    if(eco.quarries < desiredQuarries && canPlace(BuildingType::Quarry))
+        return BuildRequest{BuildingType::Quarry};
 
-    // Stufe 5a: Mittlerer Bergbau zuegig bis zum aktuellen Erzminen-Limit skalieren (4B)
     const bool needSecondIronNow =
       (eco.ironMines < 2u && hasFoodForMines && eco.getOreMines() < maxOreMines
        && eco.getTotalMines() < maxTotalMines && canPlace(BuildingType::IronMine));
@@ -2076,8 +2201,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::Mint};
     }
 
-    // Stufe 5b: Proaktive Nahrungs-Skalierung auf 6 Bauernhoefe + volle 2 Brot- & 2 Fleischketten (Schritt 5)
-    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 6u))
+    // Stufe 5b: Proaktive Nahrungs-Skalierung bis zum vollen Bauernhof-Ziel (8 Basis / 13 in Stufe 2)
+    if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, getMaxFarms()))
         return step;
 
     // Fischer & Jaeger dynamisch nach Kuesten-/Wildangebot, Reichsgroesse & Nahrungsbedarf skalieren
@@ -2189,13 +2314,20 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Standard-Expansion: gleichmaessig in alle offenen Richtungen (mit Berg-Bonus)
-    if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
-        return trainBorder;
-    if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
-        return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
-    if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
-        return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
+    // Standard-Expansion: gleichmaessig in alle offenen Richtungen, aber strikt begrenzt durch Slots/Truppen/Cooldown
+    const bool standardExpOffCooldown =
+      (lastMilitaryBuildGF_ == 0u
+       || (currentGF_ >= lastMilitaryBuildGF_ && (currentGF_ - lastMilitaryBuildGF_) >= STANDARD_EXPANSION_COOLDOWN_GF));
+    if(eco.activeMilitaryExpansionSites < getMaxParallelExpansionSites(eco)
+       && (eco.hqNonGenerals + eco.hqGenerals) >= 1u && standardExpOffCooldown)
+    {
+        if(const std::optional<BuildRequest> trainBorder = tryBorderTrainingFortress())
+            return trainBorder;
+        if(allowPeaceGuardhouse && canPlace(BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion))
+            return BuildRequest{BuildingType::Guardhouse, MilitaryRole::AllDirectionExpansion};
+        if(canPlace(BuildingType::Barracks, MilitaryRole::AllDirectionExpansion))
+            return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
+    }
 
     return std::nullopt;
 }
@@ -2612,9 +2744,10 @@ std::optional<BuildingType> SmartFairAI::selectIncompleteFoodChainStep(const Eco
         // Zusaetzliche Brotketten (#3, #4)
         for(unsigned idx = TARGET_BREAD_CHAINS + 1u; idx <= targetBread; ++idx)
         {
-            const unsigned requiredFarms = 3u + idx; // 6 fuer Brot #3, 7 fuer Brot #4
+            const unsigned requiredFarms = 2u + idx; // 5 fuer Brot #3, 6 fuer Brot #4
             const bool prevReady = (idx == TARGET_BREAD_CHAINS + 1u)
-                                     ? (eco.pigFarms >= TARGET_MEAT_CHAINS && eco.slaughterhouses >= TARGET_MEAT_CHAINS)
+                                     ? ((eco.pigFarms >= TARGET_MEAT_CHAINS && eco.slaughterhouses >= TARGET_MEAT_CHAINS)
+                                        || !canPlace(BuildingType::PigFarm))
                                      : (eco.mills >= idx - 1u && eco.bakeries >= idx - 1u);
             if((eco.finishedFarms >= requiredFarms && prevReady) || eco.mills >= idx || eco.bakeries >= idx)
             {
@@ -2641,7 +2774,7 @@ std::optional<BuildingType> SmartFairAI::selectIncompleteFoodChainStep(const Eco
         // Zusaetzliche Fleischketten (#3, #4)
         for(unsigned idx = TARGET_MEAT_CHAINS + 1u; idx <= targetMeat; ++idx)
         {
-            const unsigned requiredFarms = 5u + idx; // 8 fuer Fleisch #3, 9 fuer Fleisch #4
+            const unsigned requiredFarms = 4u + idx; // 7 fuer Fleisch #3, 8 fuer Fleisch #4
             const bool prevReady = (idx == TARGET_MEAT_CHAINS + 1u)
                                      ? (eco.mills >= targetBread && eco.bakeries >= targetBread)
                                      : (eco.pigFarms >= idx - 1u && eco.slaughterhouses >= idx - 1u);
@@ -2676,33 +2809,21 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectFoodChainStep(const 
 {
     const unsigned cappedFarms = std::min(maxFarms, getMaxFarms());
 
-    // Immer zuerst ein freigeschaltetes oder angefangenes Trio (Brot 1..4, Fleisch 1..4) komplettieren
+    // Immer zuerst ein freigeschaltetes oder angefangenes Trio (Brot 1..4, Fleisch 1..4) eng geclustert komplettieren
     if(const std::optional<BuildingType> trioStep = selectIncompleteFoodChainStep(eco))
         return BuildRequest{*trioStep};
 
-    const bool trio1Placed = (eco.mills >= 1u && eco.bakeries >= 1u && eco.wells >= 1u);
-    const bool trio2Placed = (eco.mills >= 2u && eco.bakeries >= 2u && eco.wells >= 2u);
-    const bool trio3Placed = (trio2Placed && eco.pigFarms >= 1u && eco.slaughterhouses >= 1u && eco.wells >= 3u);
-    const bool trio4Placed = (trio3Placed && eco.pigFarms >= 2u && eco.slaughterhouses >= 2u && eco.wells >= 4u);
+    const Inventory& inv = aii.getInventory();
+    const bool canForgeScythes = (eco.metalworks >= 1u || eco.ironSmelters >= 1u);
+    const unsigned maxStaffableFarms =
+      canForgeScythes ? getMaxFarms() : std::max(2u, inv.people[Job::Farmer] + inv.goods[GoodType::Scythe] + 1u);
 
-    // Strikte 5-Schritte-Reihenfolge: erst warten, bis der vorherige Bauernhof fertig ist und sein Trio steht
-    if(eco.farms == 1u && !trio1Placed && eco.finishedFarms < 1u)
-        return std::nullopt;
-    if(eco.farms == 2u && !trio2Placed && eco.finishedFarms < 2u)
-        return std::nullopt;
-    if(eco.farms == 3u && !trio3Placed && eco.finishedFarms < 3u)
-        return std::nullopt;
-    if(eco.farms >= 4u && !trio4Placed && eco.finishedFarms < 4u)
+    const unsigned maxParallelFarmSites = isStage2EconomyUnlocked() ? 3u : 2u;
+    const unsigned activeFarmSites = (eco.farms > eco.finishedFarms) ? (eco.farms - eco.finishedFarms) : 0u;
+    if(activeFarmSites >= maxParallelFarmSites)
         return std::nullopt;
 
-    if(eco.farms == 3u && eco.pigFarms < 1u)
-        return std::nullopt;
-
-    // Schritt 5 (Hoefe 5..13): hoechstens 2 Hof-Baustellen gleichzeitig, damit Bauarbeiter nicht zersplittern
-    if(eco.farms >= 4u && (eco.farms - eco.finishedFarms) >= 2u)
-        return std::nullopt;
-
-    if(eco.farms < cappedFarms && hasValidSiteForBuilding(BuildingType::Farm, eco))
+    if(eco.farms < std::min(cappedFarms, maxStaffableFarms) && hasValidSiteForBuilding(BuildingType::Farm, eco))
         return BuildRequest{BuildingType::Farm};
 
     return std::nullopt;
@@ -2818,7 +2939,8 @@ std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& e
     return std::nullopt;
 }
 
-bool SmartFairAI::hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco, MilitaryRole role) const
+bool SmartFairAI::hasValidSiteForBuilding(BuildingType bType, const EconomyState& eco, MilitaryRole role,
+                                          bool clearingWoodcutter) const
 {
     if(!aii.canBuildBuildingtype(bType))
         return false;
@@ -2829,7 +2951,7 @@ bool SmartFairAI::hasValidSiteForBuilding(BuildingType bType, const EconomyState
         if(!canFitBuildingOnBQ(bType, bq))
             continue;
 
-        if(scoreBuildingSite(pt, bType, eco, role) > 0.0)
+        if(scoreBuildingSite(pt, bType, eco, role, clearingWoodcutter) > 0.0)
             return true;
     }
     return false;
@@ -2865,6 +2987,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(eco.boards >= 4u && selectUrgentMineReplacement(eco).has_value())
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
+    // Fuer dringende Rodungs-Holzfaeller (z.B. bewaldete Berge / blockierte Expansion) einen Zusatz-Slot freigeben
+    if(eco.boards >= 3u && needsClearingWoodcutter(eco, true))
+        maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
+
     // Fuer die erste Goldmine immer einen Zusatz-Slot freigeben (Engine priorisiert sie auf Platz 1)
     const bool wantsFirstGoldMine =
       (eco.goldMines < 1u && getTargetGoldMines() >= 1u && hasValidSiteForBuilding(BuildingType::GoldMine, eco));
@@ -2893,6 +3019,13 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(completingFoodChain && eco.boards >= 2u && eco.stones >= minStonesForFoodStep)
         maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
 
+    // Reservierter Zusatz-Slot fuer fruehe bzw. Stufe-2-Bauernhoefe, damit die Nahrungsbasis nie stockt
+    if((eco.farms < 6u || isStage2EconomyUnlocked()) && eco.farms < getMaxFarms() && eco.boards >= 3u
+       && eco.stones >= 3u && hasValidSiteForBuilding(BuildingType::Farm, eco))
+    {
+        maxParallelSites = std::min(7u, std::max(maxParallelSites + 1u, 4u));
+    }
+
     // Im Saegewerk-Notfall, fuer die erste Goldmine, beim gekoppelten Muenzpraegerei+Ausbildungsburg-Zug, bei
     // fehlender Ausbildungsburg trotz Muenzpraegerei/Gold oder fuer die zweite Ausbildungsburg (> 9 Minen)
     // darf eine volle Baustellenliste die Auswahl niemals blockieren
@@ -2908,6 +3041,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
     BuildingType targetType = targetOpt->type;
     MilitaryRole targetRole = targetOpt->role;
+    const bool targetClearingWoodcutter = targetOpt->clearingWoodcutter;
     if(!aii.canBuildBuildingtype(targetType))
         return;
 
@@ -2961,9 +3095,12 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
       || (targetType == BuildingType::Watchtower
           && (targetRole == MilitaryRole::BorderStronghold || targetRole == MilitaryRole::TrainingFallback))
       || (isFoodTrioTarget && completingFoodChain && !(hasGoldMineSite && eco.boards < 6u))
-      || (targetType == BuildingType::Woodcutter && eco.woodcutters < 2u)
+      || (targetType == BuildingType::Farm
+          && (eco.farms < 6u || isStage2EconomyUnlocked() || eco.grain < 8u || eco.foodTotal < 12u)
+          && !(hasGoldMineSite && eco.boards < 6u))
+      || (targetType == BuildingType::Woodcutter && (eco.woodcutters < 2u || targetClearingWoodcutter))
       || (targetType == BuildingType::Sawmill && (eco.sawmills < 1u || eco.needsEmergencySawmillSite))
-      || (targetType == BuildingType::Quarry && eco.quarries < 1u);
+      || (targetType == BuildingType::Quarry && eco.quarries < 3u);
 
     if(hasCriticalMineOrMintSite && !isHighPriorityBuild)
     {
@@ -3010,7 +3147,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
 
     auto findBestReachableSpot = [&](BuildingType bType, MilitaryRole role, bool markUnreachable,
                                      MapPoint excludeCenter = MapPoint::invalid(), unsigned excludeRadius = 0u,
-                                     MapPoint preferNearCenter = MapPoint::invalid()) -> MapPoint {
+                                     MapPoint preferNearCenter = MapPoint::invalid(),
+                                     bool clearingWoodcutter = false) -> MapPoint {
         std::vector<std::pair<double, MapPoint>> scored;
         for(const MapPoint pt : candidates)
         {
@@ -3021,7 +3159,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
             if(!canFitBuildingOnBQ(bType, bq))
                 continue;
 
-            double score = scoreBuildingSite(pt, bType, eco, role);
+            double score = scoreBuildingSite(pt, bType, eco, role, clearingWoodcutter);
             if(score > 0.0)
             {
                 if(preferNearCenter.isValid())
@@ -3041,14 +3179,15 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
           (bType == BuildingType::Sawmill && (eco.needsEmergencySawmillSite || eco.connectedFinishedSawmills == 0u));
         const bool isTrainingBld = isTrainingRole(bType, role);
         const bool isFirstGoldMine = (bType == BuildingType::GoldMine && eco.goldMines == 0u);
-        const size_t maxCandidatesToCheck = (isEmergencySawmill || isTrainingBld || isFirstGoldMine) ? 64u : 18u;
+        const size_t maxCandidatesToCheck =
+          (isEmergencySawmill || isTrainingBld || isFirstGoldMine || clearingWoodcutter) ? 64u : 18u;
         const size_t checkLimit = std::min<size_t>(scored.size(), maxCandidatesToCheck);
         std::partial_sort(scored.begin(), scored.begin() + static_cast<std::ptrdiff_t>(checkLimit), scored.end(),
                           [](const auto& a, const auto& b) { return a.first > b.first; });
 
         const unsigned maxRoadLen = (isMineBuildingType(bType) || isEmergencySawmill || isTrainingBld)
                                       ? 36u
-                                      : ((bType == BuildingType::Farm) ? 30u : 24u);
+                                      : ((bType == BuildingType::Farm || clearingWoodcutter) ? 30u : 24u);
 
         for(size_t i = 0u; i < checkLimit; ++i)
         {
@@ -3068,9 +3207,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
                 return pt;
         }
 
-        // Fuer Burgen, Notfall-Ausbildungstuerme, Minen und Notfall-Saegewerke bei engem Strassennetz
-        // auch T-Kreuzungs-Splits pruefen, damit eingerahmte Bauplaetze nicht faelschlich verworfen werden
-        if(bType == BuildingType::Fortress || isTrainingBld || isMineBuildingType(bType) || isEmergencySawmill)
+        // Fuer Burgen, Notfall-Ausbildungstuerme, Minen, Notfall-Saegewerke und Rodungs-Holzfaeller
+        // bei engem Strassennetz auch T-Kreuzungs-Splits pruefen
+        if(bType == BuildingType::Fortress || isTrainingBld || isMineBuildingType(bType) || isEmergencySawmill
+           || clearingWoodcutter)
         {
             for(size_t i = 0u; i < checkLimit; ++i)
             {
@@ -3094,13 +3234,16 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         return MapPoint::invalid();
     };
 
-    auto placeBuildingSite = [&](MapPoint spot, BuildingType bType, MilitaryRole role) {
+    auto placeBuildingSite = [&](MapPoint spot, BuildingType bType, MilitaryRole role,
+                                 bool clearingWoodcutter = false) {
         if(!spot.isValid())
             return;
 
         aii.SetBuildingSite(spot, bType);
         lastPlannedSitePos_ = spot;
         lastPlannedSiteGF_ = currentGF_;
+        if(bType == BuildingType::Woodcutter && clearingWoodcutter)
+            clearingWoodcutterSpots_.insert(encode(spot));
         if(isMineBuildingType(bType))
         {
             const size_t mineIdx = mineTypeToIndex(bType);
@@ -3234,7 +3377,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         return;
     }
 
-    MapPoint bestSpot = findBestReachableSpot(targetType, targetRole, true);
+    MapPoint bestSpot = findBestReachableSpot(targetType, targetRole, true, MapPoint::invalid(), 0u,
+                                              MapPoint::invalid(), targetClearingWoodcutter);
 
     if(!bestSpot.isValid() && targetType == BuildingType::Fortress && !hasDedicatedTrainingFortressOrSite())
     {
@@ -3261,16 +3405,18 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         }
     }
 
-    if(!bestSpot.isValid() && !eco.sawmillEmergency && targetType != BuildingType::Sawmill
+    if(!bestSpot.isValid() && !eco.sawmillEmergency && !targetClearingWoodcutter && targetType != BuildingType::Sawmill
        && targetType != BuildingType::Barracks && targetType != BuildingType::Guardhouse
        && targetType != BuildingType::Watchtower && targetType != BuildingType::Fortress
        && targetType != BuildingType::Mint && targetType != BuildingType::Catapult
        && targetType != BuildingType::Storehouse)
     {
         // Wenn der urspruengliche Bauplatz nur voruebergehend nicht erreichbar war, naechsten Tick neu priorisieren
-        // statt sofort blind eine Baracke zu bauen; nur bei Bedarf auf Expansion ausweichen
+        // statt sofort blind eine Baracke zu bauen; nur bei Bedarf & freiem Expansionsslot ausweichen
         if(!isMineBuildingType(targetType) && targetType != BuildingType::Farm && targetType != BuildingType::Mill
-           && targetType != BuildingType::Bakery && targetType != BuildingType::Well)
+           && targetType != BuildingType::Bakery && targetType != BuildingType::Well
+           && eco.activeMilitaryExpansionSites < getMaxParallelExpansionSites(eco)
+           && (eco.hqNonGenerals + eco.hqGenerals) >= 1u)
         {
             targetType = BuildingType::Barracks;
             targetRole = MilitaryRole::AllDirectionExpansion;
@@ -3280,7 +3426,139 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     }
 
     if(bestSpot.isValid())
-        placeBuildingSite(bestSpot, targetType, targetRole);
+        placeBuildingSite(bestSpot, targetType, targetRole, targetClearingWoodcutter);
+}
+
+unsigned SmartFairAI::getStandardWoodcutterTarget(const EconomyState& eco) const
+{
+    if(eco.storehouses >= 3u && eco.militaryBuildings >= 10u && eco.boards < 18u)
+        return (eco.boards < 10u) ? 6u : 5u;
+    if(eco.militaryBuildings >= 4u || eco.farms >= 1u)
+        return 4u;
+    return 2u;
+}
+
+unsigned SmartFairAI::getMaxWoodcuttersWithClearing(const EconomyState& eco) const
+{
+    const unsigned standardTarget = getStandardWoodcutterTarget(eco);
+    const Inventory& inv = aii.getInventory();
+    const bool canForgeAxes = (eco.metalworks >= 1u || eco.ironSmelters >= 1u);
+    const unsigned maxStaffable =
+      inv.people[Job::Woodcutter] + inv.goods[GoodType::Axe] + (canForgeAxes ? MAX_EXTRA_CLEARING_WOODCUTTERS : 0u);
+    return std::min(standardTarget + MAX_EXTRA_CLEARING_WOODCUTTERS, std::max(standardTarget, maxStaffable));
+}
+
+bool SmartFairAI::isTreeCoveredByWoodcutter(MapPoint treePos, unsigned workRadius) const
+{
+    if(!treePos.isValid())
+        return false;
+    for(const nobUsual* wc : aii.getBuildings(BuildingType::Woodcutter))
+    {
+        if(wc && !wc->isProductionDisabled() && gwb.calcDistance(treePos, wc->getPos()) <= workRadius)
+            return true;
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && site->getBuildingType() == BuildingType::Woodcutter
+           && gwb.calcDistance(treePos, site->getPos()) <= workRadius)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SmartFairAI::needsClearingWoodcutter(const EconomyState& eco, bool urgentOnly) const
+{
+    if(eco.woodcutters < 1u || eco.sawmills < 1u || eco.boards < 2u
+       || eco.woodcutters >= getMaxWoodcuttersWithClearing(eco))
+    {
+        return false;
+    }
+
+    const unsigned workRadius = getWoodcutterWorkRadius(gwb);
+
+    // A. Bewaldete Bergfelder im eigenen Gebiet (immer dringend)
+    for(const MapPoint pt : getForestedMountainPoints())
+    {
+        if(!isTreeCoveredByWoodcutter(pt, workRadius))
+            return true;
+    }
+
+    // B. Durch Baeume blockierte, unverbundene Baustellen (immer dringend)
+    if(!unconnectedSiteFirstSeenGF_.empty())
+    {
+        const unsigned width = gwb.getWidth();
+        for(const auto& [siteKey, firstGF] : unconnectedSiteFirstSeenGF_)
+        {
+            (void)firstGF;
+            const MapPoint sitePos(static_cast<MapCoord>(siteKey % width), static_cast<MapCoord>(siteKey / width));
+            if(!sitePos.isValid())
+                continue;
+            for(const MapPoint treePt : gwb.getPointsInRadius(sitePos, 4))
+            {
+                if(treePt.isValid() && aii.isOwnTerritory(treePt)
+                   && aii.getSurfaceResource(treePt) == AISurfaceResource::Wood
+                   && !isTreeCoveredByWoodcutter(treePt, workRadius))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // C. Grenz-/Durchgangs-Blockaden durch Wald ausserhalb von Foerster-Bereichen
+    unsigned uncoveredBorder = 0u;
+    for(const MapPoint pt : getBorderForestPoints())
+    {
+        if(distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
+           && !isTreeCoveredByWoodcutter(pt, workRadius))
+        {
+            ++uncoveredBorder;
+        }
+    }
+    if(urgentOnly)
+    {
+        if(uncoveredBorder >= 14u
+           || (uncoveredBorder >= 5u
+               && !hasValidSiteForBuilding(BuildingType::Guardhouse, eco, MilitaryRole::AllDirectionExpansion)
+               && !hasValidSiteForBuilding(BuildingType::Barracks, eco, MilitaryRole::AllDirectionExpansion)))
+        {
+            return true;
+        }
+    } else if(uncoveredBorder >= 5u)
+    {
+        return true;
+    }
+
+    // D. Flache Castle-/Bauernhof-Flaechen durch Wald blockiert
+    const unsigned char myId = aii.getPlayerId();
+    unsigned freeCastleSpots = 0u;
+    for(const MapPoint cand : getOwnedCandidatePoints())
+    {
+        if(canFitBuildingOnBQ(BuildingType::Fortress, aii.getBuildingQuality(cand))
+           && !gwb.isMilitaryBuildingNearNode(cand, myId))
+        {
+            if(++freeCastleSpots >= 6u)
+                break;
+        }
+    }
+    const bool needsFarmSpace = (eco.farms < getMaxFarms() && !hasValidSiteForBuilding(BuildingType::Farm, eco));
+    if(freeCastleSpots == 0u || needsFarmSpace || (!urgentOnly && freeCastleSpots < 6u))
+    {
+        unsigned uncoveredFlat = 0u;
+        for(const MapPoint pt : getFlatForestPoints())
+        {
+            if(distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
+               && !isTreeCoveredByWoodcutter(pt, workRadius))
+            {
+                if(++uncoveredFlat >= 4u)
+                    return true;
+            }
+        }
+    }
+
+    return false;
 }
 
 bool SmartFairAI::hasClaimableGoldForInfra() const
@@ -3706,22 +3984,24 @@ unsigned SmartFairAI::getAccessibleGraniteCount() const
 
 unsigned SmartFairAI::getDesiredQuarries(const EconomyState& eco) const
 {
-    // Dynamische Steinbruch-Skalierung (2..7) nach tatsaechlicher Groesse der Steinvorkommen & Reichsbedarf
+    // Dynamische Steinbruch-Skalierung (2..8) nach tatsaechlicher Groesse der Steinvorkommen & Reichsbedarf
     const unsigned graniteCount = getAccessibleGraniteCount();
     unsigned desired = 2u;
 
-    if(eco.stones < 18u || eco.militaryBuildings >= 6u || eco.farms >= 1u || graniteCount >= 12u)
+    if(graniteCount >= 8u || eco.stones < 24u || eco.farms >= 1u || eco.militaryBuildings >= 4u)
         desired = 3u;
-    if((eco.stones < 16u && eco.militaryBuildings >= 5u) || eco.militaryBuildings >= 10u || eco.farms >= 2u
-       || eco.fortresses >= 2u || graniteCount >= 20u)
+    if(graniteCount >= 16u || (eco.stones < 20u && eco.militaryBuildings >= 4u) || eco.farms >= 2u
+       || eco.fortresses >= 1u)
     {
         desired = 4u;
     }
-    if(graniteCount >= 30u && (eco.stones < 32u || eco.militaryBuildings >= 6u))
+    if(graniteCount >= 26u && (eco.stones < 45u || eco.militaryBuildings >= 4u || eco.farms >= 1u))
         desired = 5u;
-    if(graniteCount >= 42u && (eco.stones < 40u || eco.militaryBuildings >= 8u))
+    if(graniteCount >= 38u && (eco.stones < 60u || eco.militaryBuildings >= 6u || eco.farms >= 2u))
         desired = 6u;
-    if(graniteCount >= 56u && (eco.stones < 48u || eco.militaryBuildings >= 10u))
+    if(graniteCount >= 52u && (eco.stones < 80u || eco.militaryBuildings >= 8u))
+        desired = 7u;
+    if(graniteCount >= 70u)
         desired = MAX_QUARRIES;
 
     // Solange noch keine Schlosserei/Eisenverarbeitung existiert, genug Spitzhacken fuer die ersten 3 Erzminen
@@ -3735,7 +4015,7 @@ unsigned SmartFairAI::getDesiredQuarries(const EconomyState& eco) const
           (reservedMiners > inv.people[Job::Miner]) ? (reservedMiners - inv.people[Job::Miner]) : 0u;
         const unsigned sparePicksForQuarries =
           (inv.goods[GoodType::PickAxe] > minerPickReserve) ? (inv.goods[GoodType::PickAxe] - minerPickReserve) : 0u;
-        const unsigned maxSafeQuarries = std::max(2u, inv.people[Job::Stonemason] + sparePicksForQuarries);
+        const unsigned maxSafeQuarries = std::max(1u, inv.people[Job::Stonemason] + sparePicksForQuarries);
         desired = std::min(desired, maxSafeQuarries);
     }
 
@@ -4729,6 +5009,89 @@ bool SmartFairAI::hasValidBorderStrongholdSite(BuildingType type, const EconomyS
     return hasValidSiteForBuilding(type, eco, MilitaryRole::BorderStronghold);
 }
 
+SmartFairAI::ExpansionGainEstimate SmartFairAI::estimateNewClaimedTerritory(MapPoint pos, BuildingType type) const
+{
+    ExpansionGainEstimate est;
+    const unsigned candRadius = getMilitaryRadiusForType(type);
+    if(!pos.isValid() || candRadius == 0u)
+        return est;
+
+    struct Holder
+    {
+        MapPoint pos;
+        unsigned radius;
+    };
+
+    std::vector<Holder> holders;
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || mil->isBeingCaptured())
+            continue;
+        const unsigned r = queryMilitaryRadius(mil, false);
+        if(r > 0u)
+            holders.push_back({mil->getPos(), r});
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site || !isMilitaryBuildingType(site->getBuildingType()))
+            continue;
+        const unsigned r = getMilitaryRadiusForType(site->getBuildingType());
+        if(r > 0u)
+            holders.push_back({site->getPos(), r});
+    }
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        if(!wh || wh->getBuildingType() == BuildingType::Storehouse)
+            continue;
+        const unsigned r = queryMilitaryRadius(wh, false);
+        if(r > 0u)
+            holders.push_back({wh->getPos(), r});
+    }
+
+    const unsigned char myId = aii.getPlayerId();
+    const WorldDescription& desc = gwb.getDescription();
+
+    for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(candRadius)))
+    {
+        if(!pt.isValid() || aii.isOwnTerritory(pt))
+            continue;
+
+        bool alreadyCovered = false;
+        for(const Holder& h : holders)
+        {
+            if(gwb.calcDistance(pt, h.pos) <= h.radius)
+            {
+                alreadyCovered = true;
+                break;
+            }
+        }
+        if(alreadyCovered)
+            continue;
+
+        if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
+        {
+            ++est.newInvisible;
+            continue;
+        }
+
+        const MapNode& node = gwb.getNode(pt);
+        if(node.owner != 0u)
+            continue;
+
+        if(desc.get(node.t1).is(ETerrain::Walkable) || desc.get(node.t2).is(ETerrain::Walkable))
+        {
+            ++est.newVisibleWalkable;
+            if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine || isMountainBlockingTree(gwb, aii, pt)
+               || getSignAt(gwb, pt) != nullptr)
+            {
+                ++est.newMountainTargets;
+            }
+        }
+    }
+
+    return est;
+}
+
 bool SmartFairAI::isForwardEarlyWarningFortress(const nobMilitary* mil) const
 {
     if(!mil || mil->getBuildingType() != BuildingType::Fortress || mil->isNewBuilt() || mil->isBeingCaptured())
@@ -4878,7 +5241,17 @@ bool SmartFairAI::canSafelyDemolishMilitary(const nobMilitary* mil) const
     const BuildingType milType = mil->getBuildingType();
     const bool isSmallPeaceBuilding =
       !frontline && (milType == BuildingType::Barracks || milType == BuildingType::Guardhouse);
-    const unsigned maxAllowedLostTiles = isSmallPeaceBuilding ? 8u : (frontline ? 55u : 90u);
+    if(isSmallPeaceBuilding)
+    {
+        const WorldDescription& desc = gwb.getDescription();
+        for(const MapPoint pt : lostTiles)
+        {
+            const MapNode& node = gwb.getNode(pt);
+            if(desc.get(node.t1).is(ETerrain::Walkable) || desc.get(node.t2).is(ETerrain::Walkable))
+                return false;
+        }
+    }
+    const unsigned maxAllowedLostTiles = isSmallPeaceBuilding ? 0u : (frontline ? 55u : 90u);
     if(lostTiles.size() > maxAllowedLostTiles)
         return false;
 
@@ -6420,7 +6793,8 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             continue;
 
         bool hasGraniteLeft = false;
-        for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
+        const unsigned quarryWorkRadius = getStonemasonWorkRadius(gwb);
+        for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(quarryWorkRadius)))
         {
             if(aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
             {
@@ -6501,8 +6875,38 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         }
     }
 
-    // 2d. Komplett abgeholzte Holzfaeller ausserhalb jedes Foerster-Arbeitsbereichs abreissen,
-    //     damit Bauplaetze im Kerngebiet frei werden und Holzfaeller an frische Waldraender nachruecken
+    // 2d. Komplett abgeholzte Holzfaeller (echter Arbeitsradius) abreissen; Rodungs-Holzfaeller duerfen
+    //     auch nahe einem Foerster schneller weiterziehen. Bei frisch gerodeten Bergfeldern sofort Geologen rufen.
+    const unsigned wcWorkRadius = getWoodcutterWorkRadius(gwb);
+    {
+        std::unordered_set<unsigned> liveWcKeys;
+        for(const nobUsual* wc : aii.getBuildings(BuildingType::Woodcutter))
+        {
+            if(wc)
+                liveWcKeys.insert(encode(wc->getPos()));
+        }
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Woodcutter)
+                liveWcKeys.insert(encode(site->getPos()));
+        }
+        for(auto it = clearingWoodcutterSpots_.begin(); it != clearingWoodcutterSpots_.end();)
+        {
+            if(liveWcKeys.find(*it) == liveWcKeys.end())
+                it = clearingWoodcutterSpots_.erase(it);
+            else
+                ++it;
+        }
+
+        const unsigned curForestedMountains = static_cast<unsigned>(getForestedMountainPoints().size());
+        if(curForestedMountains < lastForestedMountainCount_)
+        {
+            geologistCallHistory_.clear();
+            nextGeologistGF_ = std::min(nextGeologistGF_, currentGF);
+        }
+        lastForestedMountainCount_ = curForestedMountains;
+    }
+
     for(const nobUsual* wc : aii.getBuildings(BuildingType::Woodcutter))
     {
         if(!wc)
@@ -6514,17 +6918,18 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
 
         const auto [it, inserted] = buildingFirstSeenGF_.emplace(key, currentGF);
         const unsigned age = currentGF - it->second;
-        if(inserted || age < 450u)
+        const bool isClearingWc = (clearingWoodcutterSpots_.find(key) != clearingWoodcutterSpots_.end());
+        if(inserted || age < (isClearingWc ? 180u : 450u))
             continue;
 
-        if(distanceToNearestBuildingOrSite(pos, BuildingType::Forester) <= 9u)
+        if(!isClearingWc && distanceToNearestBuildingOrSite(pos, BuildingType::Forester) <= wcWorkRadius + 1u)
         {
             mineExhaustionTicks_.erase(key);
             continue;
         }
 
         bool hasTreesNearby = false;
-        for(const MapPoint pt : gwb.getPointsInRadius(pos, 8))
+        for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(wcWorkRadius)))
         {
             if(pt.isValid() && aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
             {
@@ -6544,10 +6949,24 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             if(wc->getProductivity() > 0)
             {
                 mineExhaustionTicks_.erase(key);
-            } else if(++mineExhaustionTicks_[key] >= 8u)
+            } else if(++mineExhaustionTicks_[key] >= (isClearingWc ? 3u : 8u))
             {
                 demolishWithStubFlag(wc, key);
                 activeTrackedKeys.erase(key);
+                if(isClearingWc)
+                {
+                    clearingWoodcutterSpots_.erase(key);
+                    for(auto gIt = geologistCallHistory_.begin(); gIt != geologistCallHistory_.end();)
+                    {
+                        const MapPoint gPos(static_cast<MapCoord>(gIt->first % width),
+                                            static_cast<MapCoord>(gIt->first / width));
+                        if(gPos.isValid() && gwb.calcDistance(pos, gPos) <= 10u)
+                            gIt = geologistCallHistory_.erase(gIt);
+                        else
+                            ++gIt;
+                    }
+                    nextGeologistGF_ = std::min(nextGeologistGF_, currentGF);
+                }
             }
         }
     }
@@ -7481,6 +7900,41 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
     {
         for(const nobUsual* forester : aii.getBuildings(BuildingType::Forester))
             pauseForester(forester);
+    }
+
+    // 5b. Foerster in der Naehe aktiver Rodungs-Holzfaeller oder bewaldeter Berge pausieren
+    if(!clearingWoodcutterSpots_.empty() || !getForestedMountainPoints().empty())
+    {
+        const std::vector<MapPoint>& forestedMountains = getForestedMountainPoints();
+        for(const nobUsual* forester : aii.getBuildings(BuildingType::Forester))
+        {
+            if(!forester)
+                continue;
+            const MapPoint fPos = forester->getPos();
+            bool shouldPause = false;
+            for(const unsigned wcKey : clearingWoodcutterSpots_)
+            {
+                const MapPoint wcPos(static_cast<MapCoord>(wcKey % width), static_cast<MapCoord>(wcKey / width));
+                if(wcPos.isValid() && gwb.calcDistance(fPos, wcPos) <= 8u)
+                {
+                    shouldPause = true;
+                    break;
+                }
+            }
+            if(!shouldPause)
+            {
+                for(const MapPoint mPt : forestedMountains)
+                {
+                    if(mPt.isValid() && gwb.calcDistance(fPos, mPt) <= 7u)
+                    {
+                        shouldPause = true;
+                        break;
+                    }
+                }
+            }
+            if(shouldPause)
+                pauseForester(forester);
+        }
     }
 
     // 6. Pausierte Foerster wieder aktivieren, sobald kein Pausengrund mehr vorliegt
@@ -8432,7 +8886,8 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
 // 5. STANDORTBEWERTUNG (SCORING)
 // ============================================================================
 
-double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco, MilitaryRole role) const
+double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const EconomyState& eco, MilitaryRole role,
+                                      bool clearingWoodcutter) const
 {
     if(!pos.isValid() || !aii.isOwnTerritory(pos))
         return -1.0;
@@ -8483,7 +8938,7 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
     double baseScore = 0.0;
     switch(type)
     {
-        case BuildingType::Woodcutter: baseScore = evaluateWoodcutterSite(pos); break;
+        case BuildingType::Woodcutter: baseScore = evaluateWoodcutterSite(pos, clearingWoodcutter); break;
         case BuildingType::Forester: baseScore = evaluateForesterSite(pos); break;
         case BuildingType::Quarry: baseScore = evaluateQuarrySite(pos); break;
         case BuildingType::Fishery: baseScore = evaluateFisherySite(pos); break;
@@ -8523,7 +8978,8 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
     if(baseScore <= 0.0)
         return -1.0;
 
-    const double roadPenalty = computeRoadConnectionPenalty(pos, type, isEmergencySawmill || isTrainingFort);
+    const double roadPenalty =
+      computeRoadConnectionPenalty(pos, type, isEmergencySawmill || isTrainingFort || clearingWoodcutter);
     if(roadPenalty >= 500.0)
         return -1.0;
 
@@ -8544,8 +9000,112 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
     return finalScore;
 }
 
-double SmartFairAI::evaluateWoodcutterSite(MapPoint pos) const
+double SmartFairAI::evaluateWoodcutterSite(MapPoint pos, bool clearingMode) const
 {
+    const unsigned workRadius = getWoodcutterWorkRadius(gwb);
+
+    if(clearingMode)
+    {
+        if(distanceToNearestBuildingOrSite(pos, BuildingType::Woodcutter) <= 2u)
+            return -1.0;
+
+        unsigned uncoveredMountainTrees = 0u;
+        for(const MapPoint pt : getForestedMountainPoints())
+        {
+            if(gwb.calcDistance(pos, pt) <= workRadius && !isTreeCoveredByWoodcutter(pt, workRadius))
+                ++uncoveredMountainTrees;
+        }
+
+        unsigned uncoveredUnconnectedTrees = 0u;
+        if(!unconnectedSiteFirstSeenGF_.empty())
+        {
+            const unsigned width = gwb.getWidth();
+            std::unordered_set<unsigned> countedUnconn;
+            for(const auto& [siteKey, firstGF] : unconnectedSiteFirstSeenGF_)
+            {
+                (void)firstGF;
+                const MapPoint sitePos(static_cast<MapCoord>(siteKey % width), static_cast<MapCoord>(siteKey / width));
+                if(!sitePos.isValid() || gwb.calcDistance(pos, sitePos) > workRadius + 4u)
+                    continue;
+                for(const MapPoint pt : gwb.getPointsInRadius(sitePos, 4))
+                {
+                    if(!pt.isValid() || gwb.calcDistance(pos, pt) > workRadius)
+                        continue;
+                    if(!aii.isOwnTerritory(pt) || aii.getSurfaceResource(pt) != AISurfaceResource::Wood)
+                        continue;
+                    const unsigned treeKey = static_cast<unsigned>(pt.y) * width + pt.x;
+                    if(!isTreeCoveredByWoodcutter(pt, workRadius) && countedUnconn.insert(treeKey).second)
+                        ++uncoveredUnconnectedTrees;
+                }
+            }
+        }
+
+        unsigned uncoveredBorderTrees = 0u;
+        for(const MapPoint pt : getBorderForestPoints())
+        {
+            if(gwb.calcDistance(pos, pt) <= workRadius
+               && distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
+               && !isTreeCoveredByWoodcutter(pt, workRadius))
+            {
+                ++uncoveredBorderTrees;
+            }
+        }
+
+        unsigned uncoveredFlatTrees = 0u;
+        const std::vector<MapPoint>& flatForests = getFlatForestPoints();
+        if(!flatForests.empty())
+        {
+            const unsigned char myId = aii.getPlayerId();
+            unsigned freeCastleSpots = 0u;
+            for(const MapPoint cand : getOwnedCandidatePoints())
+            {
+                if(canFitBuildingOnBQ(BuildingType::Fortress, aii.getBuildingQuality(cand))
+                   && !gwb.isMilitaryBuildingNearNode(cand, myId))
+                {
+                    if(++freeCastleSpots >= 6u)
+                        break;
+                }
+            }
+            if(freeCastleSpots < 6u)
+            {
+                for(const MapPoint pt : flatForests)
+                {
+                    if(gwb.calcDistance(pos, pt) <= workRadius
+                       && distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
+                       && !isTreeCoveredByWoodcutter(pt, workRadius))
+                    {
+                        ++uncoveredFlatTrees;
+                    }
+                }
+            }
+        }
+
+        if(uncoveredMountainTrees == 0u && uncoveredUnconnectedTrees == 0u && uncoveredBorderTrees == 0u
+           && uncoveredFlatTrees == 0u)
+        {
+            return -1.0;
+        }
+
+        unsigned totalReachableWood = 0u;
+        for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(workRadius)))
+        {
+            if(pt.isValid() && aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
+                ++totalReachableWood;
+        }
+
+        double score = static_cast<double>(uncoveredMountainTrees) * 45.0
+                       + static_cast<double>(uncoveredUnconnectedTrees) * 40.0
+                       + static_cast<double>(uncoveredBorderTrees) * 22.0
+                       + static_cast<double>(uncoveredFlatTrees) * 14.0
+                       + std::min(20.0, static_cast<double>(totalReachableWood) * 1.5);
+        if(distanceToNearestBuildingOrSite(pos, BuildingType::Woodcutter) <= 4u)
+            score -= 10.0;
+        if(distanceToNearestBuildingOrSite(pos, BuildingType::Forester) <= 6u)
+            score -= 40.0;
+
+        return score;
+    }
+
     const int woodVal = aii.calcResourceValue(pos, AIResource::Wood);
     if(woodVal <= 15)
         return -1.0;
@@ -8557,6 +9117,14 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos) const
         score += 25.0;
     if(aii.isBuildingNearby(BuildingType::Sawmill, pos, 10))
         score += 10.0;
+
+    unsigned uncoveredMountainTrees = 0u;
+    for(const MapPoint pt : getForestedMountainPoints())
+    {
+        if(gwb.calcDistance(pos, pt) <= workRadius && !isTreeCoveredByWoodcutter(pt, workRadius))
+            ++uncoveredMountainTrees;
+    }
+    score += std::min(90.0, static_cast<double>(uncoveredMountainTrees) * 18.0);
 
     return score;
 }
@@ -8582,6 +9150,34 @@ double SmartFairAI::evaluateForesterSite(MapPoint pos) const
     if(plantSpace >= 40)
         score -= 10.0;
 
+    // Keine Baeume auf/nahe Bergen oder an offenen Aussengrenzen anpflanzen
+    bool nearMountain = false;
+    for(const MapPoint mPt : getForestedMountainPoints())
+    {
+        if(gwb.calcDistance(pos, mPt) <= 7u)
+        {
+            nearMountain = true;
+            break;
+        }
+    }
+    if(!nearMountain)
+    {
+        for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
+        {
+            if(!pt.isValid())
+                continue;
+            if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine || isMineableMountainTerrain(gwb, pt))
+            {
+                nearMountain = true;
+                break;
+            }
+        }
+    }
+    if(nearMountain)
+        score -= 35.0;
+    if(aii.calcResourceValue(pos, AIResource::Borderland) > 0)
+        score -= 20.0;
+
     return score;
 }
 
@@ -8604,11 +9200,12 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
 
     const bool largeDeposit = (nearbyGraniteNodes >= 10u || stoneVal >= 34);
     const bool mediumDeposit = (nearbyGraniteNodes >= 5u || stoneVal >= 20);
+    const bool smallCluster = (nearbyGraniteNodes >= 3u);
 
-    // Auf kleinen Steinhaufen Stapeln vermeiden; an grossen Steinfeldern mehrere Steinmetze dicht am Rand zulassen
-    if(!mediumDeposit && nearestQuarry <= 4u)
+    // Auf winzigen Steinvorkommen Stapeln vermeiden; an mittleren/grossen Steinfeldern Steinmetze dichter zulassen
+    if(!smallCluster && nearestQuarry <= 4u)
         return -1.0;
-    if(!largeDeposit && nearestQuarry <= 2u)
+    if(!mediumDeposit && nearestQuarry <= 2u)
         return -1.0;
 
     double score = static_cast<double>(stoneVal) * 1.8 + static_cast<double>(nearbyGraniteNodes) * 5.0;
@@ -8679,7 +9276,7 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) cons
     // Auf engen Karten fuer die ersten 4 Hoefe Notfall-Fallback auf 4 Felder zulassen, waehrend 7+/5-6 Felder
     // ueber die Scoring-Stufen klar vorgezogen werden (4D).
     const unsigned farmableTiles = countFarmableTilesInRadius2(pos);
-    const unsigned minRequiredTiles = (eco.farms < 4u) ? FARM_MIN_TILES_EMERGENCY : FARM_MIN_TILES_FALLBACK;
+    const unsigned minRequiredTiles = FARM_MIN_TILES_EMERGENCY;
     if(farmableTiles < minRequiredTiles)
         return -1.0;
 
@@ -9878,22 +10475,54 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     if(!approachingEnemy && borderVal <= 0 && !claimsMountainDirectly)
         return -1.0;
 
-    // Sperrzone nach eigenem Abriss: im Frieden nicht direkt neben einer kuerzlich abgerissenen Wachstube/Baracke
-    // erneut bauen (Ausnahme: Frontverteidigung, Offensivvorstoss, Ausbildungsburg oder hochpriorisiertes Goldvorkommen)
+    // Sperrzone nach eigenem Abriss: im Frieden (und fuer Baracken/Wachstuben generell ausser an akuter Front
+    // oder bei unbesetztem Goldschild im Einflussradius) nicht nahe einer kuerzlich abgerissenen Position erneut bauen
+    const bool isSmallMil = (type == BuildingType::Barracks || type == BuildingType::Guardhouse);
     const bool isPeacefulExpansion =
       (role == MilitaryRole::AllDirectionExpansion || role == MilitaryRole::MountainExpansion
        || role == MilitaryRole::Any);
-    if(isPeacefulExpansion && !approachingEnemy && !(role == MilitaryRole::MountainExpansion && mountainBonus >= 140.0)
-       && !demolishedMilitaryCooldown_.empty())
+    const bool checkDemolishCooldown =
+      !demolishedMilitaryCooldown_.empty() && (isSmallMil || (isPeacefulExpansion && !approachingEnemy));
+    if(checkDemolishCooldown)
     {
-        const unsigned width = gwb.getWidth();
-        for(const auto& [dKey, dGF] : demolishedMilitaryCooldown_)
+        bool bypassCooldown = false;
+        if(isSmallMil)
         {
-            if(currentGF_ >= dGF && (currentGF_ - dGF) >= DEMOLISHED_MILITARY_COOLDOWN_GF)
-                continue;
-            const MapPoint dPos(static_cast<MapCoord>(dKey % width), static_cast<MapCoord>(dKey / width));
-            if(gwb.calcDistance(pos, dPos) <= DEMOLISHED_MILITARY_EXCLUSION_RADIUS)
-                return -1.0;
+            if(frontline && (role == MilitaryRole::OffensiveExpansion || role == MilitaryRole::BorderStronghold))
+            {
+                bypassCooldown = true;
+            } else
+            {
+                const unsigned milRadius = getMilitaryRadiusForType(type);
+                for(const MapPoint gSign : getVisibleGoldSignPoints())
+                {
+                    if(gwb.calcDistance(pos, gSign) > milRadius)
+                        continue;
+                    const MapPoint se = gwb.getNeighbour(gSign, Direction::SouthEast);
+                    const bool readyToMine =
+                      aii.isOwnTerritory(gSign) && se.isValid() && aii.isOwnTerritory(se)
+                      && (aii.isObjectTypeOnNode(gSign, NodalObjectType::Building)
+                          || aii.isObjectTypeOnNode(gSign, NodalObjectType::Buildingsite)
+                          || aii.getBuildingQuality(gSign) == BuildingQuality::Mine);
+                    if(!readyToMine)
+                    {
+                        bypassCooldown = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if(!bypassCooldown)
+        {
+            const unsigned width = gwb.getWidth();
+            for(const auto& [dKey, dGF] : demolishedMilitaryCooldown_)
+            {
+                if(currentGF_ >= dGF && (currentGF_ - dGF) >= DEMOLISHED_MILITARY_COOLDOWN_GF)
+                    continue;
+                const MapPoint dPos(static_cast<MapCoord>(dKey % width), static_cast<MapCoord>(dKey / width));
+                if(gwb.calcDistance(pos, dPos) <= DEMOLISHED_MILITARY_EXCLUSION_RADIUS)
+                    return -1.0;
+            }
         }
     }
 
@@ -10065,13 +10694,65 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
         return -1.0;
     }
 
+    double landGainBonus = 0.0;
+    if(isSmallMil && role != MilitaryRole::BorderStronghold)
+    {
+        const ExpansionGainEstimate gain = estimateNewClaimedTerritory(pos, type);
+        const unsigned totalNewPotential = gain.newVisibleWalkable + gain.newInvisible;
+
+        if(role == MilitaryRole::AllDirectionExpansion || role == MilitaryRole::Any)
+        {
+            if(gain.newVisibleWalkable < 5u || totalNewPotential < 12u)
+                return -1.0;
+        } else if(role == MilitaryRole::MountainExpansion)
+        {
+            if(gain.newMountainTargets == 0u && (gain.newVisibleWalkable < 5u || totalNewPotential < 12u))
+                return -1.0;
+        } else if(role == MilitaryRole::OffensiveExpansion && !frontline)
+        {
+            if(gain.newVisibleWalkable < 4u || totalNewPotential < 10u)
+                return -1.0;
+        }
+
+        auto violatesFortShadow = [&](MapPoint fortPos, bool isFinished) -> bool {
+            if(gwb.calcDistance(pos, fortPos) > 10u)
+                return false;
+            if(!frontline)
+                return !(role == MilitaryRole::MountainExpansion && gain.newMountainTargets >= 1u);
+            if(!isFinished)
+                return false;
+            const bool strictlyCloserToEnemy =
+              (getLandDistanceToEnemyMilitary(pos) < getLandDistanceToEnemyMilitary(fortPos))
+              || (getLandDistanceToEnemyBorder(pos) < getLandDistanceToEnemyBorder(fortPos));
+            return !(strictlyCloserToEnemy && gain.newVisibleWalkable >= 4u);
+        };
+
+        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        {
+            if(!mil || mil->getBuildingType() != BuildingType::Fortress || isTrainingFortress(mil))
+                continue;
+            if(violatesFortShadow(mil->getPos(), !mil->isNewBuilt()))
+                return -1.0;
+        }
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(!site || site->getBuildingType() != BuildingType::Fortress || isTrainingFortressPos(site->getPos()))
+                continue;
+            if(violatesFortShadow(site->getPos(), false))
+                return -1.0;
+        }
+
+        landGainBonus =
+          std::min(50.0, static_cast<double>(gain.newVisibleWalkable) * 1.4 + static_cast<double>(gain.newInvisible) * 0.5);
+    }
+
     const double directionalBonus =
       (role == MilitaryRole::AllDirectionExpansion || role == MilitaryRole::Any)
         ? evaluateDirectionalExpansionBonus(pos)
         : 0.0;
 
     double score = static_cast<double>(std::max(0, borderVal)) * 0.95 + 100.0 + mountainBonus + offensiveBonus
-                   + directionalBonus + openMeadowBonus - spacingPenalty;
+                   + directionalBonus + openMeadowBonus + landGainBonus - spacingPenalty;
 
     if(type == BuildingType::Fortress)
     {
@@ -10111,7 +10792,7 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSaw
       BuildingType::GoldMine,       BuildingType::CoalMine,       BuildingType::IronMine,
       BuildingType::Mint,           BuildingType::Fortress,       BuildingType::Watchtower,
       BuildingType::Woodcutter,     BuildingType::Sawmill,        BuildingType::Quarry,
-      BuildingType::Fishery,        BuildingType::Hunter,         BuildingType::Farm,
+      BuildingType::Farm,           BuildingType::Fishery,        BuildingType::Hunter,
       BuildingType::Mill,           BuildingType::Bakery,         BuildingType::PigFarm,
       BuildingType::Slaughterhouse, BuildingType::Well,           BuildingType::GraniteMine,
       BuildingType::Ironsmelter,    BuildingType::Armory,         BuildingType::Storehouse,
@@ -10125,7 +10806,7 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSaw
       BuildingType::Armory,         BuildingType::Brewery,        BuildingType::GoldMine,
       BuildingType::Mint,           BuildingType::Fortress,       BuildingType::Watchtower,
       BuildingType::Woodcutter,     BuildingType::Sawmill,        BuildingType::Quarry,
-      BuildingType::Fishery,        BuildingType::Hunter,         BuildingType::Farm,
+      BuildingType::Farm,           BuildingType::Fishery,        BuildingType::Hunter,
       BuildingType::Mill,           BuildingType::Bakery,         BuildingType::PigFarm,
       BuildingType::Slaughterhouse, BuildingType::Well,           BuildingType::Storehouse,
       BuildingType::Catapult,       BuildingType::Guardhouse,     BuildingType::Barracks,
@@ -10484,12 +11165,13 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             const bool redundantAtFrontFort = frontline && hasFinishedOtherFortressNear(mil, 10u, true);
             const bool redundantAtBacklandFort = !frontline && hasFinishedOtherFortressNear(mil, 10u, false);
             const bool trulyInterior = !frontline && (mil->isUseless() || redundantAtBacklandFort || !onOuterBorder);
-            const bool oldEnoughOrUseless =
-              mil->isUseless() || redundantAtFrontFort || (milAge >= MILITARY_MIN_AGE_BEFORE_DEMOLISH_GF);
-            if((trulyInterior || redundantAtFrontFort) && oldEnoughOrUseless)
+            const bool frontRedundantAllowed =
+              redundantAtFrontFort && (milAge >= 250u) && (mil->isUseless() || hasCloserOrEqualFrontFortressNear(mil, 10u));
+            const bool interiorAllowed = trulyInterior && (milAge >= MILITARY_MIN_AGE_BEFORE_DEMOLISH_GF);
+            if(interiorAllowed || frontRedundantAllowed)
             {
                 shouldDemolish = true;
-                priority = (redundantAtFrontFort ? 260u : 200u) + mil->getNumTroops() * 10u;
+                priority = (frontRedundantAllowed ? 260u : 200u) + mil->getNumTroops() * 10u;
             }
         }
 
@@ -11654,11 +12336,16 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingT
 
     const bool isMine = isMineBuildingType(type);
     const bool isEmergencySawmill = (type == BuildingType::Sawmill && extendedReach);
+    const bool isClearingWoodcutter = (type == BuildingType::Woodcutter && extendedReach);
     const bool isTrainingFort =
       ((type == BuildingType::Fortress || type == BuildingType::Watchtower) && extendedReach);
-    const bool allowExtendedReach = isMine || type == BuildingType::Farm || isEmergencySawmill || isTrainingFort;
+    const bool allowExtendedReach =
+      isMine || type == BuildingType::Farm || isEmergencySawmill || isTrainingFort || isClearingWoodcutter
+      || type == BuildingType::Quarry;
     const unsigned maxAllowedDist =
-      (isMine || isEmergencySawmill || isTrainingFort) ? 36u : (allowExtendedReach ? 28u : 22u);
+      (isMine || isEmergencySawmill || isTrainingFort)
+        ? 36u
+        : (isClearingWoodcutter ? 30u : ((type == BuildingType::Farm) ? 28u : ((type == BuildingType::Quarry) ? 26u : 22u)));
     if(minDist == std::numeric_limits<unsigned>::max() || minDist > maxAllowedDist)
         return 500.0;
 
@@ -12310,6 +12997,9 @@ void SmartFairAI::refreshMapCaches() const
 
     candidateCache_.clear();
     unclaimedMountainCache_.clear();
+    forestedMountainCache_.clear();
+    borderForestCache_.clear();
+    flatForestCache_.clear();
     visibleGoldSignCache_.clear();
     unclaimedOreSignCache_.clear();
     enemyBorderCache_.clear();
@@ -12394,12 +13084,43 @@ void SmartFairAI::refreshMapCaches() const
                 if(const noBase* obj = gwb.getNO(pt); obj && obj->getGOT() == GO_Type::Flag)
                     ownedFlagsCache_.push_back(static_cast<const noFlag*>(obj));
 
+                if(aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
+                {
+                    if(isMountainBlockingTree(gwb, aii, pt))
+                    {
+                        forestedMountainCache_.push_back(pt);
+                    } else
+                    {
+                        const WorldDescription& desc = gwb.getDescription();
+                        bool nearNeutralWalkable = false;
+                        for(const MapPoint nb : gwb.getPointsInRadius(pt, 3))
+                        {
+                            if(!nb.isValid() || gwb.getNode(nb).owner != 0u)
+                                continue;
+                            if(gwb.calcVisiblityWithAllies(nb, myId) == Visibility::Invisible)
+                                continue;
+                            const MapNode& nbNode = gwb.getNode(nb);
+                            if(desc.get(nbNode.t1).is(ETerrain::Walkable) || desc.get(nbNode.t2).is(ETerrain::Walkable))
+                            {
+                                nearNeutralWalkable = true;
+                                break;
+                            }
+                        }
+                        if(nearNeutralWalkable)
+                            borderForestCache_.push_back(pt);
+                        if(isFlatBuildableTerrain(gwb, pt))
+                            flatForestCache_.push_back(pt);
+                    }
+                }
+
                 const BuildingQuality bq = aii.getBuildingQuality(pt);
                 if(bq != BuildingQuality::Nothing && bq != BuildingQuality::Flag)
                     candidateCache_.push_back(pt);
             } else if(owner == 0u)
             {
-                if(isVisible && aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine)
+                if(isVisible
+                   && (aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine
+                       || (aii.getSurfaceResource(pt) == AISurfaceResource::Wood && isMineableMountainTerrain(gwb, pt))))
                 {
                     unclaimedMountainCache_.push_back(pt);
                 }
@@ -12538,6 +13259,24 @@ const std::vector<MapPoint>& SmartFairAI::getUnclaimedMountainPoints() const
 {
     refreshMapCaches();
     return unclaimedMountainCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getForestedMountainPoints() const
+{
+    refreshMapCaches();
+    return forestedMountainCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getBorderForestPoints() const
+{
+    refreshMapCaches();
+    return borderForestCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getFlatForestPoints() const
+{
+    refreshMapCaches();
+    return flatForestCache_;
 }
 
 const std::vector<MapPoint>& SmartFairAI::getVisibleGoldSignPoints() const
