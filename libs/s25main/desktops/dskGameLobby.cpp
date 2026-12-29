@@ -438,8 +438,10 @@ void dskGameLobby::updatePlayerRow(const unsigned row)
             getCtrl<ctrlPreviewMinimap>(ID_miniMap)->setPlayerColor(row, 0);
     }
 
-    // Spielername: Host darf fremde Slots sowie im lokalen Einzelspieler (kein Savegame) auch seinen eigenen umschalten
-    const bool allowHostSelfToggle = player.isHost && isSinglePlayer() && !gameLobby_->isSavegame();
+    // Spielername: Host darf fremde Slots sowie im lokalen Einzelspieler (bei Savegames nur nicht geschlossene Slots)
+    // auch seinen eigenen umschalten
+    const bool allowHostSelfToggle =
+      player.isHost && isSinglePlayer() && (!gameLobby_->isSavegame() || player.ps != PlayerState::Locked);
     if(gameLobby_->isHost() && (!player.isHost || allowHostSelfToggle) && isChangeAllowed("playerState"))
         group->addTextButton(ID_btPlayerState, DrawPoint(30, cy), Extent(180, 22), tc, name, NormalFont);
     else

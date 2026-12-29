@@ -621,8 +621,8 @@ void GameServer::kickPlayer(uint8_t playerId, KickReason cause, uint32_t param)
     GameServerPlayer* player = getNetworkPlayer(playerId);
     if(player)
         player->closeConnection();
-    // Non-existing or connecting player
-    if(!playerInfo.isUsed())
+    // Non-existing, AI, or connecting player
+    if(!playerInfo.isHuman())
         return;
     playerInfo.ps = PlayerState::Free;
 
@@ -874,6 +874,37 @@ void GameServer::waitForClients()
             }
         }
 
+        // For AI-only savegames (no free/human slots), attach the connecting host to a closed slot
+        // if available, otherwise to the first AI slot (or slot 0 as fallback).
+        if(newPlayerId == GameMessageWithPlayer::NO_PLAYER_ID && mapinfo.type == MapType::Savegame
+           && networkPlayers.empty() && !playerInfos.empty())
+        {
+            unsigned fallbackId = 0;
+            bool foundFallback = false;
+            for(unsigned playerId = 0; playerId < playerInfos.size(); ++playerId)
+            {
+                if(playerInfos[playerId].ps == PlayerState::Locked)
+                {
+                    fallbackId = playerId;
+                    foundFallback = true;
+                    break;
+                }
+            }
+            if(!foundFallback)
+            {
+                for(unsigned playerId = 0; playerId < playerInfos.size(); ++playerId)
+                {
+                    if(playerInfos[playerId].ps == PlayerState::AI)
+                    {
+                        fallbackId = playerId;
+                        break;
+                    }
+                }
+            }
+            networkPlayers.push_back(GameServerPlayer(fallbackId, socket));
+            newPlayerId = fallbackId;
+        }
+
         GameMessage_Player_Id msg(newPlayerId);
         MessageHandler::send(socket, msg);
 
@@ -977,6 +1008,9 @@ bool GameServer::onGameMessage(const GameMessage_Server_Password& msg)
     } else
         playerInfos[msg.senderPlayerID].isHost = false;
 
+    if(playerInfos[msg.senderPlayerID].ps != PlayerState::Free && !playerInfos[msg.senderPlayerID].isHost)
+        passwordok = "false";
+
     if(passwordok == "false")
     {
         player->sendMsg(GameMessage_Server_Password(passwordok));
@@ -1011,14 +1045,17 @@ bool GameServer::onGameMessage(const GameMessage_Player_State& msg)
     const PlayerState oldPs = player.ps;
     const bool isLocalHostSelfToggle =
       (playerID == msg.senderPlayerID) && config.servertype == ServerType::Local && isHost(msg.senderPlayerID)
-      && mapinfo.type != MapType::Savegame;
+      && (mapinfo.type != MapType::Savegame || player.ps != PlayerState::Locked);
 
     if(isLocalHostSelfToggle)
     {
         if(oldPs == PlayerState::Occupied && !player.name.empty())
             hostHumanName_ = player.name;
 
-        if(oldPs == PlayerState::Locked && msg.ps == PlayerState::Free)
+        const bool switchBackToHostHuman = (mapinfo.type == MapType::Savegame) ?
+                                             (msg.ps == PlayerState::Locked) :
+                                             (oldPs == PlayerState::Locked && msg.ps == PlayerState::Free);
+        if(switchBackToHostHuman)
         {
             player.ps = PlayerState::Occupied;
             player.aiInfo = AI::Info();
@@ -1097,6 +1134,14 @@ bool GameServer::onGameMessage(const GameMessage_Player_Name& msg)
     if(playerID < 0)
         return true;
 
+    const GameServerPlayer* sender = getNetworkPlayer(msg.senderPlayerID);
+    if(sender && !sender->isActive() && playerInfos[playerID].ps != PlayerState::Free)
+    {
+        if(playerInfos[playerID].isHost)
+            hostHumanName_ = msg.playername;
+        return true;
+    }
+
     LOG.writeToFile("CLIENT%d >>> SERVER: NMS_PLAYER_NAME(%s)\n") % playerID % msg.playername;
 
     playerInfos[playerID].name = msg.playername;
@@ -1119,6 +1164,10 @@ bool GameServer::onGameMessage(const GameMessage_Player_Portrait& msg)
     if(playerID < 0)
         return true;
     if(msg.playerPortraitIndex >= Portraits.size())
+        return true;
+
+    const GameServerPlayer* sender = getNetworkPlayer(msg.senderPlayerID);
+    if(sender && !sender->isActive() && playerInfos[playerID].ps != PlayerState::Free)
         return true;
 
     LOG.writeToFile("CLIENT%d >>> SERVER: NMS_PLAYER_PORTRAIT(%u)\n") % playerID % msg.playerPortraitIndex;
@@ -1286,21 +1335,27 @@ bool GameServer::onGameMessage(const GameMessage_Map_Checksum& msg)
     } else
     {
         JoinPlayerInfo& playerInfo = playerInfos[msg.senderPlayerID];
-        // Used? Then we got this twice or some error happened. Remove him
-        if(playerInfo.isUsed())
+        const bool isHostSpectatingSavegame =
+          mapinfo.type == MapType::Savegame && playerInfo.isHost && playerInfo.ps != PlayerState::Free
+          && playerInfo.ps != PlayerState::Occupied;
+        // Already active or invalid slot state? Remove him
+        if(player->isActive() || (!isHostSpectatingSavegame && playerInfo.ps != PlayerState::Free))
             kickPlayer(msg.senderPlayerID, KickReason::InvalidMsg, __LINE__);
         else
         {
-            // Inform others about a new player
-            sendToAll(GameMessage_Player_New(msg.senderPlayerID, playerInfo.name));
+            if(!isHostSpectatingSavegame)
+            {
+                // Inform others about a new player
+                sendToAll(GameMessage_Player_New(msg.senderPlayerID, playerInfo.name));
 
-            LOG.writeToFile("SERVER >>> BROADCAST: NMS_PLAYER_NEW(%d, %s)\n") % unsigned(msg.senderPlayerID)
-              % playerInfo.name;
+                LOG.writeToFile("SERVER >>> BROADCAST: NMS_PLAYER_NEW(%d, %s)\n") % unsigned(msg.senderPlayerID)
+                  % playerInfo.name;
 
-            // Mark as used and assign a unique color
-            // Do this before sending the player list to avoid sending useless updates
-            playerInfo.ps = PlayerState::Occupied;
-            checkAndSetColor(msg.senderPlayerID, playerInfo.color, true);
+                // Mark as used and assign a unique color
+                // Do this before sending the player list to avoid sending useless updates
+                playerInfo.ps = PlayerState::Occupied;
+                checkAndSetColor(msg.senderPlayerID, playerInfo.color, true);
+            }
 
             // Send remaining data and mark as active
             player->sendMsgAsync(new GameMessage_Server_Name(config.gamename));
