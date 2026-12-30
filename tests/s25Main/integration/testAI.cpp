@@ -15,6 +15,7 @@
 #include "buildings/nobUsual.h"
 #include "factories/AIFactory.h"
 #include "factories/BuildingFactory.h"
+#include "figures/nofPassiveSoldier.h"
 #include "helpers/EnumRange.h"
 #include "helpers/containerUtils.h"
 #include "network/GameMessage_Chat.h"
@@ -1236,6 +1237,667 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_ScalesQuarriesRapidlyWhenGraniteAbundant, Sm
     }
 
     BOOST_TEST(maxQuarries >= 3u);
+}
+
+using SmartFairLargeWorldFixture = WorldWithGCExecution<1, 64, 64>;
+
+namespace {
+nobMilitary* createOccupiedMilitary(GameWorld& world, unsigned char playerId, BuildingType bt, MapPoint pos,
+                                    unsigned rank)
+{
+    auto* mil = static_cast<nobMilitary*>(
+      BuildingFactory::createBuilding(world, bt, pos, playerId, Nation::Romans));
+    const Job job = (rank == 4u) ? Job::General : Job::Private;
+    auto& soldier = world.addFigure(pos, std::make_unique<nofPassiveSoldier>(pos, playerId, mil, mil, rank));
+    mil->gotWorker(job, soldier);
+    soldier.walkToGoal();
+    return mil;
+}
+} // namespace
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_CouplesSmelterAndArmoryWithFirstIronMine, SmartFairFoodWorldFixture)
+{
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(7, 5)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-7, 5)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    const DescIdx<TerrainDesc> mineableTerrain = getMineableTerrain(world.getDescription());
+    const MapPoint mountainCenter = world.makeMapPoint(hqPos + Position(0, -8));
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(mountainCenter, 4))
+    {
+        MapNode& node = world.getNodeWriteable(pt);
+        node.t1 = node.t2 = mineableTerrain;
+    }
+    const auto addOreSign = [&](Position offset, ResourceType rt) {
+        const MapPoint p = world.makeMapPoint(mountainCenter + offset);
+        world.getNodeWriteable(p).resources = Resource(rt, 7);
+        world.setNO(p, new noSign(p, Resource(rt, 7)));
+    };
+    addOreSign(Position(-3, 0), ResourceType::Gold);
+    addOreSign(Position(0, 0), ResourceType::Coal);
+    addOreSign(Position(3, 0), ResourceType::Iron);
+    addOreSign(Position(0, -2), ResourceType::Coal);
+    world.initAfterLoad();
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 60;
+    inv[GoodType::Stones] = 40;
+    inv[GoodType::Coal] = 8;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    auto countTotal = [&](BuildingType bt) {
+        unsigned total = static_cast<unsigned>(blds.getBuildings(bt).size());
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == bt)
+                ++total;
+        }
+        return total;
+    };
+
+    std::optional<unsigned> ironMineGF;
+    std::optional<unsigned> smelterGF;
+    std::optional<unsigned> armoryGF;
+    unsigned oreMinesAtChainComplete = 0u;
+
+    for(unsigned gf = 0; gf < 15000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        if(!ironMineGF.has_value() && countTotal(BuildingType::IronMine) >= 1u)
+            ironMineGF = gf;
+        if(!smelterGF.has_value() && countTotal(BuildingType::Ironsmelter) >= 1u)
+            smelterGF = gf;
+        if(!armoryGF.has_value() && countTotal(BuildingType::Armory) >= 1u)
+            armoryGF = gf;
+
+        if(ironMineGF.has_value() && smelterGF.has_value() && armoryGF.has_value())
+        {
+            oreMinesAtChainComplete = countTotal(BuildingType::GoldMine) + countTotal(BuildingType::CoalMine)
+                                      + countTotal(BuildingType::IronMine);
+            break;
+        }
+    }
+
+    BOOST_TEST_REQUIRE(ironMineGF.has_value());
+    BOOST_TEST_REQUIRE(smelterGF.has_value());
+    BOOST_TEST_REQUIRE(armoryGF.has_value());
+    BOOST_TEST(*smelterGF <= *ironMineGF + 150u);
+    BOOST_TEST(*armoryGF <= *ironMineGF + 150u);
+    BOOST_TEST(oreMinesAtChainComplete <= 6u);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_WeaponFocusActivatesWithBacklandPrivateAndScalesPastSixMines,
+                        SmartFairLargeWorldFixture)
+{
+    const DescIdx<TerrainDesc> mineableTerrain = getMineableTerrain(world.getDescription());
+    const MapPoint mountainCenter = world.makeMapPoint(hqPos + Position(0, -10));
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(mountainCenter, 6))
+    {
+        MapNode& node = world.getNodeWriteable(pt);
+        node.t1 = node.t2 = mineableTerrain;
+    }
+    std::vector<MapPoint> signPts;
+    const auto addOreSign = [&](Position offset, ResourceType rt) {
+        const MapPoint p = world.makeMapPoint(mountainCenter + offset);
+        world.getNodeWriteable(p).resources = Resource(rt, 7);
+        world.setNO(p, new noSign(p, Resource(rt, 7)));
+        signPts.push_back(p);
+    };
+    addOreSign(Position(-4, -2), ResourceType::Gold);
+    addOreSign(Position(-2, -2), ResourceType::Gold);
+    addOreSign(Position(0, -2), ResourceType::Iron);
+    addOreSign(Position(2, -2), ResourceType::Iron);
+    addOreSign(Position(4, -2), ResourceType::Iron);
+    addOreSign(Position(-4, 0), ResourceType::Coal);
+    addOreSign(Position(-2, 0), ResourceType::Coal);
+    addOreSign(Position(0, 0), ResourceType::Coal);
+    addOreSign(Position(2, 0), ResourceType::Coal);
+    addOreSign(Position(4, 0), ResourceType::Coal);
+    addOreSign(Position(-3, 2), ResourceType::Iron);
+    addOreSign(Position(0, 2), ResourceType::Coal);
+    addOreSign(Position(3, 2), ResourceType::Coal);
+
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(0, 17)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(8, 6)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    // Real occupied military territory covering the entire mountain and southern economy zone
+    createOccupiedMilitary(world, curPlayer, BuildingType::Fortress, world.makeMapPoint(hqPos + Position(-9, -10)),
+                           4u);
+    createOccupiedMilitary(world, curPlayer, BuildingType::Fortress, world.makeMapPoint(hqPos + Position(9, -10)), 4u);
+    createOccupiedMilitary(world, curPlayer, BuildingType::Fortress, world.makeMapPoint(hqPos + Position(0, 10)), 4u);
+    // Peaceful backland Barracks holding 1 Private (previously prevented totalNonGenerals == 0 forever)
+    createOccupiedMilitary(world, curPlayer, BuildingType::Barracks, world.makeMapPoint(hqPos + Position(8, 0)), 0u);
+
+    // Pre-build basic economy and 3 complete bread chains inside real owned territory
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter, world.makeMapPoint(hqPos + Position(-2, 14)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter, world.makeMapPoint(hqPos + Position(2, 14)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Sawmill, world.makeMapPoint(hqPos + Position(0, 5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Quarry, world.makeMapPoint(hqPos + Position(6, 5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(-6, 1)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(-8, 5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(-6, 5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(-4, 5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(-6, 13)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(-6, 9)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(-4, 9)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(-2, 7)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(6, 13)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(6, 9)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(4, 9)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(2, 7)), curPlayer,
+                                    Nation::Romans);
+
+    world.initAfterLoad();
+
+    unsigned mineableSignCount = 0u;
+    for(const MapPoint pt : signPts)
+    {
+        if(world.getBQ(pt, curPlayer) == BuildingQuality::Mine)
+            ++mineableSignCount;
+    }
+    BOOST_TEST_REQUIRE(mineableSignCount >= 8u);
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 120;
+    inv[GoodType::Stones] = 120;
+    inv[GoodType::Fish] = 30;
+    inv[GoodType::Bread] = 30;
+    inv[GoodType::Meat] = 30;
+    inv[GoodType::Coal] = 20;
+    inv[GoodType::IronOre] = 20;
+    inv[GoodType::Coins] = 8;
+    inv[GoodType::Sword] = 0;
+    inv[GoodType::ShieldRomans] = 0;
+    inv[GoodType::Beer] = 0;
+    inv[Job::Private] = 4;
+    inv[Job::General] = 25;
+    inv[Job::Builder] = 12;
+    inv[Job::Miner] = 14;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    auto countTotal = [&](BuildingType bt) {
+        unsigned total = static_cast<unsigned>(blds.getBuildings(bt).size());
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == bt)
+                ++total;
+        }
+        return total;
+    };
+
+    unsigned maxOreMines = 0u;
+    unsigned maxIronMines = 0u;
+    unsigned maxSmelters = 0u;
+    unsigned maxArmories = 0u;
+
+    for(unsigned gf = 0; gf < 16000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        const unsigned ironCount = countTotal(BuildingType::IronMine);
+        const unsigned oreCount = countTotal(BuildingType::GoldMine) + countTotal(BuildingType::CoalMine) + ironCount;
+        const unsigned smelterCount = countTotal(BuildingType::Ironsmelter);
+        const unsigned armoryCount = countTotal(BuildingType::Armory);
+        maxOreMines = std::max(maxOreMines, oreCount);
+        maxIronMines = std::max(maxIronMines, ironCount);
+        maxSmelters = std::max(maxSmelters, smelterCount);
+        maxArmories = std::max(maxArmories, armoryCount);
+
+        if(maxOreMines >= 7u && maxIronMines >= 2u && maxSmelters >= 2u && maxArmories >= 2u)
+            break;
+    }
+
+    BOOST_TEST(maxOreMines >= 7u);
+    BOOST_TEST(maxIronMines >= 2u);
+    BOOST_TEST(maxSmelters >= 2u);
+    BOOST_TEST(maxArmories >= 2u);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_ReconnectsDisconnectedStorehousesViaDetour, SmartFairLargeWorldFixture)
+{
+    const DescIdx<TerrainDesc> waterTerrain = getWaterTerrain(world.getDescription());
+    RTTR_FOREACH_PT(MapPoint, world.getSize())
+    {
+        world.setOwner(pt, curPlayer + 1);
+        MapNode& node = world.getNodeWriteable(pt);
+        std::fill(node.boundary_stones.begin(), node.boundary_stones.end(), 0);
+    }
+
+    // Horizontal water barrier between HQ and Storehouse #2 forcing a detour > 45 tiles around either end
+    for(int dx = -24; dx <= 24; ++dx)
+    {
+        for(int dy = -6; dy <= -5; ++dy)
+        {
+            const MapPoint wPt = world.makeMapPoint(hqPos + Position(dx, dy));
+            MapNode& node = world.getNodeWriteable(wPt);
+            node.t1 = node.t2 = waterTerrain;
+        }
+    }
+
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(4, -14)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+
+    const MapPoint wh2Pos = world.makeMapPoint(hqPos + Position(0, -10));
+    auto* wh2 = static_cast<nobBaseWarehouse*>(
+      BuildingFactory::createBuilding(world, BuildingType::Storehouse, wh2Pos, curPlayer, Nation::Romans));
+    BuildingFactory::createBuilding(world, BuildingType::Sawmill, world.makeMapPoint(hqPos + Position(4, 2)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter, world.makeMapPoint(wh2Pos + Position(3, -2)),
+                                    curPlayer, Nation::Romans);
+    world.initAfterLoad();
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    BOOST_TEST_REQUIRE(wh2 != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 40;
+    inv[GoodType::Stones] = 40;
+    hq->addToInventory(inv, true);
+
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+    bool reconnected = false;
+    for(unsigned gf = 0; gf < 1500;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        if(hq->getFlag() && wh2->getFlag() && ai->getAIInterface().findPathOnRoads(*hq->getFlag(), *wh2->getFlag()))
+        {
+            reconnected = true;
+            break;
+        }
+    }
+
+    BOOST_TEST(reconnected);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_RebuildsWoodcutterInHQHalfWhenCutOffFromWoodcutters, SmartFairLargeWorldFixture)
+{
+    const DescIdx<TerrainDesc> waterTerrain = getWaterTerrain(world.getDescription());
+    const unsigned barrierX = static_cast<unsigned>(hqPos.x) + 10u;
+
+    RTTR_FOREACH_PT(MapPoint, world.getSize())
+    {
+        world.setOwner(pt, curPlayer + 1);
+        MapNode& node = world.getNodeWriteable(pt);
+        std::fill(node.boundary_stones.begin(), node.boundary_stones.end(), 0);
+        if(pt.x >= barrierX && pt.x < barrierX + 3u)
+            node.t1 = node.t2 = waterTerrain;
+    }
+
+    // Trees on HQ half and on the cut-off island
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-6, 4)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    const MapPoint islandCenter =
+      world.makeMapPoint(Position(static_cast<int>(barrierX + 10u), static_cast<int>(hqPos.y)));
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(islandCenter + Position(5, 0)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+
+    // HQ half has a Sawmill, while all 3 existing Woodcutters sit on the unreachable water-separated island
+    auto* sm = static_cast<nobUsual*>(BuildingFactory::createBuilding(
+      world, BuildingType::Sawmill, world.makeMapPoint(hqPos + Position(3, 2)), curPlayer, Nation::Romans));
+    BuildingFactory::createBuilding(world, BuildingType::Storehouse, islandCenter, curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter,
+                                    world.makeMapPoint(islandCenter + Position(3, -3)), curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter,
+                                    world.makeMapPoint(islandCenter + Position(3, 3)), curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter,
+                                    world.makeMapPoint(islandCenter + Position(7, 3)), curPlayer, Nation::Romans);
+    world.initAfterLoad();
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    BOOST_TEST_REQUIRE(sm != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 30;
+    inv[GoodType::Stones] = 30;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    bool builtHqHalfWoodcutter = false;
+    for(unsigned gf = 0; gf < 1200;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        for(const nobUsual* wc : blds.getBuildings(BuildingType::Woodcutter))
+        {
+            if(wc && wc->getPos().x < barrierX)
+            {
+                builtHqHalfWoodcutter = true;
+                break;
+            }
+        }
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Woodcutter && site->getPos().x < barrierX)
+            {
+                builtHqHalfWoodcutter = true;
+                break;
+            }
+        }
+        if(builtHqHalfWoodcutter)
+            break;
+    }
+
+    BOOST_TEST(builtHqHalfWoodcutter);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsPermanentSpacedWatchtowers, SmartFairLargeWorldFixture)
+{
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-6, 8)), 2))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-8, -7)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+
+    // 6 real occupied Barracks forming a large, continuous territory requiring spaced Watchtowers
+    for(const Position offset : {Position(12, 0), Position(0, -12), Position(-12, 0), Position(0, 12),
+                                 Position(22, 0), Position(0, -22)})
+    {
+        createOccupiedMilitary(world, curPlayer, BuildingType::Barracks, world.makeMapPoint(hqPos + offset), 0u);
+    }
+
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter, world.makeMapPoint(hqPos + Position(-4, 5)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Woodcutter, world.makeMapPoint(hqPos + Position(-8, 5)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Sawmill, world.makeMapPoint(hqPos + Position(-2, 2)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Quarry, world.makeMapPoint(hqPos + Position(-6, -5)),
+                                    curPlayer, Nation::Romans);
+
+    // 4 complete food chains placed cleanly inside real owned HQ + (-12,0) + (0,12) territory
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(-15, 0)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(-16, 4)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(-13, 4)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(-10, 4)), curPlayer,
+                                    Nation::Romans);
+
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(-15, -5)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(-11, -3)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(-13, -7)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(-9, -3)), curPlayer,
+                                    Nation::Romans);
+
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(0, 16)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::PigFarm, world.makeMapPoint(hqPos + Position(-4, 15)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Slaughterhouse, world.makeMapPoint(hqPos + Position(-4, 12)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(-3, 17)), curPlayer,
+                                    Nation::Romans);
+
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(5, 14)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::PigFarm, world.makeMapPoint(hqPos + Position(4, 9)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Slaughterhouse, world.makeMapPoint(hqPos + Position(6, 11)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(2, 10)), curPlayer,
+                                    Nation::Romans);
+    world.initAfterLoad();
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    BOOST_TEST_REQUIRE(blds.getBuildings(BuildingType::Farm).size() == 4u);
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 120;
+    inv[GoodType::Stones] = 120;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    inv[Job::General] = 12;
+    inv[Job::Private] = 20;
+    inv[Job::Builder] = 10;
+    hq->addToInventory(inv, true);
+
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    const unsigned width = world.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+
+    std::unordered_set<unsigned> finishedWatchtowersSeen;
+    std::vector<MapPoint> watchtowerPositions;
+    bool watchtowerDemolished = false;
+    bool spacingViolated = false;
+
+    for(unsigned gf = 0; gf < 12000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        std::unordered_set<unsigned> liveFinishedWatchtowers;
+        std::vector<MapPoint> curWatchtowers;
+        for(const nobMilitary* mil : blds.getMilitaryBuildings())
+        {
+            if(!mil || mil->getBuildingType() != BuildingType::Watchtower)
+                continue;
+            const unsigned key = encode(mil->getPos());
+            liveFinishedWatchtowers.insert(key);
+            finishedWatchtowersSeen.insert(key);
+            curWatchtowers.push_back(mil->getPos());
+        }
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Watchtower)
+                curWatchtowers.push_back(site->getPos());
+        }
+
+        for(const unsigned prevKey : finishedWatchtowersSeen)
+        {
+            if(liveFinishedWatchtowers.find(prevKey) == liveFinishedWatchtowers.end())
+                watchtowerDemolished = true;
+        }
+
+        for(size_t i = 0u; i < curWatchtowers.size(); ++i)
+        {
+            for(size_t j = i + 1u; j < curWatchtowers.size(); ++j)
+            {
+                if(world.calcDistance(curWatchtowers[i], curWatchtowers[j]) < 15u)
+                    spacingViolated = true;
+            }
+        }
+        if(curWatchtowers.size() > watchtowerPositions.size())
+            watchtowerPositions = curWatchtowers;
+    }
+
+    BOOST_TEST(!watchtowerPositions.empty());
+    BOOST_TEST(!watchtowerDemolished);
+    BOOST_TEST(!spacingViolated);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_BuildsFarmAfterForestClearedAndInConqueredArea, SmartFairLargeWorldFixture)
+{
+    const MapPoint bridgePos = world.makeMapPoint(hqPos + Position(13, 0));
+    const MapPoint outpostPos = world.makeMapPoint(hqPos + Position(24, 0));
+    const MapPoint conqueredMeadow = world.makeMapPoint(hqPos + Position(28, 0));
+
+    // Forest around HQ so there is no clean farm meadow right next to HQ (only the distant conquered meadow)
+    for(const MapPoint& pt : world.getPointsInRadius(hqPos, 11))
+    {
+        if(world.calcDistance(pt, hqPos) <= 4u)
+            continue;
+        if(std::abs(int(pt.y) - int(hqPos.y)) <= 2 && pt.x > hqPos.x)
+            continue; // keep corridor clear
+        if(world.calcDistance(pt, world.makeMapPoint(hqPos + Position(-6, -4))) <= 2u)
+            continue; // keep quarry area clear
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noTree(pt, 0, 3));
+    }
+    for(const MapPoint& pt : world.getPointsInRadius(world.makeMapPoint(hqPos + Position(-6, -4)), 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    world.initAfterLoad();
+
+    // Real continuous occupied territory bridging HQ to the conquered Watchtower meadow (no pre-built roads)
+    createOccupiedMilitary(world, curPlayer, BuildingType::Guardhouse, bridgePos, 0u);
+    nobMilitary* outpost = createOccupiedMilitary(world, curPlayer, BuildingType::Watchtower, outpostPos, 0u);
+    BOOST_TEST_REQUIRE(world.getNode(world.makeMapPoint(hqPos + Position(18, 0))).owner == curPlayer + 1);
+    BOOST_TEST_REQUIRE(world.getBQ(conqueredMeadow, curPlayer) == BuildingQuality::Castle);
+
+    nobHQ* hq = world.getPlayer(0).getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 80;
+    inv[GoodType::Stones] = 80;
+    inv[GoodType::Scythe] = 10;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    hq->addToInventory(inv, true);
+
+    const GamePlayer& player = world.getPlayer(curPlayer);
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    bool outpostConnected = false;
+    bool farmBuiltInConqueredArea = false;
+
+    for(unsigned gf = 0; gf < 10000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        if(!outpostConnected && hq->getFlag() && outpost->getFlag()
+           && ai->getAIInterface().findPathOnRoads(*hq->getFlag(), *outpost->getFlag()))
+        {
+            outpostConnected = true;
+        }
+
+        for(const nobUsual* farm : blds.getBuildings(BuildingType::Farm))
+        {
+            if(farm && world.calcDistance(farm->getPos(), outpostPos) <= 12u)
+                farmBuiltInConqueredArea = true;
+        }
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Farm
+               && world.calcDistance(site->getPos(), outpostPos) <= 12u)
+            {
+                farmBuiltInConqueredArea = true;
+            }
+        }
+        if(outpostConnected && farmBuiltInConqueredArea)
+            break;
+    }
+
+    BOOST_TEST(outpostConnected);
+    BOOST_TEST(farmBuiltInConqueredArea);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

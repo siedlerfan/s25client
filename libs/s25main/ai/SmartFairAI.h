@@ -39,7 +39,8 @@ private:
         BorderStronghold,
         MountainExpansion,
         OffensiveExpansion,
-        AllDirectionExpansion
+        AllDirectionExpansion,
+        TerritoryDefenseWatchtower
     };
 
     struct BuildRequest
@@ -124,8 +125,11 @@ private:
 
         unsigned connectedFinishedSawmills = 0;
         unsigned connectedSawmillSites = 0;
+        unsigned connectedFinishedWoodcutters = 0;
+        unsigned connectedWoodcutters = 0;
         bool sawmillEmergency = false;
         bool needsEmergencySawmillSite = false;
+        bool needsEmergencyWoodcutter = false;
 
         unsigned getTotalMines() const { return coalMines + ironMines + graniteMines + goldMines; }
         unsigned getOreMines() const { return coalMines + ironMines + goldMines; }
@@ -288,6 +292,9 @@ private:
     bool needsBorderFortress(const EconomyState& eco) const;
     bool needsBorderWatchtower(const EconomyState& eco) const;
     bool hasValidBorderStrongholdSite(BuildingType type, const EconomyState& eco) const;
+    unsigned getMaxTerritoryWatchtowers(const EconomyState& eco) const;
+    bool needsTerritoryWatchtower(const EconomyState& eco) const;
+    bool hasValidTerritoryWatchtowerSite(const EconomyState& eco) const;
     ExpansionGainEstimate estimateNewClaimedTerritory(MapPoint pos, BuildingType type) const;
     bool isForwardEarlyWarningFortress(const nobMilitary* mil) const;
     bool canSafelyDemolishMilitary(const nobMilitary* mil) const;
@@ -313,6 +320,9 @@ private:
     bool connectFlagComponentToNetwork(const std::vector<const noFlag*>& islandFlags,
                                        const std::vector<const noFlag*>& mainFlags, unsigned maxLength,
                                        bool strictFarmCheck);
+    bool bridgeComponentViaOwnCorridor(const std::vector<const noFlag*>& islandFlags,
+                                       const std::vector<const noFlag*>& mainFlags, unsigned maxDirectRoadLen,
+                                       unsigned currentGF);
     void ensureBuildingSitesConnected(unsigned currentGF);
     void optimizeRoadFlags();
     void relieveCongestedRoadSegments();
@@ -427,6 +437,7 @@ private:
     std::unordered_map<unsigned, BuildingType> trackedActiveMines_;
     std::unordered_map<unsigned, LostMineSpot> lostMineSpots_;
     std::unordered_map<unsigned, unsigned> disconnectedSawmillFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> relayFlagProtectedUntilGF_;
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 
@@ -452,6 +463,8 @@ private:
     unsigned currentGF_ = 0u;
     unsigned lastMilitaryBuildGF_ = 0u;
     unsigned lastBorderFortressBuildGF_ = 0u;
+    unsigned lastWatchtowerBuildGF_ = 0u;
+    unsigned lastFarmRelocationGF_ = 0u;
     unsigned lastCatapultBuildGF_ = 0u;
     unsigned lastStorehouseBuildGF_ = 0u;
     unsigned lastMilitarySettingsGF_ = 0u;
