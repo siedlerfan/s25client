@@ -63,8 +63,16 @@ constexpr unsigned WEAPON_MAX_TOTAL_MINES = WEAPON_MAX_ORE_MINES + WEAPON_MAX_GR
 constexpr unsigned WEAPON_MAX_MINTS = 1u;
 constexpr unsigned WEAPON_TARGET_BREWERIES = 2u;
 
-// Stufe-2-Wirtschaftsskalierung auf grossen Karten / im langen Spiel (ab 7 produktiven Minen, bis 20 Erzminen)
-constexpr unsigned STAGE2_TRIGGER_PRODUCTIVE_MINES = 7u;
+// 3-stufige Wirtschaftsexpansion (1: Vorlauf/Anheizen, 2: Skalierung, 3: Vollausbau bis 20 Erzminen)
+constexpr unsigned ECO_STAGE1_TRIGGER_ORE_MINES = 4u;
+constexpr unsigned ECO_STAGE1_TRIGGER_FINISHED_FARMS = 2u;
+constexpr unsigned ECO_STAGE1_TRIGGER_PRODUCTIVE_MINES = 3u;
+constexpr unsigned ECO_STAGE2_TRIGGER_PRODUCTIVE_MINES = 5u;
+constexpr unsigned ECO_STAGE2_TRIGGER_ORE_MINES = 6u;
+constexpr unsigned ECO_STAGE2_TRIGGER_FINISHED_FARMS = 3u;
+constexpr unsigned ECO_STAGE3_TRIGGER_PRODUCTIVE_MINES = 7u;
+constexpr unsigned ECO_STAGE3_TRIGGER_ORE_MINES = 9u;
+constexpr unsigned ECO_STAGE3_TRIGGER_FINISHED_FARMS = 5u;
 constexpr unsigned SECOND_TRAINING_FORT_TRIGGER_PRODUCTIVE_MINES = 10u; // > 9 laufende Minen
 constexpr unsigned MAX_TRAINING_FORTRESSES_STAGE1 = 1u;
 constexpr unsigned MAX_TRAINING_FORTRESSES_STAGE2 = 2u;
@@ -79,11 +87,19 @@ constexpr unsigned STAGE2_NORMAL_TARGET_BREWERIES = 3u;
 constexpr unsigned STAGE2_WEAPON_TARGET_BREWERIES = 4u;
 constexpr unsigned STAGE2_MAX_STOREHOUSES = 10u;
 constexpr unsigned STAGE2_TARGET_DONKEY_BREEDERS = 2u;
-constexpr unsigned STAGE2_ORDER_SCYTHES = 5u;
-constexpr unsigned STAGE2_ORDER_PICKAXES = 10u;
-constexpr unsigned STAGE2_ORDER_ROLLINGPINS = 2u;
-constexpr unsigned STAGE2_ORDER_CLEAVERS = 2u;
-constexpr unsigned STAGE2_ORDER_HAMMERS = 4u;
+constexpr unsigned ECO_WAVE1_ORDER_SCYTHES = 2u;
+constexpr unsigned ECO_WAVE1_ORDER_PICKAXES = 3u;
+constexpr unsigned ECO_WAVE1_ORDER_ROLLINGPINS = 1u;
+constexpr unsigned ECO_WAVE1_ORDER_CLEAVERS = 0u;
+constexpr unsigned ECO_WAVE2_ORDER_SCYTHES = 2u;
+constexpr unsigned ECO_WAVE2_ORDER_PICKAXES = 4u;
+constexpr unsigned ECO_WAVE2_ORDER_ROLLINGPINS = 1u;
+constexpr unsigned ECO_WAVE2_ORDER_CLEAVERS = 1u;
+constexpr unsigned ECO_WAVE3_ORDER_SCYTHES = 1u;
+constexpr unsigned ECO_WAVE3_ORDER_PICKAXES = 3u;
+constexpr unsigned ECO_WAVE3_ORDER_ROLLINGPINS = 0u;
+constexpr unsigned ECO_WAVE3_ORDER_CLEAVERS = 1u;
+constexpr unsigned ECO_WAVE_MAX_HAMMERS = 3u;
 
 constexpr unsigned MAX_QUARRIES = 8u;
 constexpr unsigned MAX_EXTRA_CLEARING_WOODCUTTERS = 4u;
@@ -106,6 +122,12 @@ constexpr unsigned BORDER_FORTRESS_COOLDOWN_GF = 220u;
 constexpr unsigned BORDER_FORTRESS_COVER_RADIUS = 18u;
 constexpr unsigned BORDER_WATCHTOWER_COVER_RADIUS = 15u;
 constexpr unsigned GOLD_DEFENSE_COVER_RADIUS = 11u;
+constexpr unsigned GOLD_DEFENSE_HQ_COVER_RADIUS = 15u;
+constexpr unsigned GOLD_DEFENSE_TRAINING_COVER_RADIUS = 15u;
+constexpr unsigned GOLD_DEFENSE_FORWARD_BUFFER_RADIUS = 20u;
+constexpr unsigned GOLD_DEFENSE_FORWARD_BUFFER_MIN_ADVANCE = 3u;
+constexpr unsigned GOLD_DEFENSE_HQ_MIN_SPACING_FORT = 10u;
+constexpr unsigned GOLD_DEFENSE_HQ_MIN_SPACING_TOWER = 8u;
 constexpr unsigned GOLD_DEFENSE_SPOT_EXPIRY_GF = 24000u;
 constexpr unsigned STOREHOUSE_MIN_SPACING = 18u;
 constexpr unsigned STOREHOUSE_IDEAL_SPACING = 22u;
@@ -1134,8 +1156,14 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     {
         const EconomyState& planEco = getEco();
         planNextBuilding(planEco);
-        const bool fastPlan = isStage2EconomyUnlocked() && (lastPlannedSiteGF_ == gf || planEco.activeConstructionSites < 10u);
-        nextPlanGF_ = gf + (fastPlan ? 4u : 12u);
+        unsigned planInterval = 12u;
+        if(economyExpansionStage_ >= 3u)
+            planInterval = (lastPlannedSiteGF_ == gf || planEco.activeConstructionSites < 10u) ? 4u : 8u;
+        else if(economyExpansionStage_ == 2u)
+            planInterval = (lastPlannedSiteGF_ == gf || planEco.activeConstructionSites < 9u) ? 6u : 8u;
+        else if(economyExpansionStage_ == 1u)
+            planInterval = (lastPlannedSiteGF_ == gf || planEco.activeConstructionSites < 7u) ? 8u : 10u;
+        nextPlanGF_ = gf + planInterval;
     }
 
     if(gf >= nextStorehouseGF_)
@@ -1592,16 +1620,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
                                  + calcDeficit(eco.quarries, inv.people[Job::Stonemason]);
     const unsigned crucibleNeed = calcDeficit(eco.ironSmelters, inv.people[Job::IronFounder])
                                   + calcDeficit(eco.mints, inv.people[Job::Minter]);
-    const unsigned desiredBuilders =
-      economyExpansionActive_
-        ? std::min(10u, std::max(6u, eco.activeConstructionSites))
-        : ((eco.activeConstructionSites >= 6u)
-             ? 5u
-             : ((eco.activeConstructionSites >= 5u)
-                  ? 4u
-                  : ((eco.activeConstructionSites >= 4u)
-                       ? 3u
-                       : ((eco.activeConstructionSites >= 2u) ? 2u : (eco.activeConstructionSites > 0u ? 1u : 0u)))));
+    const unsigned desiredBuilders = getDesiredBuilderCount(eco);
     const unsigned desiredGeologists = hasAnyOwnedMineSpot() ? ((eco.militaryBuildings >= 4u) ? 2u : 1u) : 0u;
     const unsigned hammerNeed = calcDeficit(desiredBuilders, inv.people[Job::Builder])
                                 + calcDeficit(desiredGeologists, inv.people[Job::Geologist]);
@@ -1690,12 +1709,36 @@ void SmartFairAI::updateWeaponFocusMode(const EconomyState& eco)
 
 void SmartFairAI::updateEconomyExpansionStage(const EconomyState& eco)
 {
-    if(!economyExpansionActive_
-       && (eco.productiveMines >= STAGE2_TRIGGER_PRODUCTIVE_MINES
-           || (allGeneralsWeaponFocus_ && eco.productiveMines >= 6u)
-           || (eco.getOreMines() >= 8u && eco.productiveMines >= 6u)))
+    unsigned desiredStage = economyExpansionStage_;
+    if(desiredStage < 1u
+       && ((eco.getOreMines() >= ECO_STAGE1_TRIGGER_ORE_MINES
+            && eco.finishedFarms >= ECO_STAGE1_TRIGGER_FINISHED_FARMS)
+           || (eco.productiveMines >= ECO_STAGE1_TRIGGER_PRODUCTIVE_MINES
+               && (eco.ironSmelters >= 1u || eco.finishedFarms >= 2u))
+           || (allGeneralsWeaponFocus_ && eco.getOreMines() >= ECO_STAGE1_TRIGGER_ORE_MINES)))
     {
-        economyExpansionActive_ = true;
+        desiredStage = 1u;
+    }
+    if(desiredStage < 2u
+       && (eco.productiveMines >= ECO_STAGE2_TRIGGER_PRODUCTIVE_MINES
+           || (eco.getOreMines() >= ECO_STAGE2_TRIGGER_ORE_MINES
+               && eco.finishedFarms >= ECO_STAGE2_TRIGGER_FINISHED_FARMS)
+           || (allGeneralsWeaponFocus_ && eco.productiveMines >= 4u)))
+    {
+        desiredStage = 2u;
+    }
+    if(desiredStage < 3u
+       && (eco.productiveMines >= ECO_STAGE3_TRIGGER_PRODUCTIVE_MINES
+           || (eco.getOreMines() >= ECO_STAGE3_TRIGGER_ORE_MINES
+               && eco.finishedFarms >= ECO_STAGE3_TRIGGER_FINISHED_FARMS)
+           || (allGeneralsWeaponFocus_ && eco.productiveMines >= 6u)))
+    {
+        desiredStage = 3u;
+    }
+
+    if(desiredStage > economyExpansionStage_)
+    {
+        economyExpansionStage_ = desiredStage;
         reservedTrainingCastleSpotsValid_ = false;
         mainRoadSplitPointsValid_ = false;
         validSiteMemo_.clear();
@@ -1714,15 +1757,32 @@ void SmartFairAI::updateEconomyExpansionStage(const EconomyState& eco)
         nextMilitaryManageGF_ = std::min(nextMilitaryManageGF_, currentGF_);
     }
 
-    if(economyExpansionActive_ && !expansionToolBatchOrdered_ && !aii.getBuildings(BuildingType::Metalworks).empty())
-    {
+    if(economyExpansionStage_ > expansionToolWaveOrdered_ && !aii.getBuildings(BuildingType::Metalworks).empty())
         manageToolProduction(eco);
-    }
 }
 
-bool SmartFairAI::isStage2EconomyUnlocked() const
+unsigned SmartFairAI::getEconomyExpansionStage() const
 {
-    return economyExpansionActive_;
+    return economyExpansionStage_;
+}
+
+unsigned SmartFairAI::getDesiredBuilderCount(const EconomyState& eco) const
+{
+    if(economyExpansionStage_ >= 3u)
+        return std::min(10u, std::max(9u, eco.activeConstructionSites));
+    if(economyExpansionStage_ == 2u)
+        return std::min(9u, std::max(8u, eco.activeConstructionSites));
+    if(economyExpansionStage_ == 1u)
+        return std::min(7u, std::max(6u, eco.activeConstructionSites));
+    if(eco.activeConstructionSites >= 6u)
+        return 5u;
+    if(eco.activeConstructionSites >= 5u)
+        return 4u;
+    if(eco.activeConstructionSites >= 4u)
+        return 3u;
+    if(eco.activeConstructionSites >= 2u)
+        return 2u;
+    return (eco.activeConstructionSites > 0u) ? 1u : 0u;
 }
 
 unsigned SmartFairAI::getTotalToolsOrdered() const
@@ -1736,22 +1796,38 @@ unsigned SmartFairAI::getTotalToolsOrdered() const
 
 unsigned SmartFairAI::getTargetBreadChains() const
 {
-    return TARGET_BREAD_CHAINS + (isStage2EconomyUnlocked() ? STAGE2_EXTRA_BREAD_CHAINS : 0u);
+    if(economyExpansionStage_ >= 2u)
+        return TARGET_BREAD_CHAINS + STAGE2_EXTRA_BREAD_CHAINS;
+    if(economyExpansionStage_ == 1u)
+        return TARGET_BREAD_CHAINS + 1u;
+    return TARGET_BREAD_CHAINS;
 }
 
 unsigned SmartFairAI::getTargetMeatChains() const
 {
-    return TARGET_MEAT_CHAINS + (isStage2EconomyUnlocked() ? STAGE2_EXTRA_MEAT_CHAINS : 0u);
+    if(economyExpansionStage_ >= 3u)
+        return TARGET_MEAT_CHAINS + STAGE2_EXTRA_MEAT_CHAINS;
+    if(economyExpansionStage_ == 2u)
+        return TARGET_MEAT_CHAINS + 1u;
+    return TARGET_MEAT_CHAINS;
 }
 
 unsigned SmartFairAI::getMaxFarms() const
 {
-    return MAX_FARMS + (isStage2EconomyUnlocked() ? STAGE2_EXTRA_FARMS : 0u);
+    if(economyExpansionStage_ >= 3u)
+        return MAX_FARMS + STAGE2_EXTRA_FARMS;
+    if(economyExpansionStage_ == 2u)
+        return MAX_FARMS + 4u;
+    if(economyExpansionStage_ == 1u)
+        return MAX_FARMS + 2u;
+    return MAX_FARMS;
 }
 
 unsigned SmartFairAI::getMaxWells(const EconomyState& eco) const
 {
-    const unsigned wellCap = isStage2EconomyUnlocked() ? 16u : 8u;
+    const unsigned wellCap = (economyExpansionStage_ >= 3u)
+                               ? 16u
+                               : ((economyExpansionStage_ == 2u) ? 13u : ((economyExpansionStage_ == 1u) ? 10u : 8u));
     const unsigned needed = std::max(eco.mills, eco.bakeries) + std::max(eco.pigFarms, eco.slaughterhouses)
                             + eco.breweries + eco.donkeyBreeders;
     return std::min(wellCap, needed);
@@ -1765,19 +1841,25 @@ unsigned SmartFairAI::getTargetGoldMines() const
 unsigned SmartFairAI::getTargetIronMines() const
 {
     const unsigned base = allGeneralsWeaponFocus_ ? WEAPON_TARGET_IRON_MINES : NORMAL_TARGET_IRON_MINES;
-    return base + (isStage2EconomyUnlocked() ? STAGE2_EXTRA_IRON_MINES : 0u);
+    const unsigned extra = (economyExpansionStage_ >= 3u)
+                             ? STAGE2_EXTRA_IRON_MINES
+                             : ((economyExpansionStage_ == 2u) ? 2u : ((economyExpansionStage_ == 1u) ? 1u : 0u));
+    return base + extra;
 }
 
 unsigned SmartFairAI::getTargetCoalMines() const
 {
     const unsigned base = allGeneralsWeaponFocus_ ? WEAPON_TARGET_COAL_MINES : NORMAL_TARGET_COAL_MINES;
-    return base + (isStage2EconomyUnlocked() ? STAGE2_EXTRA_COAL_MINES : 0u);
+    const unsigned extra = (economyExpansionStage_ >= 3u)
+                             ? STAGE2_EXTRA_COAL_MINES
+                             : ((economyExpansionStage_ == 2u) ? 4u : ((economyExpansionStage_ == 1u) ? 2u : 0u));
+    return base + extra;
 }
 
 unsigned SmartFairAI::getMaxGraniteMines() const
 {
     const unsigned base = allGeneralsWeaponFocus_ ? WEAPON_MAX_GRANITE_MINES : NORMAL_MAX_GRANITE_MINES;
-    return isStage2EconomyUnlocked() ? std::max(base, 2u) : base;
+    return (economyExpansionStage_ >= 2u) ? std::max(base, 2u) : base;
 }
 
 unsigned SmartFairAI::getMaxOreMines() const
@@ -1810,8 +1892,10 @@ unsigned SmartFairAI::getMaxMints() const
 
 unsigned SmartFairAI::getTargetBreweries() const
 {
-    if(isStage2EconomyUnlocked())
+    if(economyExpansionStage_ >= 3u)
         return allGeneralsWeaponFocus_ ? STAGE2_WEAPON_TARGET_BREWERIES : STAGE2_NORMAL_TARGET_BREWERIES;
+    if(economyExpansionStage_ == 2u)
+        return allGeneralsWeaponFocus_ ? 3u : 2u;
     return allGeneralsWeaponFocus_ ? WEAPON_TARGET_BREWERIES : NORMAL_TARGET_BREWERIES;
 }
 
@@ -2143,9 +2227,9 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     if(const std::optional<BuildingType> replMine = selectUrgentMineReplacement(eco))
         return BuildRequest{*replMine};
 
-    // Stufe-2-Wirtschaftsskalierung: sobald 9 produktive Minen laufen, sofort eine Schlosserei fuer die Werkzeugwelle bauen
-    if(economyExpansionActive_ && eco.metalworks < 1u && (eco.ironSmelters >= 1u || eco.iron >= 1u) && eco.boards >= 4u
-       && canPlace(BuildingType::Metalworks))
+    // Stufe-1-Vorlauf: sofort eine Schlosserei fuer die gestuften Werkzeugwellen (zuerst Haemmer!) bauen
+    if(economyExpansionStage_ >= 1u && eco.metalworks < 1u && (eco.ironSmelters >= 1u || eco.iron >= 1u)
+       && eco.boards >= 4u && canPlace(BuildingType::Metalworks))
     {
         return BuildRequest{BuildingType::Metalworks};
     }
@@ -2289,10 +2373,11 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::MountainExpansion};
     }
 
-    // Holz- und Steinproduktion zuegig skalieren (inkl. Stufe-2-Bretter-Nachschub & Rodungs-Holzfaeller)
-    const unsigned woodTarget = (isStage2EconomyUnlocked() && eco.boards < 24u && !goldInfraPending) ? 6u : 4u;
-    const unsigned sawmillTarget = (isStage2EconomyUnlocked() && eco.boards < 24u && !goldInfraPending) ? 3u : 2u;
-    const unsigned foresterTarget = (isStage2EconomyUnlocked() && eco.boards < 24u && !goldInfraPending) ? 3u : 2u;
+    // Holz- und Steinproduktion proaktiv vor dem Materialengpass skalieren (ab Stufe 1 bei < 36 Brettern)
+    const bool scaleWood = (economyExpansionStage_ >= 1u && eco.boards < 36u && !goldInfraPending);
+    const unsigned woodTarget = scaleWood ? ((economyExpansionStage_ >= 2u || eco.boards < 24u) ? 6u : 5u) : 4u;
+    const unsigned sawmillTarget = scaleWood ? 3u : 2u;
+    const unsigned foresterTarget = scaleWood ? 3u : 2u;
     if(eco.woodcutters < woodTarget && canPlace(BuildingType::Woodcutter))
         return BuildRequest{BuildingType::Woodcutter};
     if(eco.sawmills < sawmillTarget && eco.woodcutters >= (eco.sawmills == 1u ? 3u : 5u)
@@ -2317,7 +2402,10 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     }
 
     // Rechtzeitiges, regelmaessig verteiltes Zwischenlager bei Expansion (2C: keine Steine vor erster Schutzburg binden)
-    const unsigned maxStorehouses = isStage2EconomyUnlocked() ? STAGE2_MAX_STOREHOUSES : MAX_STOREHOUSES;
+    const unsigned maxStorehouses =
+      (economyExpansionStage_ >= 3u)
+        ? STAGE2_MAX_STOREHOUSES
+        : ((economyExpansionStage_ == 2u) ? 8u : ((economyExpansionStage_ == 1u) ? 7u : MAX_STOREHOUSES));
     if((!awaitingFirstBorderFortress || eco.stones >= 14u) && eco.boards >= 8u && eco.stones >= 6u
        && eco.storehouses < maxStorehouses && needsForwardStorehouse() && canPlace(BuildingType::Storehouse))
     {
@@ -2392,14 +2480,14 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Ironsmelter};
     }
 
-    // Im Waffenfokus bzw. in Stufe 2 zusaetzliche Brauereien samt Brunnen mit den Waffenschmieden nachziehen
-    if((allGeneralsWeaponFocus_ || isStage2EconomyUnlocked()) && eco.breweries >= 1u && eco.breweries < targetBreweries
+    // Im Waffenfokus bzw. ab Stufe 2 zusaetzliche Brauereien samt Brunnen mit den Waffenschmieden nachziehen
+    if((allGeneralsWeaponFocus_ || economyExpansionStage_ >= 2u) && eco.breweries >= 1u && eco.breweries < targetBreweries
        && eco.farms >= eco.breweries * 2u && eco.bakeries >= 1u && eco.armories >= eco.breweries * 2u
        && canPlace(BuildingType::Brewery))
     {
         return BuildRequest{BuildingType::Brewery};
     }
-    if((allGeneralsWeaponFocus_ || isStage2EconomyUnlocked()) && eco.breweries >= 2u)
+    if((allGeneralsWeaponFocus_ || economyExpansionStage_ >= 2u) && eco.breweries >= 2u)
     {
         const unsigned targetTotalWells = getMaxWells(eco);
         if(eco.wells < targetTotalWells && canPlace(BuildingType::Well))
@@ -2414,8 +2502,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
         return BuildRequest{BuildingType::GraniteMine};
     }
 
-    // Schlosserei bei echtem Werkzeugmangel oder fuer die Stufe-2-Wirtschaftsskalierung bauen
-    if(eco.metalworks < 1 && (eco.toolShortage || economyExpansionActive_) && (eco.ironSmelters >= 1 || eco.iron >= 1)
+    // Schlosserei bei echtem Werkzeugmangel oder fuer die gestufte Wirtschaftsexpansion (ab Stufe 1) bauen
+    if(eco.metalworks < 1 && (eco.toolShortage || economyExpansionStage_ >= 1u) && (eco.ironSmelters >= 1 || eco.iron >= 1)
        && eco.boards >= 6 && canPlace(BuildingType::Metalworks))
     {
         return BuildRequest{BuildingType::Metalworks};
@@ -2436,7 +2524,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return BuildRequest{BuildingType::Barracks, MilitaryRole::AllDirectionExpansion};
     }
 
-    // Brauereien (1 normal, 2 im Waffenfokus, 3..4 in Stufe 2) + zugehoerige Brunnen nachziehen
+    // Brauereien (1 normal, 2 im Waffenfokus, 2..3 in Stufe 2, 3..4 in Stufe 3) + zugehoerige Brunnen nachziehen
     const unsigned finishedIronMines = static_cast<unsigned>(aii.getBuildings(BuildingType::IronMine).size());
     const unsigned finishedArmories = static_cast<unsigned>(aii.getBuildings(BuildingType::Armory).size());
     const bool wantsFirstBrewery =
@@ -2444,7 +2532,7 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
       && ((finishedArmories >= 1u) || (eco.armories >= 1u && (finishedIronMines >= 1u || eco.iron >= 2u))
           || (eco.hqSwords >= 5u && eco.hqShields >= 5u && eco.beer <= 2u));
     const bool wantsExtraBrewery =
-      (allGeneralsWeaponFocus_ || isStage2EconomyUnlocked()) && eco.breweries >= 1u && eco.farms >= eco.breweries * 2u
+      (allGeneralsWeaponFocus_ || economyExpansionStage_ >= 2u) && eco.breweries >= 1u && eco.farms >= eco.breweries * 2u
       && eco.bakeries >= 1u && eco.armories >= eco.breweries * 2u;
     if(((eco.breweries < 1u && wantsFirstBrewery) || wantsExtraBrewery) && eco.breweries < targetBreweries
        && canPlace(BuildingType::Brewery))
@@ -2512,8 +2600,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
             return pushReq;
     }
 
-    // In Stufe 2 die 4 zusaetzlichen Nahrungsketten & 5 zusaetzlichen Bauernhoefe frueh parallel zu den Zusatzminen hochziehen
-    if(isStage2EconomyUnlocked())
+    // Ab Stufe 1 die zusaetzlichen Nahrungsketten & Bauernhoefe frueh parallel zu den Zusatzminen hochziehen
+    if(economyExpansionStage_ >= 1u)
     {
         if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, getMaxFarms()))
             return step;
@@ -2557,8 +2645,8 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
 
     // Eselzucht (1 Basis, 2 in Stufe 2 bei hohem Warenaufkommen): verdoppelt Transportkapazitaet auf Hauptstrassen
     const unsigned targetDonkeyBreeders =
-      (isStage2EconomyUnlocked() && eco.farms >= 9u && eco.grain >= 8u) ? STAGE2_TARGET_DONKEY_BREEDERS
-                                                                        : TARGET_DONKEY_BREEDERS;
+      (economyExpansionStage_ >= 2u && eco.farms >= 9u && eco.grain >= 8u) ? STAGE2_TARGET_DONKEY_BREEDERS
+                                                                           : TARGET_DONKEY_BREEDERS;
     if(eco.donkeyBreeders < targetDonkeyBreeders && eco.farms >= 3u && eco.mills >= 2u && eco.wells >= 2u
        && eco.breweries >= 1u && eco.grain >= 5u && eco.boards >= 8u && eco.stones >= 6u
        && canPlace(DONKEY_BREEDER_TYPE))
@@ -2643,7 +2731,7 @@ unsigned SmartFairAI::getAllowedOreMines(const EconomyState& eco) const
 
     const unsigned maxOreMines = getMaxOreMines();
 
-    if(isStage2EconomyUnlocked())
+    if(economyExpansionStage_ >= 1u)
     {
         const unsigned totalBread = std::min(eco.mills, eco.bakeries);
         const unsigned totalMeat = std::min(eco.pigFarms, eco.slaughterhouses);
@@ -2666,6 +2754,8 @@ unsigned SmartFairAI::getAllowedOreMines(const EconomyState& eco) const
         }
         if(finishedChains >= 3u || foodCap >= 10u || totalChains >= 4u || eco.foodTotal >= 15u)
             return std::min(14u, maxOreMines);
+        if(finishedChains >= 2u || foodCap >= 8u || totalChains >= 3u)
+            return std::min(11u, maxOreMines);
     }
 
     const unsigned baseMaxOre = allGeneralsWeaponFocus_ ? WEAPON_MAX_ORE_MINES : NORMAL_MAX_ORE_MINES;
@@ -2951,7 +3041,9 @@ std::optional<BuildingType> SmartFairAI::selectIncompleteFoodChainStep(const Eco
 {
     const auto canPlace = [&](BuildingType bt) { return hasValidSiteForBuilding(bt, eco); };
     const unsigned extraConsumers = eco.breweries + eco.donkeyBreeders;
-    const unsigned wellCap = isStage2EconomyUnlocked() ? 16u : 8u;
+    const unsigned wellCap = (economyExpansionStage_ >= 3u)
+                               ? 16u
+                               : ((economyExpansionStage_ == 2u) ? 13u : ((economyExpansionStage_ == 1u) ? 10u : 8u));
 
     // Trio 1: Brotkette #1 (Muehle -> Baeckerei -> Brunnen), sobald Bauernhof #1 fertig ist
     if(eco.finishedFarms >= 1u || eco.mills >= 1u || eco.bakeries >= 1u)
@@ -3042,8 +3134,8 @@ std::optional<BuildingType> SmartFairAI::selectIncompleteFoodChainStep(const Eco
         }
     }
 
-    // Stufe 2: 4 zusaetzliche Nahrungsketten (Brot #3/#4 + Fleisch #3/#4) parallel fuer die 20-Minen-Wirtschaft
-    if(isStage2EconomyUnlocked())
+    // Ab Stufe 1 zusaetzliche Nahrungsketten (gestuft ueber getTargetBreadChains/getTargetMeatChains) parallel aufbauen
+    if(economyExpansionStage_ >= 1u)
     {
         const unsigned targetBread = getTargetBreadChains();
         const unsigned targetMeat = getTargetMeatChains();
@@ -3128,7 +3220,9 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectFoodChainStep(const 
     const unsigned maxStaffableFarms =
       canForgeScythes ? getMaxFarms() : std::max(2u, inv.people[Job::Farmer] + inv.goods[GoodType::Scythe] + 1u);
 
-    const unsigned maxParallelFarmSites = isStage2EconomyUnlocked() ? 5u : 2u;
+    const unsigned maxParallelFarmSites =
+      (economyExpansionStage_ >= 3u) ? 5u
+                                     : ((economyExpansionStage_ == 2u) ? 4u : ((economyExpansionStage_ == 1u) ? 3u : 2u));
     const unsigned activeFarmSites = (eco.farms > eco.finishedFarms) ? (eco.farms - eco.finishedFarms) : 0u;
     if(activeFarmSites >= maxParallelFarmSites)
         return std::nullopt;
@@ -3214,8 +3308,8 @@ std::optional<BuildingType> SmartFairAI::selectMineToBuild(const EconomyState& e
             }
         }
 
-        // Stufe-2-Zusatzminen: exakt +4 Eisen und +6 Kohle im Verhaeltnis 6:4 abwechselnd ausbauen
-        if(hasFoodForMines && isStage2EconomyUnlocked())
+        // Gestufte Zusatzminen: Eisen und Kohle im Verhaeltnis 6:4 abwechselnd ausbauen
+        if(hasFoodForMines && economyExpansionStage_ >= 1u)
         {
             const bool wantCoal = (eco.coalMines < targetCoal) && canPlaceMine(BuildingType::CoalMine);
             const bool wantIron = (eco.ironMines < targetIron) && canPlaceMine(BuildingType::IronMine);
@@ -3275,10 +3369,12 @@ bool SmartFairAI::hasValidSiteForBuilding(BuildingType bType, const EconomyState
 
 void SmartFairAI::planNextBuilding(const EconomyState& eco)
 {
-    // 4C: Erhoehter Baustellen-Durchsatz (3..6 Basis-Slots, bis 12 in Stufe 2 fuer schnelle 20-Minen-Skalierung)
-    const unsigned slotHardCap = isStage2EconomyUnlocked() ? 12u : 7u;
+    // 4C: Gestufter Baustellen-Durchsatz (3..6 Basis, 6..8 Stufe 1, 7..10 Stufe 2, 7..12 Stufe 3)
+    const unsigned slotHardCap = (economyExpansionStage_ >= 3u)
+                                   ? 12u
+                                   : ((economyExpansionStage_ == 2u) ? 10u : ((economyExpansionStage_ == 1u) ? 8u : 7u));
     unsigned maxParallelSites = (eco.woodcutters >= 1u && eco.sawmills >= 1u) ? 3u : 2u;
-    if(isStage2EconomyUnlocked())
+    if(economyExpansionStage_ >= 3u)
     {
         if(eco.boards >= 24u && eco.stones >= 16u)
             maxParallelSites = 12u;
@@ -3288,6 +3384,24 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
             maxParallelSites = 8u;
         else
             maxParallelSites = 7u;
+    } else if(economyExpansionStage_ == 2u)
+    {
+        if(eco.boards >= 20u && eco.stones >= 14u)
+            maxParallelSites = 10u;
+        else if(eco.boards >= 14u && eco.stones >= 10u)
+            maxParallelSites = 9u;
+        else if(eco.boards >= 10u && eco.stones >= 6u)
+            maxParallelSites = 8u;
+        else
+            maxParallelSites = 7u;
+    } else if(economyExpansionStage_ == 1u)
+    {
+        if(eco.boards >= 16u && eco.stones >= 10u)
+            maxParallelSites = 8u;
+        else if(eco.boards >= 10u && eco.stones >= 6u)
+            maxParallelSites = 7u;
+        else
+            maxParallelSites = 6u;
     } else if(eco.boards >= 20u && eco.stones >= 14u)
         maxParallelSites = 6u;
     else if(eco.boards >= 14u && eco.stones >= 10u)
@@ -3351,9 +3465,13 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
       && (eco.ironSmelters < 1u ? hasValidSiteForBuilding(BuildingType::Ironsmelter, eco)
                                 : hasValidSiteForBuilding(BuildingType::Armory, eco));
 
+    const bool wantsStage1Metalworks =
+      economyExpansionStage_ >= 1u && eco.metalworks < 1u && (eco.ironSmelters >= 1u || eco.iron >= 1u)
+      && eco.boards >= 4u && hasValidSiteForBuilding(BuildingType::Metalworks, eco);
+
     if(needsTrainingFort && (urgentTrainingWithMintOrGold || (eco.boards >= 4u && eco.stones >= 5u)))
         maxParallelSites = std::min(slotHardCap, std::max(maxParallelSites + 1u, 4u));
-    if(wantsFirstMintPair || wantsSecondTrainingFort || needsCoupledIronIndustry)
+    if(wantsFirstMintPair || wantsSecondTrainingFort || needsCoupledIronIndustry || wantsStage1Metalworks)
         maxParallelSites = std::min(slotHardCap, std::max(maxParallelSites + 1u, 4u));
 
     // Reservierter Zusatz-Slot fuer die Komplettierung einer aktiven Brot- oder Fleischkette (Trio sofort buendeln)
@@ -3363,8 +3481,8 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
     if(completingFoodChain && eco.boards >= 2u && eco.stones >= minStonesForFoodStep)
         maxParallelSites = std::min(slotHardCap, std::max(maxParallelSites + 1u, 4u));
 
-    // Reservierter Zusatz-Slot fuer fruehe bzw. Stufe-2-Bauernhoefe, damit die Nahrungsbasis nie stockt
-    if((eco.farms < 6u || isStage2EconomyUnlocked()) && eco.farms < getMaxFarms() && eco.boards >= 3u
+    // Reservierter Zusatz-Slot fuer fruehe bzw. Expansions-Bauernhoefe, damit die Nahrungsbasis nie stockt
+    if((eco.farms < 6u || economyExpansionStage_ >= 1u) && eco.farms < getMaxFarms() && eco.boards >= 3u
        && eco.stones >= 3u && hasValidSiteForBuilding(BuildingType::Farm, eco))
     {
         maxParallelSites = std::min(slotHardCap, std::max(maxParallelSites + 1u, 4u));
@@ -3442,6 +3560,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
       || targetType == BuildingType::Slaughterhouse || targetType == BuildingType::Well;
     const bool isHighPriorityBuild =
       isMineBuildingType(targetType) || targetType == BuildingType::Mint || targetType == BuildingType::Fortress
+      || (targetType == BuildingType::Metalworks && economyExpansionStage_ >= 1u && eco.metalworks < 1u)
       || (targetType == BuildingType::Ironsmelter && eco.ironSmelters < eco.ironMines)
       || (targetType == BuildingType::Armory && eco.armories < std::min(eco.ironMines, eco.ironSmelters))
       || (targetType == BuildingType::Watchtower
@@ -3449,7 +3568,7 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
               || targetRole == MilitaryRole::GoldDefense))
       || (isFoodTrioTarget && completingFoodChain && !(hasGoldMineSite && eco.boards < 6u))
       || (targetType == BuildingType::Farm
-          && (eco.farms < 6u || isStage2EconomyUnlocked() || eco.grain < 8u || eco.foodTotal < 12u)
+          && (eco.farms < 6u || economyExpansionStage_ >= 1u || eco.grain < 8u || eco.foodTotal < 12u)
           && !(hasGoldMineSite && eco.boards < 6u))
       || (targetType == BuildingType::Woodcutter
           && (eco.woodcutters < 2u || targetClearingWoodcutter || eco.needsEmergencyWoodcutter))
@@ -5461,7 +5580,9 @@ bool SmartFairAI::hasValidBorderStrongholdSite(BuildingType type, const EconomyS
 
 unsigned SmartFairAI::getMaxTerritoryWatchtowers(const EconomyState& eco) const
 {
-    const unsigned cap = isStage2EconomyUnlocked() ? 14u : 10u;
+    const unsigned cap = (economyExpansionStage_ >= 3u)
+                           ? 14u
+                           : ((economyExpansionStage_ == 2u) ? 12u : ((economyExpansionStage_ == 1u) ? 11u : 10u));
     return std::clamp(2u + eco.militaryBuildings / 3u, 3u, cap);
 }
 
@@ -5539,6 +5660,102 @@ bool SmartFairAI::hasValidTerritoryWatchtowerSite(const EconomyState& eco) const
     return hasValidSiteForBuilding(BuildingType::Watchtower, eco, MilitaryRole::TerritoryDefenseWatchtower);
 }
 
+bool SmartFairAI::isGoldDefenseAnchorCovered(MapPoint pt) const
+{
+    if(!pt.isValid())
+        return false;
+
+    if(countOwnStrongholdsNear(pt, GOLD_DEFENSE_COVER_RADIUS, true) > 0u)
+        return true;
+
+    // Nicht eigene neutrale Ex-Feind-Goldspots muessen weiterhin direkt im 11er-Radius gesichert werden
+    if(!aii.isOwnTerritory(pt))
+        return false;
+
+    const bool acuteFrontline = isFrontlineBuilding(pt);
+    if(!acuteFrontline)
+    {
+        if(const nobHQ* hq = aii.getHeadquarter();
+           hq && gwb.calcDistance(pt, hq->getPos()) <= GOLD_DEFENSE_HQ_COVER_RADIUS)
+        {
+            return true;
+        }
+
+        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        {
+            if(!mil || mil->isBeingCaptured() || mil->getBuildingType() != BuildingType::Fortress)
+                continue;
+            if(isTrainingFortressPos(mil->getPos())
+               && gwb.calcDistance(pt, mil->getPos()) <= GOLD_DEFENSE_TRAINING_COVER_RADIUS)
+            {
+                return true;
+            }
+        }
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(!site || site->getBuildingType() != BuildingType::Fortress)
+                continue;
+            const MapPoint sPos = site->getPos();
+            const bool isTrainingSite =
+              isTrainingFortressPos(sPos)
+              || (pendingReplacementTrainingPos_.has_value() && sPos == *pendingReplacementTrainingPos_);
+            if(isTrainingSite && gwb.calcDistance(pt, sPos) <= GOLD_DEFENSE_TRAINING_COVER_RADIUS)
+                return true;
+        }
+    }
+
+    const unsigned anchorEnemyMilDist = getLandDistanceToEnemyMilitary(pt);
+    const unsigned anchorEnemyBorderDist = getLandDistanceToEnemyBorder(pt);
+    const auto shieldsTowardEnemy = [&](MapPoint sPos) -> bool {
+        if(!sPos.isValid() || gwb.calcDistance(pt, sPos) > GOLD_DEFENSE_FORWARD_BUFFER_RADIUS)
+            return false;
+        if(anchorEnemyMilDist < LAND_DIST_INF)
+        {
+            const unsigned sEnemyMilDist = getLandDistanceToEnemyMilitary(sPos);
+            return sEnemyMilDist < LAND_DIST_INF
+                   && (sEnemyMilDist + GOLD_DEFENSE_FORWARD_BUFFER_MIN_ADVANCE) <= anchorEnemyMilDist;
+        }
+        if(anchorEnemyBorderDist < LAND_DIST_INF)
+        {
+            const unsigned sEnemyBorderDist = getLandDistanceToEnemyBorder(sPos);
+            return sEnemyBorderDist < LAND_DIST_INF
+                   && (sEnemyBorderDist + GOLD_DEFENSE_FORWARD_BUFFER_MIN_ADVANCE) <= anchorEnemyBorderDist;
+        }
+        return false;
+    };
+
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || mil->isBeingCaptured())
+            continue;
+        const BuildingType bt = mil->getBuildingType();
+        if(bt != BuildingType::Fortress && bt != BuildingType::Watchtower)
+            continue;
+        if(isTrainingFortressPos(mil->getPos()))
+            continue;
+        if(shieldsTowardEnemy(mil->getPos()))
+            return true;
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site)
+            continue;
+        const BuildingType bt = site->getBuildingType();
+        if(bt != BuildingType::Fortress && bt != BuildingType::Watchtower)
+            continue;
+        const MapPoint sPos = site->getPos();
+        if(isTrainingFortressPos(sPos)
+           || (pendingReplacementTrainingPos_.has_value() && sPos == *pendingReplacementTrainingPos_))
+        {
+            continue;
+        }
+        if(shieldsTowardEnemy(sPos))
+            return true;
+    }
+
+    return false;
+}
+
 std::vector<MapPoint> SmartFairAI::getUnfortifiedGoldDefenseAnchors() const
 {
     if(tickCtx_.goldDefenseAnchorsValid)
@@ -5551,7 +5768,7 @@ std::vector<MapPoint> SmartFairAI::getUnfortifiedGoldDefenseAnchors() const
     const auto addAnchor = [&](MapPoint pt) {
         if(!pt.isValid())
             return;
-        if(countOwnStrongholdsNear(pt, GOLD_DEFENSE_COVER_RADIUS, true) > 0u)
+        if(isGoldDefenseAnchorCovered(pt))
             return;
         for(const MapPoint existing : tickCtx_.goldDefenseAnchors)
         {
@@ -8074,16 +8291,7 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
                                 + calcDeficit(eco.quarries, inv.people[Job::Stonemason]);
     const unsigned crucibleDef = calcDeficit(eco.ironSmelters, inv.people[Job::IronFounder])
                                  + calcDeficit(eco.mints, inv.people[Job::Minter]);
-    const unsigned desiredBuilders =
-      economyExpansionActive_
-        ? std::min(10u, std::max(6u, eco.activeConstructionSites))
-        : ((eco.activeConstructionSites >= 6u)
-             ? 5u
-             : ((eco.activeConstructionSites >= 5u)
-                  ? 4u
-                  : ((eco.activeConstructionSites >= 4u)
-                       ? 3u
-                       : ((eco.activeConstructionSites >= 2u) ? 2u : (eco.activeConstructionSites > 0u ? 1u : 0u)))));
+    const unsigned desiredBuilders = getDesiredBuilderCount(eco);
     const unsigned desiredGeologists = hasAnyOwnedMineSpot() ? ((eco.militaryBuildings >= 4u) ? 2u : 1u) : 0u;
     const unsigned hammerDef = calcDeficit(desiredBuilders, inv.people[Job::Builder])
                                + calcDeficit(desiredGeologists, inv.people[Job::Geologist]);
@@ -8106,7 +8314,70 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
       conserveBoardsForSawmill && inv.people[Job::Carpenter] == 0u && inv.goods[GoodType::Saw] == 0u;
 
     const GamePlayer& self = gwb.getPlayer(aii.getPlayerId());
-    const bool triggerStage2Batch = economyExpansionActive_ && !expansionToolBatchOrdered_ && !conserveBoardsForSawmill;
+    const bool triggerExpansionWave = (economyExpansionStage_ > expansionToolWaveOrdered_) && !conserveBoardsForSawmill;
+    const unsigned builderReserveTarget =
+      (economyExpansionStage_ >= 3u) ? 9u
+                                     : ((economyExpansionStage_ == 2u) ? 8u : ((economyExpansionStage_ == 1u) ? 6u : 3u));
+
+    unsigned waveScythes = 0u;
+    unsigned wavePickAxes = 0u;
+    unsigned waveRollingpins = 0u;
+    unsigned waveCleavers = 0u;
+    unsigned waveHammers = 0u;
+    unsigned waveCrucibles = 0u;
+    unsigned waveTongs = 0u;
+    if(triggerExpansionWave)
+    {
+        for(unsigned wave = expansionToolWaveOrdered_ + 1u; wave <= economyExpansionStage_; ++wave)
+        {
+            if(wave == 1u)
+            {
+                waveScythes += ECO_WAVE1_ORDER_SCYTHES;
+                wavePickAxes += ECO_WAVE1_ORDER_PICKAXES;
+                waveRollingpins += ECO_WAVE1_ORDER_ROLLINGPINS;
+                waveCleavers += ECO_WAVE1_ORDER_CLEAVERS;
+            } else if(wave == 2u)
+            {
+                waveScythes += ECO_WAVE2_ORDER_SCYTHES;
+                wavePickAxes += ECO_WAVE2_ORDER_PICKAXES;
+                waveRollingpins += ECO_WAVE2_ORDER_ROLLINGPINS;
+                waveCleavers += ECO_WAVE2_ORDER_CLEAVERS;
+            } else if(wave == 3u)
+            {
+                waveScythes += ECO_WAVE3_ORDER_SCYTHES;
+                wavePickAxes += ECO_WAVE3_ORDER_PICKAXES;
+                waveRollingpins += ECO_WAVE3_ORDER_ROLLINGPINS;
+                waveCleavers += ECO_WAVE3_ORDER_CLEAVERS;
+            }
+        }
+
+        const unsigned targetBuilderCap =
+          (economyExpansionStage_ >= 3u) ? 10u : ((economyExpansionStage_ == 2u) ? 9u : 7u);
+        const unsigned currentBuilderCapacity =
+          inv.people[Job::Builder] + inv.goods[GoodType::Hammer] + self.getToolsOrdered(Tool::Hammer);
+        const unsigned hammerWaveCap =
+          std::min<unsigned>(6u, (economyExpansionStage_ - expansionToolWaveOrdered_) * ECO_WAVE_MAX_HAMMERS);
+        waveHammers =
+          std::min<unsigned>(hammerWaveCap,
+                             (targetBuilderCap > currentBuilderCapacity) ? (targetBuilderCap - currentBuilderCapacity) : 0u);
+
+        // Passende Schmelztiegel & Zangen gestuft fuer die zusaetzlichen Eisenschmelzen und Waffenschmieden mitbestellen
+        const unsigned stageTargetIron = getTargetIronMines();
+        const unsigned desiredCruciblesTotal = stageTargetIron + getMaxMints();
+        const unsigned currentCruciblesTotal = inv.goods[GoodType::Crucible] + inv.people[Job::IronFounder]
+                                               + inv.people[Job::Minter] + self.getToolsOrdered(Tool::Crucible);
+        const unsigned crucibleWaveCap =
+          (economyExpansionStage_ >= 3u) ? 6u : ((economyExpansionStage_ == 2u) ? 4u : 2u);
+        waveCrucibles = std::min<unsigned>(
+          crucibleWaveCap,
+          (desiredCruciblesTotal > currentCruciblesTotal) ? (desiredCruciblesTotal - currentCruciblesTotal) : 0u);
+
+        const unsigned desiredTongsTotal = stageTargetIron;
+        const unsigned currentTongsTotal =
+          inv.goods[GoodType::Tongs] + inv.people[Job::Armorer] + self.getToolsOrdered(Tool::Tongs);
+        waveTongs = std::min<unsigned>(
+          crucibleWaveCap, (desiredTongsTotal > currentTongsTotal) ? (desiredTongsTotal - currentTongsTotal) : 0u);
+    }
 
     if(conserveBoardsForSawmill)
     {
@@ -8117,7 +8388,7 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
     {
         const unsigned requiredSawmills = std::max(eco.sawmills, eco.sawmillEmergency ? 1u : 0u);
         w.tongs = calcWeight(GoodType::Tongs, calcDeficit(eco.armories, inv.people[Job::Armorer]), false);
-        w.hammer = calcWeight(GoodType::Hammer, hammerDef, inv.people[Job::Builder] < (economyExpansionActive_ ? 8u : 3u));
+        w.hammer = calcWeight(GoodType::Hammer, hammerDef, inv.people[Job::Builder] < builderReserveTarget);
         w.axe = calcWeight(GoodType::Axe, calcDeficit(eco.woodcutters, inv.people[Job::Woodcutter]), false);
         w.saw = calcWeight(GoodType::Saw, calcDeficit(requiredSawmills, inv.people[Job::Carpenter]), false);
         w.pickAxe = calcWeight(GoodType::PickAxe, pickAxeDef, true);
@@ -8129,20 +8400,20 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
         w.rollingpin = calcWeight(GoodType::Rollingpin, calcDeficit(eco.bakeries, inv.people[Job::Baker]), false);
         w.bow = calcWeight(GoodType::Bow, calcDeficit(eco.hunters, inv.people[Job::Hunter]), false);
 
-        // Solange gezielte Bestellungen offen sind, Nahrungswerkzeuge/Haemmer hoch und Hacken/Industriewerkzeuge solide gewichten
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::Scythe) > 0u)
+        // Solange Werkzeugwellen laufen, Bauarbeiter-Haemmer zuerst hoch gewichten, dann Nahrung/Hacken/Industrie
+        if(self.getToolsOrdered(Tool::Hammer) > 0u || (triggerExpansionWave && waveHammers > 0u))
+            w.hammer = std::max<uint8_t>(w.hammer, (inv.people[Job::Builder] < builderReserveTarget) ? 10u : 8u);
+        if(self.getToolsOrdered(Tool::Scythe) > 0u || (triggerExpansionWave && waveScythes > 0u))
             w.scythe = std::max<uint8_t>(w.scythe, 8u);
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::Rollingpin) > 0u)
+        if(self.getToolsOrdered(Tool::Rollingpin) > 0u || (triggerExpansionWave && waveRollingpins > 0u))
             w.rollingpin = std::max<uint8_t>(w.rollingpin, 8u);
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::Cleaver) > 0u)
+        if(self.getToolsOrdered(Tool::Cleaver) > 0u || (triggerExpansionWave && waveCleavers > 0u))
             w.cleaver = std::max<uint8_t>(w.cleaver, 8u);
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::Hammer) > 0u)
-            w.hammer = std::max<uint8_t>(w.hammer, 7u);
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::PickAxe) > 0u)
+        if(self.getToolsOrdered(Tool::PickAxe) > 0u || (triggerExpansionWave && wavePickAxes > 0u))
             w.pickAxe = std::max<uint8_t>(w.pickAxe, 6u);
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::Crucible) > 0u)
+        if(self.getToolsOrdered(Tool::Crucible) > 0u || (triggerExpansionWave && waveCrucibles > 0u))
             w.crucible = std::max<uint8_t>(w.crucible, 5u);
-        if(triggerStage2Batch || self.getToolsOrdered(Tool::Tongs) > 0u)
+        if(self.getToolsOrdered(Tool::Tongs) > 0u || (triggerExpansionWave && waveTongs > 0u))
             w.tongs = std::max<uint8_t>(w.tongs, 5u);
     }
 
@@ -8152,7 +8423,7 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
         maxWeight = std::max(maxWeight, val);
 
     bool orderedBatchNow = false;
-    if(triggerStage2Batch)
+    if(triggerExpansionWave)
     {
         ToolSettings s{};
         s[Tool::Tongs] = w.tongs;
@@ -8169,35 +8440,17 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
         s[Tool::Bow] = w.bow;
 
         helpers::EnumArray<int8_t, Tool> orderDelta{};
-        orderDelta[Tool::Scythe] = static_cast<int8_t>(STAGE2_ORDER_SCYTHES);
-        orderDelta[Tool::PickAxe] = static_cast<int8_t>(STAGE2_ORDER_PICKAXES);
-        orderDelta[Tool::Rollingpin] = static_cast<int8_t>(STAGE2_ORDER_ROLLINGPINS);
-        orderDelta[Tool::Cleaver] = static_cast<int8_t>(STAGE2_ORDER_CLEAVERS);
-        const unsigned currentBuilderCapacity = inv.goods[GoodType::Hammer] + inv.people[Job::Builder];
-        const unsigned orderHammers =
-          std::min<unsigned>(STAGE2_ORDER_HAMMERS, (10u > currentBuilderCapacity) ? (10u - currentBuilderCapacity) : 0u);
-        orderDelta[Tool::Hammer] = static_cast<int8_t>(orderHammers);
-
-        // Passende Schmelztiegel & Zangen fuer die zusaetzlichen Eisenschmelzen und Waffenschmieden mitbestellen
-        const unsigned stage2TargetIron =
-          (allGeneralsWeaponFocus_ ? WEAPON_TARGET_IRON_MINES : NORMAL_TARGET_IRON_MINES) + STAGE2_EXTRA_IRON_MINES;
-        const unsigned desiredCruciblesTotal = stage2TargetIron + getMaxMints();
-        const unsigned currentCruciblesTotal =
-          inv.goods[GoodType::Crucible] + inv.people[Job::IronFounder] + inv.people[Job::Minter];
-        const unsigned orderCrucibles = std::min<unsigned>(
-          6u, (desiredCruciblesTotal > currentCruciblesTotal) ? (desiredCruciblesTotal - currentCruciblesTotal) : 0u);
-
-        const unsigned desiredTongsTotal = stage2TargetIron;
-        const unsigned currentTongsTotal = inv.goods[GoodType::Tongs] + inv.people[Job::Armorer];
-        const unsigned orderTongs = std::min<unsigned>(
-          6u, (desiredTongsTotal > currentTongsTotal) ? (desiredTongsTotal - currentTongsTotal) : 0u);
-
-        orderDelta[Tool::Crucible] = static_cast<int8_t>(orderCrucibles);
-        orderDelta[Tool::Tongs] = static_cast<int8_t>(orderTongs);
+        orderDelta[Tool::Scythe] = static_cast<int8_t>(waveScythes);
+        orderDelta[Tool::PickAxe] = static_cast<int8_t>(wavePickAxes);
+        orderDelta[Tool::Rollingpin] = static_cast<int8_t>(waveRollingpins);
+        orderDelta[Tool::Cleaver] = static_cast<int8_t>(waveCleavers);
+        orderDelta[Tool::Hammer] = static_cast<int8_t>(waveHammers);
+        orderDelta[Tool::Crucible] = static_cast<int8_t>(waveCrucibles);
+        orderDelta[Tool::Tongs] = static_cast<int8_t>(waveTongs);
 
         if(aii.ChangeTools(s, orderDelta.data()))
         {
-            expansionToolBatchOrdered_ = true;
+            expansionToolWaveOrdered_ = economyExpansionStage_;
             orderedBatchNow = true;
             lastToolWeights_ = arr;
             toolSettingsApplied_ = true;
@@ -11792,9 +12045,49 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
         if(coveredAnchors == 0u || bestAnchorDist > GOLD_DEFENSE_COVER_RADIUS)
             return -1.0;
 
-        // Mindestabstand zu anderen eigenen Burgen/Wachtuermen einhalten
-        if(countOwnStrongholdsNear(pos, 7u, true) > 0u)
+        // Mindestabstand zu HQ sowie allen eigenen Burgen/Wachtuermen (inkl. Ausbildungsburgen, Baustellen & reservierter Slots) einhalten
+        if(const nobHQ* hq = aii.getHeadquarter())
+        {
+            const unsigned hqMinSpacing =
+              (type == BuildingType::Fortress) ? GOLD_DEFENSE_HQ_MIN_SPACING_FORT : GOLD_DEFENSE_HQ_MIN_SPACING_TOWER;
+            if(gwb.calcDistance(pos, hq->getPos()) < hqMinSpacing)
+                return -1.0;
+        }
+        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        {
+            if(!mil)
+                continue;
+            const BuildingType otherType = mil->getBuildingType();
+            if(otherType != BuildingType::Fortress && otherType != BuildingType::Watchtower)
+                continue;
+            if(gwb.calcDistance(pos, mil->getPos()) < getHardMinMilitarySpacing(type, otherType, frontline))
+                return -1.0;
+        }
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(!site)
+                continue;
+            const BuildingType otherType = site->getBuildingType();
+            if(otherType != BuildingType::Fortress && otherType != BuildingType::Watchtower)
+                continue;
+            if(gwb.calcDistance(pos, site->getPos()) < getHardMinMilitarySpacing(type, otherType, frontline))
+                return -1.0;
+        }
+        const unsigned trainingSlotMinSpacing = getHardMinMilitarySpacing(type, BuildingType::Fortress, frontline);
+        for(const TrainingFortSlot& slot : trainingForts_)
+        {
+            if(slot.pos.isValid() && gwb.calcDistance(pos, slot.pos) < trainingSlotMinSpacing)
+                return -1.0;
+        }
+        if(pendingReplacementTrainingPos_.has_value()
+           && (hasFortressSiteAt(*pendingReplacementTrainingPos_)
+               || findMilitaryFortressAt(*pendingReplacementTrainingPos_) != nullptr
+               || (currentGF_ >= pendingReplacementTrainingGF_
+                   && (currentGF_ - pendingReplacementTrainingGF_) < TRAINING_PIN_GRACE_GF))
+           && gwb.calcDistance(pos, *pendingReplacementTrainingPos_) < trainingSlotMinSpacing)
+        {
             return -1.0;
+        }
 
         double score = (type == BuildingType::Fortress) ? 185.0 : 145.0;
         score += static_cast<double>(GOLD_DEFENSE_COVER_RADIUS + 2u - bestAnchorDist) * 9.0;
@@ -12162,12 +12455,12 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSaw
       BuildingType::GoldMine,       BuildingType::CoalMine,       BuildingType::IronMine,
       BuildingType::Mint,           BuildingType::Fortress,       BuildingType::Watchtower,
       BuildingType::Woodcutter,     BuildingType::Sawmill,        BuildingType::Quarry,
-      BuildingType::Farm,           BuildingType::Ironsmelter,    BuildingType::Armory,
-      BuildingType::Fishery,        BuildingType::Hunter,         BuildingType::Mill,
-      BuildingType::Bakery,         BuildingType::PigFarm,        BuildingType::Slaughterhouse,
-      BuildingType::Well,           BuildingType::GraniteMine,    BuildingType::Storehouse,
-      BuildingType::Catapult,       BuildingType::Brewery,        BuildingType::Guardhouse,
-      BuildingType::Barracks,       BuildingType::Forester,       BuildingType::Metalworks,
+      BuildingType::Metalworks,     BuildingType::Farm,           BuildingType::Ironsmelter,
+      BuildingType::Armory,         BuildingType::Fishery,        BuildingType::Hunter,
+      BuildingType::Mill,           BuildingType::Bakery,         BuildingType::PigFarm,
+      BuildingType::Slaughterhouse, BuildingType::Well,           BuildingType::GraniteMine,
+      BuildingType::Storehouse,     BuildingType::Catapult,       BuildingType::Brewery,
+      BuildingType::Guardhouse,     BuildingType::Barracks,       BuildingType::Forester,
       DONKEY_BREEDER_TYPE,
     };
 
@@ -12176,11 +12469,11 @@ void SmartFairAI::applyBuildOrderIfNeeded(unsigned currentGF, bool prioritizeSaw
       BuildingType::Armory,         BuildingType::Brewery,        BuildingType::GoldMine,
       BuildingType::Mint,           BuildingType::Fortress,       BuildingType::Watchtower,
       BuildingType::Woodcutter,     BuildingType::Sawmill,        BuildingType::Quarry,
-      BuildingType::Farm,           BuildingType::Fishery,        BuildingType::Hunter,
-      BuildingType::Mill,           BuildingType::Bakery,         BuildingType::PigFarm,
-      BuildingType::Slaughterhouse, BuildingType::Well,           BuildingType::Storehouse,
-      BuildingType::Catapult,       BuildingType::Guardhouse,     BuildingType::Barracks,
-      BuildingType::Forester,       BuildingType::Metalworks,     DONKEY_BREEDER_TYPE,
+      BuildingType::Metalworks,     BuildingType::Farm,           BuildingType::Fishery,
+      BuildingType::Hunter,         BuildingType::Mill,           BuildingType::Bakery,
+      BuildingType::PigFarm,        BuildingType::Slaughterhouse, BuildingType::Well,
+      BuildingType::Storehouse,     BuildingType::Catapult,       BuildingType::Guardhouse,
+      BuildingType::Barracks,       BuildingType::Forester,       DONKEY_BREEDER_TYPE,
       BuildingType::GraniteMine,
     };
 
@@ -14680,8 +14973,8 @@ void SmartFairAI::refreshReservedTrainingCastleSpots() const
     // Solange noch nicht alle gewuenschten Hinterland-Ausbildungsburgen stehen (1 in Stufe 1, 2 ab Stufe 2),
     // 1-2 beste HQ-nahe Castle-Plaetze reservieren, damit Bauernhoefe, Foerster, Baracken und Strassen sie nicht verbauen
     const unsigned desiredTrainingSlots =
-      (secondTrainingFortUnlocked_ || economyExpansionActive_) ? MAX_TRAINING_FORTRESSES_STAGE2
-                                                               : MAX_TRAINING_FORTRESSES_STAGE1;
+      (secondTrainingFortUnlocked_ || economyExpansionStage_ >= 2u) ? MAX_TRAINING_FORTRESSES_STAGE2
+                                                                    : MAX_TRAINING_FORTRESSES_STAGE1;
     const bool needsReservedCastleSpot =
       (countDedicatedTrainingFortressesOrSites() < desiredTrainingSlots)
       || (hasFallbackTrainingFortress() && countSafeBacklandFortresses() < static_cast<unsigned>(trainingForts_.size()));

@@ -191,7 +191,8 @@ private:
     EconomyState analyzeEconomy() const;
     void updateWeaponFocusMode(const EconomyState& eco);
     void updateEconomyExpansionStage(const EconomyState& eco);
-    bool isStage2EconomyUnlocked() const;
+    unsigned getEconomyExpansionStage() const;
+    unsigned getDesiredBuilderCount(const EconomyState& eco) const;
     unsigned getTotalToolsOrdered() const;
     unsigned getTargetBreadChains() const;
     unsigned getTargetMeatChains() const;
@@ -300,6 +301,7 @@ private:
     unsigned getMaxTerritoryWatchtowers(const EconomyState& eco) const;
     bool needsTerritoryWatchtower(const EconomyState& eco) const;
     bool hasValidTerritoryWatchtowerSite(const EconomyState& eco) const;
+    bool isGoldDefenseAnchorCovered(MapPoint pt) const;
     std::vector<MapPoint> getUnfortifiedGoldDefenseAnchors() const;
     bool needsGoldDefenseStronghold(const EconomyState& eco) const;
     ExpansionGainEstimate estimateNewClaimedTerritory(MapPoint pos, BuildingType type) const;
@@ -642,8 +644,8 @@ private:
     bool buildOrderWeaponFocus_ = false;
     bool allGeneralsWeaponFocus_ = false;
     bool hasEverEnteredWeaponFocus_ = false;
-    bool economyExpansionActive_ = false;
-    bool expansionToolBatchOrdered_ = false;
+    unsigned economyExpansionStage_ = 0u;
+    unsigned expansionToolWaveOrdered_ = 0u;
 
     unsigned nextConnectGF_ = 0u;
     unsigned nextPlanGF_ = 0u;
