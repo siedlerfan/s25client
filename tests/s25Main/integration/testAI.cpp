@@ -33,6 +33,7 @@
 #include "gameTypes/Resource.h"
 #include "gameData/BuildingProperties.h"
 #include "gameData/MilitaryConsts.h"
+#include "gameData/SettingTypeConv.h"
 #include "gameData/WorldDescription.h"
 #include "rttr/test/random.hpp"
 #include <boost/test/unit_test.hpp>
@@ -2204,7 +2205,7 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_RemembersDepletedFishAreaAndDoesNotRebuildLo
 
     bool everBuiltFishery = false;
     MapPoint firstFisheryPos = MapPoint::invalid();
-    bool firstDemolished = false;
+    bool allDemolished = false;
     unsigned demolishedGF = 0u;
     bool rebuiltAfterDepletion = false;
 
@@ -2219,6 +2220,21 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_RemembersDepletedFishAreaAndDoesNotRebuildLo
         for(gc::GameCommandPtr& gc : aiGcs)
             gc->execute(world, curPlayer);
 
+        unsigned pondFisheriesOrSites = 0u;
+        for(const nobUsual* f : blds.getBuildings(BuildingType::Fishery))
+        {
+            if(f && world.calcDistance(f->getPos(), pondCenter) <= 10u)
+                ++pondFisheriesOrSites;
+        }
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Fishery
+               && world.calcDistance(site->getPos(), pondCenter) <= 10u)
+            {
+                ++pondFisheriesOrSites;
+            }
+        }
+
         if(!everBuiltFishery)
         {
             for(const nobUsual* f : blds.getBuildings(BuildingType::Fishery))
@@ -2230,28 +2246,17 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_RemembersDepletedFishAreaAndDoesNotRebuildLo
                     break;
                 }
             }
-        } else if(!firstDemolished)
+        } else if(!allDemolished)
         {
-            if(world.getNO(firstFisheryPos)->getType() != NodalObjectType::Building)
+            if(world.getNO(firstFisheryPos)->getType() != NodalObjectType::Building && pondFisheriesOrSites == 0u)
             {
-                firstDemolished = true;
+                allDemolished = true;
                 demolishedGF = em.getCurrentGF();
             }
         } else
         {
-            for(const nobUsual* f : blds.getBuildings(BuildingType::Fishery))
-            {
-                if(f && world.calcDistance(f->getPos(), pondCenter) <= 10u)
-                    rebuiltAfterDepletion = true;
-            }
-            for(const noBuildingSite* site : blds.getBuildingSites())
-            {
-                if(site && site->getBuildingType() == BuildingType::Fishery
-                   && world.calcDistance(site->getPos(), pondCenter) <= 10u)
-                {
-                    rebuiltAfterDepletion = true;
-                }
-            }
+            if(pondFisheriesOrSites > 0u)
+                rebuiltAfterDepletion = true;
             if(em.getCurrentGF() - demolishedGF >= 2500u)
                 break;
         }
@@ -2290,7 +2295,7 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_RemembersDepletedFishAreaAndDoesNotRebuildLo
     }
 
     BOOST_TEST(everBuiltFishery);
-    BOOST_TEST(firstDemolished);
+    BOOST_TEST(allDemolished);
     BOOST_TEST(remainingW1Fish == 0u);
     BOOST_TEST(remainingDeepFish > 0u);
     BOOST_TEST(!rebuiltAfterDepletion);
@@ -2923,6 +2928,321 @@ BOOST_FIXTURE_TEST_CASE(SmartFairAI_GoldDefenseRespectsForwardBufferStronghold, 
         }
     }
     BOOST_TEST(duplicateStrongholdsNearGold == 0u);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_ThrottlesFisheriesToAvailableRodsAndNeverForgesRods, SmartFairLargeWorldFixture)
+{
+    ownEntireWorld(world, curPlayer);
+    setupBasicWoodEcoForSmartFair(world, curPlayer, hqPos);
+
+    const MapPoint graniteCenter = world.makeMapPoint(hqPos + Position(-10, 4));
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(graniteCenter, 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    BuildingFactory::createBuilding(world, BuildingType::Quarry, world.makeMapPoint(hqPos + Position(-7, 4)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Ironsmelter, world.makeMapPoint(hqPos + Position(5, 4)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Metalworks, world.makeMapPoint(hqPos + Position(8, 4)),
+                                    curPlayer, Nation::Romans);
+
+    // Long fresh fish coastline north of HQ with room for many well-spaced fisheries
+    const DescIdx<TerrainDesc> waterTerrain = getWaterTerrain(world.getDescription());
+    for(int dy = -14; dy <= -11; ++dy)
+    {
+        for(int dx = -20; dx <= 20; ++dx)
+        {
+            const MapPoint pt = world.makeMapPoint(hqPos + Position(dx, dy));
+            MapNode& node = world.getNodeWriteable(pt);
+            node.t1 = node.t2 = waterTerrain;
+            node.resources = Resource(ResourceType::Fish, 7);
+        }
+    }
+    world.initAfterLoad();
+
+    GamePlayer& player = world.getPlayer(curPlayer);
+    BOOST_TEST_REQUIRE(player.getToolPriority(Tool::RodAndLine) == 1u);
+
+    nobHQ* hq = player.getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::Normal);
+    inv[GoodType::Boards] = 60;
+    inv[GoodType::Stones] = 60;
+    inv[GoodType::Iron] = 30;
+    inv[GoodType::Fish] = 2;
+    inv[GoodType::Bread] = 2;
+    inv[GoodType::Meat] = 2;
+    inv[GoodType::Gold] = 0;
+    inv[GoodType::Coins] = 0;
+    inv[GoodType::RodAndLine] = 2;
+    inv[Job::Fisher] = 0;
+    inv[Job::Metalworker] = 1;
+    inv[Job::Builder] = 8;
+    inv[Job::Planer] = 4;
+    hq->addToInventory(inv, true);
+
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    auto countFisheriesAndSites = [&]() {
+        unsigned total = static_cast<unsigned>(blds.getBuildings(BuildingType::Fishery).size());
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Fishery)
+                ++total;
+        }
+        return total;
+    };
+
+    unsigned maxFisheries = 0u;
+    for(unsigned gf = 0; gf < 5000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        maxFisheries = std::max(maxFisheries, countFisheriesAndSites());
+    }
+
+    BOOST_TEST(maxFisheries == 2u);
+    BOOST_TEST(player.getToolPriority(Tool::RodAndLine) == 0u);
+    BOOST_TEST(player.getToolsOrdered(Tool::RodAndLine) == 0u);
+    BOOST_TEST(player.getInventory().people[Job::Fisher] + player.getInventory().goods[GoodType::RodAndLine] == 2u);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_CapsFisheriesAtNormalStartRodCountEvenWithALotRods, SmartFairLargeWorldFixture)
+{
+    ownEntireWorld(world, curPlayer);
+    setupBasicWoodEcoForSmartFair(world, curPlayer, hqPos);
+
+    const MapPoint graniteCenter = world.makeMapPoint(hqPos + Position(-10, 4));
+    for(const MapPoint& pt : world.getPointsInRadiusWithCenter(graniteCenter, 1))
+    {
+        if(!world.getNode(pt).obj)
+            world.setNO(pt, new noGranite(GraniteType::One, 5));
+    }
+    BuildingFactory::createBuilding(world, BuildingType::Quarry, world.makeMapPoint(hqPos + Position(-7, 4)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(-10, -3)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(-7, -3)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(-4, -4)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(-2, -5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Farm, world.makeMapPoint(hqPos + Position(10, -3)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Mill, world.makeMapPoint(hqPos + Position(7, -3)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Bakery, world.makeMapPoint(hqPos + Position(4, -4)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Well, world.makeMapPoint(hqPos + Position(2, -5)), curPlayer,
+                                    Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Ironsmelter, world.makeMapPoint(hqPos + Position(6, 4)),
+                                    curPlayer, Nation::Romans);
+    BuildingFactory::createBuilding(world, BuildingType::Metalworks, world.makeMapPoint(hqPos + Position(10, 4)),
+                                    curPlayer, Nation::Romans);
+
+    // Two long fresh fish coastlines (north and south) with room for 10+ well-spaced fisheries
+    const DescIdx<TerrainDesc> waterTerrain = getWaterTerrain(world.getDescription());
+    for(const std::pair<int, int>& range : {std::pair<int, int>{-15, -12}, std::pair<int, int>{16, 19}})
+    {
+        for(int dy = range.first; dy <= range.second; ++dy)
+        {
+            for(int dx = -22; dx <= 22; ++dx)
+            {
+                const MapPoint pt = world.makeMapPoint(hqPos + Position(dx, dy));
+                MapNode& node = world.getNodeWriteable(pt);
+                node.t1 = node.t2 = waterTerrain;
+                node.resources = Resource(ResourceType::Fish, 7);
+            }
+        }
+    }
+    world.initAfterLoad();
+
+    const unsigned normalStartRods = nobHQ::getStartInventory(StartWares::Normal)[GoodType::RodAndLine];
+    BOOST_TEST_REQUIRE(normalStartRods == 6u);
+
+    GamePlayer& player = world.getPlayer(curPlayer);
+    nobHQ* hq = player.getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    hq->clear();
+    GoodsAndPeopleCounts inv = nobHQ::getStartInventory(StartWares::ALot);
+    BOOST_TEST_REQUIRE(inv[GoodType::RodAndLine] == 12u);
+    inv[GoodType::Boards] = 70;
+    inv[GoodType::Stones] = 70;
+    inv[GoodType::Fish] = 2;
+    inv[GoodType::Bread] = 2;
+    inv[GoodType::Meat] = 2;
+    inv[Job::Builder] = 10;
+    inv[Job::Planer] = 6;
+    hq->addToInventory(inv, true);
+
+    const BuildingRegister& blds = player.getBuildingRegister();
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    auto countFisheriesAndSites = [&]() {
+        unsigned total = static_cast<unsigned>(blds.getBuildings(BuildingType::Fishery).size());
+        for(const noBuildingSite* site : blds.getBuildingSites())
+        {
+            if(site && site->getBuildingType() == BuildingType::Fishery)
+                ++total;
+        }
+        return total;
+    };
+
+    unsigned maxFisheries = 0u;
+    std::optional<unsigned> reachedCapGF;
+    for(unsigned gf = 0; gf < 10000;)
+    {
+        std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+        for(unsigned i = 0; i < 5; i++, gf++)
+        {
+            em.executeNextGF();
+            ai->runGF(em.getCurrentGF(), i == 0);
+        }
+        for(gc::GameCommandPtr& gc : aiGcs)
+            gc->execute(world, curPlayer);
+
+        const unsigned curFisheries = countFisheriesAndSites();
+        maxFisheries = std::max(maxFisheries, curFisheries);
+        if(curFisheries >= normalStartRods && !reachedCapGF.has_value())
+            reachedCapGF = em.getCurrentGF();
+        if(reachedCapGF.has_value() && em.getCurrentGF() - *reachedCapGF >= 2500u)
+            break;
+    }
+
+    BOOST_TEST(maxFisheries == normalStartRods);
+    BOOST_TEST(player.getToolPriority(Tool::RodAndLine) == 0u);
+    BOOST_TEST(player.getToolsOrdered(Tool::RodAndLine) == 0u);
+    BOOST_TEST(player.getInventory().people[Job::Fisher] + player.getInventory().goods[GoodType::RodAndLine] == 12u);
+}
+
+BOOST_FIXTURE_TEST_CASE(SmartFairAI_NeverPausesSawmillsAndBoostsWoodTransportBelow50WarehouseBoards,
+                        SmartFairLargeWorldFixture)
+{
+    ownEntireWorld(world, curPlayer);
+
+    // Restrict walkable terrain to a tight horizontal strip around Sawmill, HQ, and Storehouse so no extra sites exist
+    const DescIdx<TerrainDesc> unreachableTerrain = getUnreachableLandTerrain(world.getDescription());
+    const DescIdx<TerrainDesc> meadowT1 = world.getNode(hqPos).t1;
+    const DescIdx<TerrainDesc> meadowT2 = world.getNode(hqPos).t2;
+    const MapPoint storehousePos = world.makeMapPoint(hqPos + Position(3, 0));
+    const MapPoint sawmillPos = world.makeMapPoint(hqPos + Position(-3, 0));
+    RTTR_FOREACH_PT(MapPoint, world.getSize())
+    {
+        MapNode& node = world.getNodeWriteable(pt);
+        node.t1 = node.t2 = unreachableTerrain;
+    }
+    for(int dy = -1; dy <= 2; ++dy)
+    {
+        for(int dx = -4; dx <= 4; ++dx)
+        {
+            MapNode& node = world.getNodeWriteable(world.makeMapPoint(hqPos + Position(dx, dy)));
+            node.t1 = meadowT1;
+            node.t2 = meadowT2;
+        }
+    }
+
+    auto* storehouse = static_cast<nobBaseWarehouse*>(
+      BuildingFactory::createBuilding(world, BuildingType::Storehouse, storehousePos, curPlayer, Nation::Romans));
+    auto* sawmill = static_cast<nobUsual*>(
+      BuildingFactory::createBuilding(world, BuildingType::Sawmill, sawmillPos, curPlayer, Nation::Romans));
+    world.initAfterLoad();
+
+    const MapPoint hqFlagPos = world.getNeighbour(hqPos, Direction::SouthEast);
+    this->BuildRoad(hqFlagPos, false, {Direction::East, Direction::East, Direction::East});
+    this->BuildRoad(hqFlagPos, false, {Direction::West, Direction::West, Direction::West});
+
+    unsigned freeBuildingSpots = 0u;
+    RTTR_FOREACH_PT(MapPoint, world.getSize())
+    {
+        if(world.getBQ(pt, curPlayer) >= BuildingQuality::Hut)
+            ++freeBuildingSpots;
+    }
+    BOOST_TEST_REQUIRE(freeBuildingSpots == 0u);
+
+    GamePlayer& player = world.getPlayer(curPlayer);
+    nobHQ* hq = player.getHQ();
+    BOOST_TEST_REQUIRE(hq != nullptr);
+    BOOST_TEST_REQUIRE(storehouse != nullptr);
+    BOOST_TEST_REQUIRE(sawmill != nullptr);
+
+    auto runTicks = [&](unsigned numGfs, auto& ai) {
+        for(unsigned gf = 0; gf < numGfs;)
+        {
+            std::vector<gc::GameCommandPtr> aiGcs = ai->fetchGameCommands();
+            for(unsigned i = 0; i < 5 && gf < numGfs; i++, gf++)
+            {
+                em.executeNextGF();
+                ai->runGF(em.getCurrentGF(), i == 0);
+            }
+            for(gc::GameCommandPtr& gc : aiGcs)
+                gc->execute(world, curPlayer);
+        }
+    };
+
+    auto ai = std::make_unique<SmartFairAI>(curPlayer, world, AI::Level::Hard);
+
+    // Phase 1: HQ = 90 boards, Storehouse = 0 boards -> sawmill must stay enabled, wood transport stays standard
+    hq->clear();
+    storehouse->clear();
+    GoodsAndPeopleCounts p1Inv;
+    p1Inv[GoodType::Boards] = 90;
+    p1Inv[Job::Carpenter] = 1;
+    p1Inv[Job::Helper] = 10;
+    hq->addToInventory(p1Inv, true);
+
+    runTicks(300u, ai);
+    BOOST_TEST_REQUIRE(hq->getFlag() != nullptr);
+    BOOST_TEST_REQUIRE(storehouse->getFlag() != nullptr);
+    BOOST_TEST_REQUIRE(sawmill->getFlag() != nullptr);
+    BOOST_TEST_REQUIRE(ai->getAIInterface().findPathOnRoads(*hq->getFlag(), *sawmill->getFlag()));
+    BOOST_TEST_REQUIRE(ai->getAIInterface().findPathOnRoads(*hq->getFlag(), *storehouse->getFlag()));
+    BOOST_TEST_REQUIRE(hq->getNumRealWares(GoodType::Boards) + storehouse->getNumRealWares(GoodType::Boards) == 90u);
+    BOOST_TEST(!sawmill->isProductionDisabled());
+    BOOST_TEST(player.getTransportPriority(GoodType::Wood) == STD_TRANSPORT_PRIO[GoodType::Wood]);
+
+    // Phase 2: HQ = 30, Storehouse = 19 (sum 49 < 50), plus 25 non-warehouse boards (global >= 74)
+    //          -> wood transport MUST be boosted to highest priority (0) and sawmill stays enabled
+    hq->clear();
+    storehouse->clear();
+    GoodsAndPeopleCounts hqP2;
+    hqP2[GoodType::Boards] = 30;
+    hqP2[Job::Helper] = 10;
+    hq->addToInventory(hqP2, true);
+    GoodCounts shP2;
+    shP2[GoodType::Boards] = 19;
+    storehouse->addToInventory(shP2, true);
+    player.increaseInventoryWare(GoodType::Boards, 25);
+
+    BOOST_TEST_REQUIRE(hq->getNumRealWares(GoodType::Boards) + storehouse->getNumRealWares(GoodType::Boards) == 49u);
+    BOOST_TEST_REQUIRE(player.getInventory().goods[GoodType::Boards] >= 74u);
+
+    runTicks(200u, ai);
+    BOOST_TEST(hq->getNumRealWares(GoodType::Boards) + storehouse->getNumRealWares(GoodType::Boards) == 49u);
+    BOOST_TEST(player.getTransportPriority(GoodType::Wood) == 0u);
+    BOOST_TEST(!sawmill->isProductionDisabled());
+
+    // Phase 3: Add 1 board to Storehouse -> exact threshold 50 warehouse boards -> standard wood transport restored
+    GoodCounts oneBoard;
+    oneBoard[GoodType::Boards] = 1;
+    storehouse->addToInventory(oneBoard, true);
+    BOOST_TEST_REQUIRE(hq->getNumRealWares(GoodType::Boards) + storehouse->getNumRealWares(GoodType::Boards) == 50u);
+
+    runTicks(200u, ai);
+    BOOST_TEST(hq->getNumRealWares(GoodType::Boards) + storehouse->getNumRealWares(GoodType::Boards) == 50u);
+    BOOST_TEST(player.getTransportPriority(GoodType::Wood) == STD_TRANSPORT_PRIO[GoodType::Wood]);
+    BOOST_TEST(!sawmill->isProductionDisabled());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

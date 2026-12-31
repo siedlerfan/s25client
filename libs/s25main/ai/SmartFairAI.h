@@ -62,6 +62,7 @@ private:
     struct EconomyState
     {
         unsigned boards = 0;
+        unsigned warehouseBoards = 0;
         unsigned stones = 0;
         unsigned warehouseStones = 0;
         unsigned coal = 0;
@@ -260,6 +261,7 @@ private:
     bool needsEmergencyGraniteMine(const EconomyState& eco) const;
     unsigned getAccessibleGraniteCount() const;
     unsigned getDesiredQuarries(const EconomyState& eco) const;
+    unsigned getMaxAllowedFisheries() const;
     unsigned getDesiredFisheries(const EconomyState& eco) const;
     unsigned getDesiredHunters(const EconomyState& eco) const;
     bool hasActiveStorehouseSite() const;
@@ -322,6 +324,7 @@ private:
     void manageCatapults(const EconomyState& eco);
     void manageArmories(const EconomyState& eco);
     void manageToolProduction(const EconomyState& eco);
+    void manageTransportPriorities(const EconomyState& eco);
     void manageCoalAndSurplusConsumers(const EconomyState& eco);
     void manageStorehouses();
 
@@ -614,8 +617,9 @@ private:
     unsigned lastForestedMountainCount_ = 0u;
 
     bool mintsPaused_ = false;
-    bool sawmillsPaused_ = false;
     bool donkeyBreedersPaused_ = false;
+    bool transportSettingsApplied_ = false;
+    bool woodTransportBoosted_ = false;
     bool toolSettingsApplied_ = false;
     std::array<uint8_t, 12> lastToolWeights_ = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
 

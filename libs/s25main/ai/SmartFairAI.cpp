@@ -4,7 +4,9 @@
 
 #include "SmartFairAI.h"
 #include "GamePlayer.h"
+#include "GlobalGameSettings.h"
 #include "RoadSegment.h"
+#include "addons/const_addons.h"
 #include "buildings/noBaseBuilding.h"
 #include "buildings/noBuildingSite.h"
 #include "buildings/nobBaseMilitary.h"
@@ -17,6 +19,7 @@
 #include "figures/nofPassiveSoldier.h"
 #include "gameData/BuildingConsts.h"
 #include "gameData/MilitaryConsts.h"
+#include "gameData/SettingTypeConv.h"
 #include "gameData/TerrainDesc.h"
 #include "gameData/WorldDescription.h"
 #include "gameTypes/BuildingQuality.h"
@@ -103,7 +106,7 @@ constexpr unsigned ECO_WAVE_MAX_HAMMERS = 3u;
 
 constexpr unsigned MAX_QUARRIES = 8u;
 constexpr unsigned MAX_EXTRA_CLEARING_WOODCUTTERS = 4u;
-constexpr unsigned MAX_FISHERIES = 6u;
+constexpr unsigned WOOD_TRANSPORT_BOOST_BOARD_THRESHOLD = 50u;
 constexpr unsigned MAX_HUNTERS = 4u;
 constexpr unsigned MAX_FARMS = 8u;
 constexpr unsigned TARGET_BREAD_CHAINS = 2u;
@@ -1110,6 +1113,10 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     updateWeaponFocusMode(initEco);
     updateEconomyExpansionStage(initEco);
     applyBuildOrderIfNeeded(gf, initEco.connectedFinishedSawmills == 0u || initEco.sawmillEmergency);
+    if(!toolSettingsApplied_)
+        manageToolProduction(initEco);
+    if(!transportSettingsApplied_)
+        manageTransportPriorities(initEco);
 
     // Wartezeit fuer die Ausbildungsburg sofort erfassen (nicht erst alle 50 GF in updateTrainingFortress)
     if(wantsTrainingFortress(initEco) && !hasDedicatedTrainingFortressOrSite())
@@ -1128,15 +1135,11 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
           && (initEco.needsEmergencySawmillSite || initEco.connectedSawmillSites > 0u || initEco.boards <= 3u);
         const bool shouldThrottleMetalworks = initEco.boards < SAWMILL_EMERGENCY_METALWORKS_PAUSE_BOARDS;
 
-        // Im Saegewerk-Notfall pausierte Saegewerke sofort wieder aktivieren
-        if(sawmillsPaused_)
+        // Saegewerke duerfen niemals pausiert bleiben (z. B. nach Savegame-Uebernahme)
+        for(const nobUsual* sawmill : aii.getBuildings(BuildingType::Sawmill))
         {
-            sawmillsPaused_ = false;
-            for(const nobUsual* sawmill : aii.getBuildings(BuildingType::Sawmill))
-            {
-                if(sawmill && sawmill->isProductionDisabled())
-                    aii.SetProductionEnabled(sawmill->getPos(), true);
-            }
+            if(sawmill && sawmill->isProductionDisabled())
+                aii.SetProductionEnabled(sawmill->getPos(), true);
         }
 
         // Bei akut knappen Brettern unbegonnene Konkurrenz-Baustellen abbrechen, um Bretter & Bauarbeiter zu retten
@@ -1185,6 +1188,7 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
         manageCatapults(eco);
         manageArmories(eco);
         manageToolProduction(eco);
+        manageTransportPriorities(eco);
         manageCoalAndSurplusConsumers(eco);
         nextMilitaryManageGF_ = gf + 53u + (gf == 0u ? ((phase + 13u) % 19u) : 0u);
     }
@@ -1366,6 +1370,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
         for(unsigned r = 0u; r < 5u; ++r)
             eco.hqByRank[r] += wh->getNumRealFigures(soldierJobs[r]);
 
+        eco.warehouseBoards += wh->getNumRealWares(GoodType::Boards);
         eco.warehouseStones += wh->getNumRealWares(GoodType::Stones);
         eco.hqSwords += wh->getNumRealWares(GoodType::Sword);
         eco.hqShields += wh->getNumRealWares(GoodType::ShieldRomans) + wh->getNumRealWares(GoodType::ShieldVikings)
@@ -1631,7 +1636,6 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     const bool missingSaw = (inv.goods[GoodType::Saw] < calcDeficit(requiredSawmills, inv.people[Job::Carpenter]));
     const bool missingShovel = (inv.goods[GoodType::Shovel] < calcDeficit(eco.foresters, inv.people[Job::Forester]));
     const bool missingScythe = (inv.goods[GoodType::Scythe] < calcDeficit(eco.farms, inv.people[Job::Farmer]));
-    const bool missingRod = (inv.goods[GoodType::RodAndLine] < calcDeficit(eco.fisheries, inv.people[Job::Fisher]));
     const bool missingBow = (inv.goods[GoodType::Bow] < calcDeficit(eco.hunters, inv.people[Job::Hunter]));
     const bool missingRollingpin =
       (inv.goods[GoodType::Rollingpin] < calcDeficit(eco.bakeries, inv.people[Job::Baker]));
@@ -1641,9 +1645,8 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     const bool missingTongs = (inv.goods[GoodType::Tongs] < calcDeficit(eco.armories, inv.people[Job::Armorer]));
     const bool missingHammer = (inv.goods[GoodType::Hammer] < hammerNeed);
 
-    eco.toolShortage = missingPickAxe || missingAxe || missingSaw || missingShovel || missingScythe || missingRod
-                       || missingBow || missingRollingpin || missingCleaver || missingCrucible || missingTongs
-                       || missingHammer;
+    eco.toolShortage = missingPickAxe || missingAxe || missingSaw || missingShovel || missingScythe || missingBow
+                       || missingRollingpin || missingCleaver || missingCrucible || missingTongs || missingHammer;
 
     return eco;
 }
@@ -2353,11 +2356,12 @@ std::optional<SmartFairAI::BuildRequest> SmartFairAI::selectNextBuildingType(con
     }
 
     // Stufe 3: Schneller Start der ersten Fischerei & Bauernhoefe #1/#2 (4A), damit Felder zeitig wachsen
-    if(eco.fisheries < 1u && canPlace(BuildingType::Fishery))
+    const unsigned maxAllowedFisheries = getMaxAllowedFisheries();
+    if(eco.fisheries < std::min(1u, maxAllowedFisheries) && canPlace(BuildingType::Fishery))
         return BuildRequest{BuildingType::Fishery};
     if(const std::optional<BuildRequest> step = selectFoodChainStep(eco, 2u))
         return step;
-    if(eco.fisheries < 2u && canPlace(BuildingType::Fishery))
+    if(eco.fisheries < std::min(2u, maxAllowedFisheries) && canPlace(BuildingType::Fishery))
         return BuildRequest{BuildingType::Fishery};
     if(eco.hunters < 1u && canPlace(BuildingType::Hunter))
         return BuildRequest{BuildingType::Hunter};
@@ -4583,26 +4587,35 @@ unsigned SmartFairAI::getDesiredQuarries(const EconomyState& eco) const
     return std::min(desired, MAX_QUARRIES);
 }
 
+unsigned SmartFairAI::getMaxAllowedFisheries() const
+{
+    const unsigned normalStartRods = nobHQ::getStartInventory(StartWares::Normal)[GoodType::RodAndLine];
+    const Inventory& inv = aii.getInventory();
+    const unsigned staffableFishers = inv.people[Job::Fisher] + inv.goods[GoodType::RodAndLine];
+    return std::min(normalStartRods, staffableFishers);
+}
+
 unsigned SmartFairAI::getDesiredFisheries(const EconomyState& eco) const
 {
-    // Dynamische Fischer-Skalierung (2..6) entlang langer Kuesten je nach Ausbaustufe & Nahrungsbedarf
+    const unsigned maxAllowed = getMaxAllowedFisheries();
+    if(maxAllowed == 0u)
+        return 0u;
+
+    // Dynamische Fischer-Skalierung bis zur Anzahl Start-Angeln im Normalzustand (6),
+    // strikt begrenzt auf tatsaechlich vorhandene Fischer + Angeln (Schlosserei baut niemals Angeln)
+    const unsigned normalStartRods = nobHQ::getStartInventory(StartWares::Normal)[GoodType::RodAndLine];
     unsigned desired = 2u;
     if(eco.militaryBuildings >= 5u || eco.getTotalMines() >= 2u)
         desired = 3u;
     if(eco.militaryBuildings >= 8u || eco.getTotalMines() >= 4u || eco.foodTotal < 12u)
         desired = 4u;
-    if(eco.militaryBuildings >= 12u || eco.getTotalMines() >= 6u || eco.foodTotal < 16u)
+    if(eco.militaryBuildings >= 10u || eco.getTotalMines() >= 5u || eco.foodTotal < 16u)
         desired = 5u;
-    if(eco.getTotalMines() >= 7u && eco.foodTotal < 20u)
-        desired = MAX_FISHERIES;
+    if(eco.militaryBuildings >= 12u || eco.getTotalMines() >= 6u || economyExpansionStage_ >= 1u
+       || (eco.farms >= 2u && eco.foodTotal < 12u))
+        desired = normalStartRods;
 
-    // Ohne Schlosserei/Eisen nur so weit skalieren, wie Angeln/Fischer vorhanden sind (Basis 2 bleibt immer erlaubt)
-    const Inventory& inv = aii.getInventory();
-    const bool canForgeTools = (eco.metalworks >= 1u || eco.ironSmelters >= 1u);
-    const unsigned maxStaffable =
-      inv.people[Job::Fisher] + inv.goods[GoodType::RodAndLine] + (canForgeTools ? MAX_FISHERIES : 0u);
-    desired = std::min(desired, std::max(2u, maxStaffable));
-    return std::min(desired, MAX_FISHERIES);
+    return std::min(desired, maxAllowed);
 }
 
 unsigned SmartFairAI::getDesiredHunters(const EconomyState& eco) const
@@ -8277,9 +8290,41 @@ void SmartFairAI::manageArmories(const EconomyState& /*eco*/)
 
 void SmartFairAI::manageToolProduction(const EconomyState& eco)
 {
+    const GamePlayer& self = gwb.getPlayer(aii.getPlayerId());
+    const unsigned existingRodOrders = self.getToolsOrdered(Tool::RodAndLine);
+    const bool zeroMeansRandom = (gwb.getGGS().getSelection(AddonId::METALWORKSBEHAVIORONZERO) == 0);
+
     const auto& metalworksList = aii.getBuildings(BuildingType::Metalworks);
     if(metalworksList.empty())
+    {
+        if(!toolSettingsApplied_ || existingRodOrders > 0u)
+        {
+            DesiredToolWeights initW;
+            initW.rodAndLine = 0u;
+            if(zeroMeansRandom)
+                initW.hammer = 1u;
+
+            bool applied = false;
+            if(existingRodOrders > 0u)
+            {
+                ToolSettings s{};
+                s[Tool::Hammer] = initW.hammer;
+                s[Tool::RodAndLine] = 0u;
+                helpers::EnumArray<int8_t, Tool> orderDelta{};
+                orderDelta[Tool::RodAndLine] = -static_cast<int8_t>(std::min<unsigned>(existingRodOrders, 100u));
+                applied = aii.ChangeTools(s, orderDelta.data());
+            } else
+            {
+                applied = applyToolSettings(aii, initW);
+            }
+            if(applied)
+            {
+                lastToolWeights_ = initW.toArray();
+                toolSettingsApplied_ = true;
+            }
+        }
         return;
+    }
 
     const Inventory& inv = aii.getInventory();
     const auto calcDeficit = [](unsigned required, unsigned workers) -> unsigned {
@@ -8313,7 +8358,6 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
     const bool needEmergencySaw =
       conserveBoardsForSawmill && inv.people[Job::Carpenter] == 0u && inv.goods[GoodType::Saw] == 0u;
 
-    const GamePlayer& self = gwb.getPlayer(aii.getPlayerId());
     const bool triggerExpansionWave = (economyExpansionStage_ > expansionToolWaveOrdered_) && !conserveBoardsForSawmill;
     const unsigned builderReserveTarget =
       (economyExpansionStage_ >= 3u) ? 9u
@@ -8394,7 +8438,7 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
         w.pickAxe = calcWeight(GoodType::PickAxe, pickAxeDef, true);
         w.shovel = calcWeight(GoodType::Shovel, calcDeficit(eco.foresters, inv.people[Job::Forester]), false);
         w.crucible = calcWeight(GoodType::Crucible, crucibleDef, false);
-        w.rodAndLine = calcWeight(GoodType::RodAndLine, calcDeficit(eco.fisheries, inv.people[Job::Fisher]), false);
+        w.rodAndLine = 0u;
         w.scythe = calcWeight(GoodType::Scythe, calcDeficit(eco.farms, inv.people[Job::Farmer]), true);
         w.cleaver = calcWeight(GoodType::Cleaver, calcDeficit(eco.slaughterhouses, inv.people[Job::Butcher]), false);
         w.rollingpin = calcWeight(GoodType::Rollingpin, calcDeficit(eco.bakeries, inv.people[Job::Baker]), false);
@@ -8417,13 +8461,20 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
             w.tongs = std::max<uint8_t>(w.tongs, 5u);
     }
 
+    w.rodAndLine = 0u;
+
+    uint8_t desiredMaxWeight = 0u;
+    for(const uint8_t val : w.toArray())
+        desiredMaxWeight = std::max(desiredMaxWeight, val);
+
+    // Bei METALWORKSBEHAVIORONZERO == 0 wuerde die Engine bei lauter Nullen zufaellig auch Angeln bauen
+    if(zeroMeansRandom && desiredMaxWeight == 0u)
+        w.hammer = 1u;
+
     const std::array<uint8_t, 12> arr = w.toArray();
-    uint8_t maxWeight = 0u;
-    for(const uint8_t val : arr)
-        maxWeight = std::max(maxWeight, val);
 
     bool orderedBatchNow = false;
-    if(triggerExpansionWave)
+    if(triggerExpansionWave || existingRodOrders > 0u)
     {
         ToolSettings s{};
         s[Tool::Tongs] = w.tongs;
@@ -8433,28 +8484,36 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
         s[Tool::PickAxe] = w.pickAxe;
         s[Tool::Shovel] = w.shovel;
         s[Tool::Crucible] = w.crucible;
-        s[Tool::RodAndLine] = w.rodAndLine;
+        s[Tool::RodAndLine] = 0u;
         s[Tool::Scythe] = w.scythe;
         s[Tool::Cleaver] = w.cleaver;
         s[Tool::Rollingpin] = w.rollingpin;
         s[Tool::Bow] = w.bow;
 
         helpers::EnumArray<int8_t, Tool> orderDelta{};
-        orderDelta[Tool::Scythe] = static_cast<int8_t>(waveScythes);
-        orderDelta[Tool::PickAxe] = static_cast<int8_t>(wavePickAxes);
-        orderDelta[Tool::Rollingpin] = static_cast<int8_t>(waveRollingpins);
-        orderDelta[Tool::Cleaver] = static_cast<int8_t>(waveCleavers);
-        orderDelta[Tool::Hammer] = static_cast<int8_t>(waveHammers);
-        orderDelta[Tool::Crucible] = static_cast<int8_t>(waveCrucibles);
-        orderDelta[Tool::Tongs] = static_cast<int8_t>(waveTongs);
+        if(triggerExpansionWave)
+        {
+            orderDelta[Tool::Scythe] = static_cast<int8_t>(waveScythes);
+            orderDelta[Tool::PickAxe] = static_cast<int8_t>(wavePickAxes);
+            orderDelta[Tool::Rollingpin] = static_cast<int8_t>(waveRollingpins);
+            orderDelta[Tool::Cleaver] = static_cast<int8_t>(waveCleavers);
+            orderDelta[Tool::Hammer] = static_cast<int8_t>(waveHammers);
+            orderDelta[Tool::Crucible] = static_cast<int8_t>(waveCrucibles);
+            orderDelta[Tool::Tongs] = static_cast<int8_t>(waveTongs);
+        }
+        if(existingRodOrders > 0u)
+            orderDelta[Tool::RodAndLine] = -static_cast<int8_t>(std::min<unsigned>(existingRodOrders, 100u));
 
         if(aii.ChangeTools(s, orderDelta.data()))
         {
-            expansionToolWaveOrdered_ = economyExpansionStage_;
-            orderedBatchNow = true;
+            if(triggerExpansionWave)
+            {
+                expansionToolWaveOrdered_ = economyExpansionStage_;
+                orderedBatchNow = true;
+                nextPlanGF_ = std::min(nextPlanGF_, currentGF_ + 1u);
+            }
             lastToolWeights_ = arr;
             toolSettingsApplied_ = true;
-            nextPlanGF_ = std::min(nextPlanGF_, currentGF_ + 1u);
         }
     } else if(!toolSettingsApplied_ || arr != lastToolWeights_)
     {
@@ -8467,8 +8526,10 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
 
     // Schlosserei aktiv lassen, solange offene Bestellungen laufen; ansonsten bei fehlendem Bedarf pausieren
     // und im Saegewerk-Notfall Bretter fuer den Neubau schuetzen (mindestens 2 Bretter fuer das Saegewerk reservieren)
-    const bool hasPendingOrders = orderedBatchNow || (getTotalToolsOrdered() > 0u);
-    bool shouldProduce = hasPendingOrders || ((maxWeight > 0u) && (eco.toolShortage || eco.iron >= 5u));
+    const unsigned totalOrdered = getTotalToolsOrdered();
+    const unsigned pendingNonRodOrders = (totalOrdered > existingRodOrders) ? (totalOrdered - existingRodOrders) : 0u;
+    const bool hasPendingOrders = orderedBatchNow || (pendingNonRodOrders > 0u);
+    bool shouldProduce = hasPendingOrders || ((desiredMaxWeight > 0u) && (eco.toolShortage || eco.iron >= 5u));
     if(conserveBoardsForSawmill)
     {
         const bool canSpendBoardOnSaw =
@@ -8481,6 +8542,28 @@ void SmartFairAI::manageToolProduction(const EconomyState& eco)
             continue;
         if(mw->isProductionDisabled() == shouldProduce)
             aii.SetProductionEnabled(mw->getPos(), shouldProduce);
+    }
+}
+
+void SmartFairAI::manageTransportPriorities(const EconomyState& eco)
+{
+    const bool boostWoodTransport = (eco.warehouseBoards < WOOD_TRANSPORT_BOOST_BOARD_THRESHOLD);
+    if(transportSettingsApplied_ && woodTransportBoosted_ == boostWoodTransport)
+        return;
+
+    TransportOrders desiredOrder = getOrderingFromTransportPrio(STD_TRANSPORT_PRIO);
+    if(boostWoodTransport)
+    {
+        const uint8_t woodGroup = STD_TRANSPORT_PRIO[GoodType::Wood];
+        const auto it = std::find(desiredOrder.begin(), desiredOrder.end(), woodGroup);
+        if(it != desiredOrder.end())
+            std::rotate(desiredOrder.begin(), it, it + 1);
+    }
+
+    if(aii.ChangeTransport(desiredOrder))
+    {
+        transportSettingsApplied_ = true;
+        woodTransportBoosted_ = boostWoodTransport;
     }
 }
 
@@ -8535,25 +8618,11 @@ void SmartFairAI::manageCoalAndSurplusConsumers(const EconomyState& eco)
             aii.SetProductionEnabled(mint->getPos(), !mintsPaused_);
     }
 
-    // 3. Saegewerke: bei extremem Bretter-Ueberfluss (> 80) pausieren, um Strassen fuer Waffen & Nahrung freizuhalten
-    //    Im Saegewerk-Notfall niemals pausieren!
-    if(eco.sawmillEmergency || eco.connectedFinishedSawmills == 0u)
-    {
-        sawmillsPaused_ = false;
-    } else if(!sawmillsPaused_)
-    {
-        if(eco.boards >= 80u)
-            sawmillsPaused_ = true;
-    } else
-    {
-        if(eco.boards <= 55u)
-            sawmillsPaused_ = false;
-    }
-
+    // 3. Saegewerke duerfen niemals pausiert werden (z. B. nach Savegame-Uebernahme sofort reaktivieren)
     for(const nobUsual* sawmill : aii.getBuildings(BuildingType::Sawmill))
     {
-        if(sawmill && sawmill->isProductionDisabled() != sawmillsPaused_)
-            aii.SetProductionEnabled(sawmill->getPos(), !sawmillsPaused_);
+        if(sawmill && sawmill->isProductionDisabled())
+            aii.SetProductionEnabled(sawmill->getPos(), true);
     }
 
     // 4. Eselzucht: bei akutem Getreidemangel pausieren, damit Brauerei & Baeckereien Vorrang behalten
