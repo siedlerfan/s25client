@@ -9,6 +9,7 @@
 #include "gameTypes/Direction.h"
 #include "gameTypes/MapCoordinates.h"
 #include "gameTypes/SettingsTypes.h"
+#include "notifications/Subscription.h"
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -408,6 +409,8 @@ private:
     void refreshReservedTrainingCastleSpots() const;
     void ensureTickVisibleEnemies() const;
     void ensureTickWoodcutterContext() const;
+    void ensureTickFisheryContext() const;
+    void markDepletedFishArea(MapPoint pos, bool engineConfirmedOutOfResources);
     void ensureTickOwnMilAndHqPositions() const;
     void ensureTickEnemyStrategicBuildings() const;
     void ensureTickDirectionalContext() const;
@@ -510,6 +513,12 @@ private:
         bool goldDefenseAnchorsValid = false;
         std::vector<MapPoint> goldDefenseAnchors;
 
+        bool fisheryValid = false;
+        unsigned fisherWorkRadius = 0u;
+        std::vector<uint8_t> freshCoastalWaterMask;
+        std::vector<uint8_t> freshFishShoreMask;
+        std::vector<uint8_t> nearFreshFishShoreMask;
+
         void reset()
         {
             visibleEnemiesValid = false;
@@ -555,11 +564,14 @@ private:
             unservedWaterConsumers.clear();
             goldDefenseAnchorsValid = false;
             goldDefenseAnchors.clear();
+            fisheryValid = false;
+            fisherWorkRadius = 0u;
         }
     };
 
     std::unordered_map<unsigned, unsigned> geologistCallHistory_;
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
+    std::unordered_map<unsigned, unsigned> workerFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> militaryFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> demolishedMilitaryCooldown_;
     std::unordered_map<unsigned, unsigned> mineExhaustionTicks_;
@@ -573,6 +585,10 @@ private:
     std::unordered_map<uint64_t, unsigned> congestionBypassCooldown_;
     std::unordered_map<unsigned, unsigned> deadEndFlagTicks_;
     std::unordered_set<unsigned> depletedMineSpots_;
+    std::unordered_set<unsigned> depletedFishWaterNodes_;
+    std::unordered_set<unsigned> depletedFisherySpots_;
+    std::unordered_set<unsigned> notifiedOutOfResourcesQuarries_;
+    std::unordered_set<unsigned> notifiedOutOfResourcesFisheries_;
     std::unordered_set<unsigned> pausedForesters_;
     std::unordered_set<unsigned> clearingWoodcutterSpots_;
     std::unordered_set<unsigned> roadSplitAttempted_;
@@ -583,6 +599,8 @@ private:
     std::unordered_map<unsigned, LostMineSpot> lostMineSpots_;
     std::unordered_map<unsigned, unsigned> disconnectedSawmillFirstSeenGF_;
     std::unordered_map<unsigned, unsigned> relayFlagProtectedUntilGF_;
+    // Declared after notifiedOutOfResources* sets so unsubscription happens before they are destroyed
+    Subscription subBuildingNote_;
 
     std::optional<PendingCongestionBypass> pendingBypass_;
 

@@ -112,6 +112,8 @@ public:
     bool isProductionDisabled() const { return disableProduction; }
     /// Called when there are no more resources
     void onOutOfResources();
+    /// True once the player has been notified that this building has no more resources
+    bool isOutOfResources() const { return outOfRessourcesMsgSent; }
     /// Fängt an NICHT zu arbeiten (wird gemessen fürs Ausrechnen der Produktivität)
     void startNotWorking();
     /// Hört auf, nicht zu arbeiten, sprich fängt an zu arbeiten (fürs Ausrechnen der Produktivität)

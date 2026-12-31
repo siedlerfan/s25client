@@ -27,6 +27,11 @@
 #include "nodeObjs/noRoadNode.h"
 #include "nodeObjs/noSign.h"
 #include "nodeObjs/noTree.h"
+#include "notifications/BuildingNote.h"
+#include "notifications/NotificationManager.h"
+#include "pathfinding/FreePathFinder.h"
+#include "pathfinding/FreePathFinderImpl.h"
+#include "pathfinding/PathConditionHuman.h"
 #include "world/GameWorldBase.h"
 #include <algorithm>
 #include <cmath>
@@ -962,6 +967,52 @@ std::vector<const noFlag*> collectFlags(const AIInterface& aii)
     }
     return collectFlagsFromSeeds(aii, seeds);
 }
+struct PathConditionHumanExcludingNode : PathConditionHuman
+{
+    MapPoint excludedPt;
+
+    PathConditionHumanExcludingNode(const World& world, MapPoint excluded)
+        : PathConditionHuman(world), excludedPt(excluded)
+    {}
+
+    bool isNodeOk(const MapPoint& pt) const
+    {
+        if(pt == excludedPt)
+            return false;
+        return PathConditionHuman::isNodeOk(pt);
+    }
+};
+
+/// Prueft, ob ein Farmhand das Ziel sowohl bei seiner Suche vom Gebaeudefeld als auch nach dem Hinaustreten
+/// von der zugehoerigen Fahne (mit blockiertem Gebaeudefeld) innerhalb der Weglaenge erreichen kann
+bool canFarmhandReachTarget(const GameWorldBase& gwb, MapPoint bldPos, MapPoint targetPt, unsigned maxRoute = 20u)
+{
+    if(!bldPos.isValid() || !targetPt.isValid() || bldPos == targetPt)
+        return false;
+    if(!gwb.findHumanPath(bldPos, targetPt, maxRoute))
+        return false;
+    const MapPoint flagPos = gwb.getNeighbour(bldPos, Direction::SouthEast);
+    if(!flagPos.isValid())
+        return false;
+    if(flagPos == targetPt)
+        return true;
+    return gwb.getFreePathFinder().findPath(flagPos, targetPt, false, maxRoute, nullptr, nullptr, nullptr,
+                                            PathConditionHumanExcludingNode(gwb, bldPos));
+}
+
+/// Prueft rein anhand sichtbaren Oberflaechen-Terrains analog MapLoader::removeUnusableFishResources,
+/// ob ein Wasserfeld ueberhaupt Fisch enthalten kann (kein isolierter 1-Feld-Tuempel)
+bool isFishableWaterNode(const GameWorldBase& gwb, MapPoint pt)
+{
+    if(!pt.isValid() || !gwb.isWaterPoint(pt))
+        return false;
+    for(const MapPoint nb : gwb.getNeighbours(pt))
+    {
+        if(nb.isValid() && gwb.isWaterPoint(nb))
+            return true;
+    }
+    return false;
+}
 } // namespace
 
 // ============================================================================
@@ -970,7 +1021,17 @@ std::vector<const noFlag*> collectFlags(const AIInterface& aii)
 
 SmartFairAI::SmartFairAI(unsigned char playerId, const GameWorldBase& gwb, AI::Level level)
     : AIPlayer(playerId, gwb, level)
-{}
+{
+    subBuildingNote_ = gwb.getNotifications().subscribe<BuildingNote>([this](const BuildingNote& note) {
+        if(note.player != aii.getPlayerId() || note.type != BuildingNote::NoRessources || !note.pos.isValid())
+            return;
+        const unsigned key = static_cast<unsigned>(note.pos.y) * this->gwb.getWidth() + note.pos.x;
+        if(note.bld == BuildingType::Quarry)
+            notifiedOutOfResourcesQuarries_.insert(key);
+        else if(note.bld == BuildingType::Fishery)
+            notifiedOutOfResourcesFisheries_.insert(key);
+    });
+}
 
 void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 {
@@ -1340,9 +1401,29 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     {
         if(!quarry || quarry->isProductionDisabled())
             continue;
-        const auto it = buildingFirstSeenGF_.find(encode(quarry->getPos()));
-        const bool isFresh = (it == buildingFirstSeenGF_.end()) || (currentGF_ >= it->second && (currentGF_ - it->second) < 160u);
-        if(quarry->getProductivity() > 0u || isFresh)
+        const unsigned qKey = encode(quarry->getPos());
+        if(quarry->isOutOfResources() || notifiedOutOfResourcesQuarries_.count(qKey) != 0u)
+            continue;
+        if(quarry->getProductivity() > 0u)
+        {
+            ++eco.workingQuarries;
+            continue;
+        }
+        const auto bIt = buildingFirstSeenGF_.find(qKey);
+        const bool isFreshBuilding =
+          (bIt == buildingFirstSeenGF_.end()) || (currentGF_ >= bIt->second && (currentGF_ - bIt->second) < 600u);
+        if(!quarry->hasWorker())
+        {
+            const bool waitingForWorker =
+              (bIt == buildingFirstSeenGF_.end()) || (currentGF_ >= bIt->second && (currentGF_ - bIt->second) < 1200u);
+            if(waitingForWorker)
+                ++eco.workingQuarries;
+            continue;
+        }
+        const auto wIt = workerFirstSeenGF_.find(qKey);
+        const bool isFreshWorker =
+          (wIt == workerFirstSeenGF_.end()) || (currentGF_ >= wIt->second && (currentGF_ - wIt->second) < 600u);
+        if(isFreshBuilding || isFreshWorker)
             ++eco.workingQuarries;
     }
 
@@ -7004,7 +7085,10 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             aii.DestroyFlag(flag);
 
         buildingFirstSeenGF_.erase(key);
+        workerFirstSeenGF_.erase(key);
         mineExhaustionTicks_.erase(key);
+        notifiedOutOfResourcesQuarries_.erase(key);
+        notifiedOutOfResourcesFisheries_.erase(key);
     };
 
     // 1. Erschoepfte Minen nur abreissen, wenn Produktivitaet == 0% OBWOHL Nahrung in der Mine liegt
@@ -7342,7 +7426,8 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         }
     }
 
-    // 2. Erschoepfte oder dauerhaft unerreichbare Steinbrueche (kein laufbar erreichbarer Granit / 0% Produktivitaet) abreissen
+    // 2. Erschoepfte oder dauerhaft unerreichbare Steinbrueche (kein laufbar erreichbarer Granit / echte Erschoepfung) abreissen
+    std::unordered_set<unsigned> liveQuarryKeys;
     for(const nobUsual* quarry : aii.getBuildings(BuildingType::Quarry))
     {
         if(!quarry)
@@ -7350,45 +7435,105 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
 
         const MapPoint pos = quarry->getPos();
         const unsigned key = encode(pos);
+        liveQuarryKeys.insert(key);
         activeTrackedKeys.insert(key);
 
         const auto [it, inserted] = buildingFirstSeenGF_.emplace(key, currentGF);
-        const unsigned age = currentGF - it->second;
+        const unsigned age = (currentGF >= it->second) ? (currentGF - it->second) : 0u;
+        if(quarry->hasWorker())
+        {
+            workerFirstSeenGF_.emplace(key, currentGF);
+        } else
+        {
+            workerFirstSeenGF_.erase(key);
+            mineExhaustionTicks_.erase(key);
+        }
+
+        const unsigned quarryWorkRadius = getStonemasonWorkRadius(gwb);
+        const auto hasAnyGraniteInRadius = [&]() {
+            return gwb.checkPointsInRadius(
+              pos, static_cast<unsigned short>(quarryWorkRadius),
+              [&](const MapPoint pt, unsigned) {
+                  return pt.isValid() && aii.isObjectTypeOnNode(pt, NodalObjectType::Granite);
+              },
+              false);
+        };
+
+        if(quarry->isOutOfResources() || notifiedOutOfResourcesQuarries_.count(key) != 0u)
+        {
+            if(!quarry->is_working)
+            {
+                if(hasAnyGraniteInRadius())
+                    blockedSiteCooldown_[key] = currentGF;
+                demolishWithStubFlag(quarry, key);
+                activeTrackedKeys.erase(key);
+            }
+            continue;
+        }
+
         if(inserted || age < 90u)
             continue;
 
-        const unsigned quarryWorkRadius = getStonemasonWorkRadius(gwb);
         const bool hasReachableGranite = gwb.checkPointsInRadius(
           pos, static_cast<unsigned short>(quarryWorkRadius),
           [&](const MapPoint pt, unsigned) {
-              return aii.isObjectTypeOnNode(pt, NodalObjectType::Granite) && gwb.findHumanPath(pos, pt, 20u);
+              return pt.isValid() && aii.isObjectTypeOnNode(pt, NodalObjectType::Granite)
+                     && canFarmhandReachTarget(gwb, pos, pt, 20u);
           },
           false);
 
         if(!hasReachableGranite)
         {
-            demolishWithStubFlag(quarry, key);
-            blockedSiteCooldown_[key] = currentGF;
-            activeTrackedKeys.erase(key);
+            if(!quarry->is_working)
+            {
+                if(hasAnyGraniteInRadius())
+                    blockedSiteCooldown_[key] = currentGF;
+                demolishWithStubFlag(quarry, key);
+                activeTrackedKeys.erase(key);
+            }
             continue;
         }
 
-        if(age >= 220u && !quarry->isProductionDisabled())
+        const noFlag* flag = quarry->getFlag();
+        if(!quarry->hasWorker() || quarry->isProductionDisabled() || quarry->is_working
+           || (flag && !flag->hasSpaceForWare()))
         {
-            if(quarry->getProductivity() > 0u)
-            {
-                mineExhaustionTicks_.erase(key);
-            } else if(++mineExhaustionTicks_[key] >= 10u)
-            {
-                demolishWithStubFlag(quarry, key);
-                blockedSiteCooldown_[key] = currentGF;
-                activeTrackedKeys.erase(key);
-            }
+            mineExhaustionTicks_.erase(key);
+            continue;
+        }
+
+        const auto wIt = workerFirstSeenGF_.find(key);
+        const unsigned workerAge =
+          (wIt != workerFirstSeenGF_.end() && currentGF >= wIt->second) ? (currentGF - wIt->second) : 0u;
+        if(workerAge < 1100u)
+        {
+            mineExhaustionTicks_.erase(key);
+            continue;
+        }
+
+        if(quarry->getProductivity() > 0u)
+        {
+            mineExhaustionTicks_.erase(key);
+        } else if(++mineExhaustionTicks_[key] >= 15u)
+        {
+            demolishWithStubFlag(quarry, key);
+            blockedSiteCooldown_[key] = currentGF;
+            activeTrackedKeys.erase(key);
         }
     }
+    for(auto nIt = notifiedOutOfResourcesQuarries_.begin(); nIt != notifiedOutOfResourcesQuarries_.end();)
+    {
+        if(liveQuarryKeys.find(*nIt) == liveQuarryKeys.end())
+            nIt = notifiedOutOfResourcesQuarries_.erase(nIt);
+        else
+            ++nIt;
+    }
 
-    // 2b. Leergefischte Fischerhuetten (kein Fisch mehr im Wasser oder dauerhaft 0% Produktivitaet) abreissen,
-    //     damit der Fischer an einem frischen Kuestenabschnitt neu gebaut wird
+    // 2b. Leergefischte Fischerhuetten (echte NoRessources-Meldung oder kein erreichbares Ufer / dauerhaft 0%) abreissen
+    //     und das abgefischte Kuestengebiet merken, damit kein Neubau-Loop auf Tiefwasserfischen entsteht
+    const unsigned fisherWorkRadius = nofFarmhand::getWorkRadius(gwb.getGGS(), Job::Fisher);
+    const PathConditionHuman humanCond(gwb);
+    std::unordered_set<unsigned> liveFisheryKeys;
     for(const nobUsual* fishery : aii.getBuildings(BuildingType::Fishery))
     {
         if(!fishery)
@@ -7396,31 +7541,97 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
 
         const MapPoint pos = fishery->getPos();
         const unsigned key = encode(pos);
+        liveFisheryKeys.insert(key);
         activeTrackedKeys.insert(key);
 
         const auto [it, inserted] = buildingFirstSeenGF_.emplace(key, currentGF);
-        const unsigned age = currentGF - it->second;
-        if(inserted || age < 250u)
-            continue;
-
-        const bool noFishLeft = (aii.calcResourceValue(pos, AIResource::Fish) <= 0);
-        if(noFishLeft)
+        const unsigned age = (currentGF >= it->second) ? (currentGF - it->second) : 0u;
+        if(fishery->hasWorker())
         {
-            demolishWithStubFlag(fishery, key);
-            activeTrackedKeys.erase(key);
-            continue;
+            workerFirstSeenGF_.emplace(key, currentGF);
+        } else
+        {
+            workerFirstSeenGF_.erase(key);
+            mineExhaustionTicks_.erase(key);
         }
 
-        if(!fishery->isProductionDisabled())
+        if(fishery->isOutOfResources() || notifiedOutOfResourcesFisheries_.count(key) != 0u)
         {
-            if(fishery->getProductivity() > 0)
+            if(!fishery->is_working)
             {
-                mineExhaustionTicks_.erase(key);
-            } else if(++mineExhaustionTicks_[key] >= 12u)
-            {
+                markDepletedFishArea(pos, true);
                 demolishWithStubFlag(fishery, key);
                 activeTrackedKeys.erase(key);
             }
+            continue;
+        }
+
+        if(inserted || age < 90u)
+            continue;
+
+        const bool hasReachableWaterShore = gwb.checkPointsInRadius(
+          pos, static_cast<unsigned short>(fisherWorkRadius),
+          [&](const MapPoint shorePt, unsigned) {
+              if(!shorePt.isValid() || !humanCond.isNodeOk(shorePt) || !canFarmhandReachTarget(gwb, pos, shorePt, 20u))
+                  return false;
+              for(const MapPoint nb : gwb.getNeighbours(shorePt))
+              {
+                  if(isFishableWaterNode(gwb, nb))
+                      return true;
+              }
+              return false;
+          },
+          false);
+
+        if(!hasReachableWaterShore)
+        {
+            if(!fishery->is_working)
+            {
+                demolishWithStubFlag(fishery, key);
+                blockedSiteCooldown_[key] = currentGF;
+                activeTrackedKeys.erase(key);
+            }
+            continue;
+        }
+
+        const noFlag* flag = fishery->getFlag();
+        if(!fishery->hasWorker() || fishery->isProductionDisabled() || fishery->is_working
+           || (flag && !flag->hasSpaceForWare()))
+        {
+            mineExhaustionTicks_.erase(key);
+            continue;
+        }
+
+        const auto wIt = workerFirstSeenGF_.find(key);
+        const unsigned workerAge =
+          (wIt != workerFirstSeenGF_.end() && currentGF >= wIt->second) ? (currentGF - wIt->second) : 0u;
+        if(workerAge < 1200u)
+        {
+            mineExhaustionTicks_.erase(key);
+            continue;
+        }
+
+        if(fishery->getProductivity() > 0u)
+        {
+            mineExhaustionTicks_.erase(key);
+        } else if(++mineExhaustionTicks_[key] >= 12u)
+        {
+            markDepletedFishArea(pos, false);
+            demolishWithStubFlag(fishery, key);
+            activeTrackedKeys.erase(key);
+        }
+    }
+    for(auto nIt = notifiedOutOfResourcesFisheries_.begin(); nIt != notifiedOutOfResourcesFisheries_.end();)
+    {
+        if(liveFisheryKeys.find(*nIt) == liveFisheryKeys.end())
+        {
+            const MapPoint pt(static_cast<MapCoord>(*nIt % width), static_cast<MapCoord>(*nIt / width));
+            if(pt.isValid())
+                markDepletedFishArea(pt, true);
+            nIt = notifiedOutOfResourcesFisheries_.erase(nIt);
+        } else
+        {
+            ++nIt;
         }
     }
 
@@ -7670,6 +7881,14 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
     {
         if(activeTrackedKeys.find(it->first) == activeTrackedKeys.end())
             it = buildingFirstSeenGF_.erase(it);
+        else
+            ++it;
+    }
+
+    for(auto it = workerFirstSeenGF_.begin(); it != workerFirstSeenGF_.end();)
+    {
+        if(activeTrackedKeys.find(it->first) == activeTrackedKeys.end())
+            it = workerFirstSeenGF_.erase(it);
         else
             ++it;
     }
@@ -10236,28 +10455,40 @@ double SmartFairAI::evaluateForesterSite(MapPoint pos) const
 
 double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
 {
-    const int stoneVal = aii.calcResourceValue(pos, AIResource::Stones);
-    if(stoneVal <= 0)
-        return -1.0;
-
     const unsigned nearestQuarry = distanceToNearestBuildingOrSite(pos, BuildingType::Quarry);
     if(nearestQuarry <= 1u)
         return -1.0;
 
     const unsigned workRadius = getStonemasonWorkRadius(gwb);
-    unsigned reachableGraniteNodes = 0u;
-    gwb.forEachPointInRadius(pos, static_cast<unsigned short>(workRadius), [&](const MapPoint pt, unsigned) {
-        if(!pt.isValid() || !aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
-            return;
-        if(gwb.findHumanPath(pos, pt, 20u))
-            ++reachableGraniteNodes;
+    std::vector<std::pair<MapPoint, unsigned>> graniteNodes;
+    gwb.forEachPointInRadius(pos, static_cast<unsigned short>(workRadius), [&](const MapPoint pt, unsigned dist) {
+        if(pt.isValid() && aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
+            graniteNodes.emplace_back(pt, dist);
     });
+
+    if(graniteNodes.empty())
+        return -1.0;
+
+    unsigned reachableGraniteNodes = 0u;
+    unsigned stoneWeight = 0u;
+    for(const auto& [pt, dist] : graniteNodes)
+    {
+        if(canFarmhandReachTarget(gwb, pos, pt, 20u))
+        {
+            ++reachableGraniteNodes;
+            stoneWeight += (dist <= workRadius) ? (workRadius + 1u - dist) : 1u;
+        }
+    }
 
     if(reachableGraniteNodes == 0u)
         return -1.0;
 
-    const bool largeDeposit = (reachableGraniteNodes >= 10u || (reachableGraniteNodes >= 6u && stoneVal >= 34));
-    const bool mediumDeposit = (reachableGraniteNodes >= 5u || (reachableGraniteNodes >= 3u && stoneVal >= 20));
+    const int effectiveStoneVal =
+      std::max(aii.calcResourceValue(pos, AIResource::Stones), static_cast<int>(reachableGraniteNodes * 8u));
+    const bool largeDeposit =
+      (reachableGraniteNodes >= 10u || (reachableGraniteNodes >= 6u && effectiveStoneVal >= 34));
+    const bool mediumDeposit =
+      (reachableGraniteNodes >= 5u || (reachableGraniteNodes >= 3u && effectiveStoneVal >= 20));
     const bool smallCluster = (reachableGraniteNodes >= 3u);
 
     // Auf winzigen Steinvorkommen Stapeln vermeiden; an mittleren/grossen Steinfeldern Steinmetze dichter zulassen
@@ -10266,7 +10497,8 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
     if(!mediumDeposit && nearestQuarry <= 2u)
         return -1.0;
 
-    double score = static_cast<double>(stoneVal) * 1.8 + static_cast<double>(reachableGraniteNodes) * 5.0;
+    double score = static_cast<double>(effectiveStoneVal) * 1.8 + static_cast<double>(reachableGraniteNodes) * 5.0
+                   + static_cast<double>(stoneWeight) * 0.5;
     if(largeDeposit)
     {
         if(nearestQuarry <= 3u)
@@ -10286,8 +10518,13 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
 
 double SmartFairAI::evaluateFisherySite(MapPoint pos) const
 {
-    const int fishVal = aii.calcResourceValue(pos, AIResource::Fish);
-    if(fishVal < 4)
+    const unsigned width = gwb.getWidth();
+    const unsigned posKey = static_cast<unsigned>(pos.y) * width + pos.x;
+    if(depletedFisherySpots_.count(posKey) != 0u)
+        return -1.0;
+
+    ensureTickFisheryContext();
+    if(posKey >= tickCtx_.nearFreshFishShoreMask.size() || tickCtx_.nearFreshFishShoreMask[posKey] == 0u)
         return -1.0;
 
     // Gleichmaessig entlang der Kueste verteilen (inkl. Baustellen pruefen)
@@ -10295,7 +10532,55 @@ double SmartFairAI::evaluateFisherySite(MapPoint pos) const
     if(nearestFishery <= 5u)
         return -1.0;
 
-    double score = static_cast<double>(fishVal) * 2.5;
+    const unsigned fisherWorkRadius = tickCtx_.fisherWorkRadius;
+    std::vector<unsigned> reachableFreshWaterKeys;
+    unsigned reachableFreshShoreNodes = 0u;
+    unsigned minShoreDist = fisherWorkRadius;
+    bool touchesDepletedWater = false;
+
+    gwb.forEachPointInRadius(
+      pos, static_cast<unsigned short>(fisherWorkRadius),
+      [&](const MapPoint pt, unsigned dist) {
+          if(!pt.isValid())
+              return;
+          const unsigned ptKey = static_cast<unsigned>(pt.y) * width + pt.x;
+          if(!depletedFishWaterNodes_.empty() && depletedFishWaterNodes_.count(ptKey) != 0u)
+              touchesDepletedWater = true;
+
+          if(ptKey >= tickCtx_.freshFishShoreMask.size() || tickCtx_.freshFishShoreMask[ptKey] == 0u)
+              return;
+          if(!canFarmhandReachTarget(gwb, pos, pt, 20u))
+              return;
+
+          ++reachableFreshShoreNodes;
+          minShoreDist = std::min(minShoreDist, dist);
+          for(const MapPoint nb : gwb.getNeighbours(pt))
+          {
+              if(!nb.isValid())
+                  continue;
+              const unsigned nbKey = static_cast<unsigned>(nb.y) * width + nb.x;
+              if(nbKey < tickCtx_.freshCoastalWaterMask.size() && tickCtx_.freshCoastalWaterMask[nbKey] != 0u)
+              {
+                  if(std::find(reachableFreshWaterKeys.begin(), reachableFreshWaterKeys.end(), nbKey)
+                     == reachableFreshWaterKeys.end())
+                  {
+                      reachableFreshWaterKeys.push_back(nbKey);
+                  }
+              } else if(!depletedFishWaterNodes_.empty() && depletedFishWaterNodes_.count(nbKey) != 0u)
+              {
+                  touchesDepletedWater = true;
+              }
+          }
+      },
+      false);
+
+    const size_t minFreshWater = touchesDepletedWater ? 3u : 2u;
+    if(reachableFreshWaterKeys.size() < minFreshWater)
+        return -1.0;
+
+    double score = static_cast<double>(reachableFreshWaterKeys.size()) * 14.0
+                   + static_cast<double>(reachableFreshShoreNodes) * 4.0
+                   + static_cast<double>(fisherWorkRadius + 1u - minShoreDist) * 4.0;
     if(nearestFishery <= 7u)
         score -= 25.0;
 
@@ -14632,6 +14917,121 @@ void SmartFairAI::ensureTickWoodcutterContext() const
     }
 
     tickCtx_.woodcutterValid = true;
+}
+
+void SmartFairAI::ensureTickFisheryContext() const
+{
+    if(tickCtx_.fisheryValid)
+        return;
+
+    const unsigned width = gwb.getWidth();
+    const unsigned height = gwb.getHeight();
+    const size_t totalTiles = static_cast<size_t>(width) * height;
+    const unsigned char myId = aii.getPlayerId();
+    const unsigned fisherWorkRadius = nofFarmhand::getWorkRadius(gwb.getGGS(), Job::Fisher);
+
+    tickCtx_.fisherWorkRadius = fisherWorkRadius;
+    tickCtx_.freshCoastalWaterMask.assign(totalTiles, 0u);
+    tickCtx_.freshFishShoreMask.assign(totalTiles, 0u);
+    tickCtx_.nearFreshFishShoreMask.assign(totalTiles, 0u);
+
+    const PathConditionHuman humanCond(gwb);
+    std::vector<std::pair<MapPoint, unsigned>> bfsQueue;
+
+    for(unsigned y = 0u; y < height; ++y)
+    {
+        for(unsigned x = 0u; x < width; ++x)
+        {
+            const MapPoint pt(static_cast<MapCoord>(x), static_cast<MapCoord>(y));
+            if(!gwb.isWaterPoint(pt))
+                continue;
+            if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
+                continue;
+            const unsigned key = y * width + x;
+            if(depletedFishWaterNodes_.count(key) != 0u)
+                continue;
+
+            bool hasWaterNeighbor = false;
+            std::array<MapPoint, 6> landNeighbors;
+            size_t landCount = 0u;
+            for(const MapPoint nb : gwb.getNeighbours(pt))
+            {
+                if(!nb.isValid())
+                    continue;
+                if(gwb.isWaterPoint(nb))
+                    hasWaterNeighbor = true;
+                else
+                    landNeighbors[landCount++] = nb;
+            }
+            if(!hasWaterNeighbor || landCount == 0u)
+                continue;
+
+            tickCtx_.freshCoastalWaterMask[key] = 1u;
+            for(size_t i = 0u; i < landCount; ++i)
+            {
+                const MapPoint shorePt = landNeighbors[i];
+                const unsigned sKey = static_cast<unsigned>(shorePt.y) * width + shorePt.x;
+                if(tickCtx_.freshFishShoreMask[sKey] == 0u && humanCond.isNodeOk(shorePt))
+                {
+                    tickCtx_.freshFishShoreMask[sKey] = 1u;
+                    tickCtx_.nearFreshFishShoreMask[sKey] = 1u;
+                    bfsQueue.emplace_back(shorePt, 0u);
+                }
+            }
+        }
+    }
+
+    for(size_t head = 0u; head < bfsQueue.size(); ++head)
+    {
+        const auto [curPt, dist] = bfsQueue[head];
+        if(dist >= fisherWorkRadius)
+            continue;
+        for(const MapPoint nb : gwb.getNeighbours(curPt))
+        {
+            if(!nb.isValid())
+                continue;
+            const unsigned nbKey = static_cast<unsigned>(nb.y) * width + nb.x;
+            if(tickCtx_.nearFreshFishShoreMask[nbKey] != 0u)
+                continue;
+            tickCtx_.nearFreshFishShoreMask[nbKey] = 1u;
+            bfsQueue.emplace_back(nb, dist + 1u);
+        }
+    }
+
+    tickCtx_.fisheryValid = true;
+}
+
+void SmartFairAI::markDepletedFishArea(MapPoint pos, bool engineConfirmedOutOfResources)
+{
+    if(!pos.isValid())
+        return;
+
+    const unsigned width = gwb.getWidth();
+    const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
+    depletedFisherySpots_.insert(encode(pos));
+
+    const unsigned fisherWorkRadius = nofFarmhand::getWorkRadius(gwb.getGGS(), Job::Fisher);
+    const PathConditionHuman humanCond(gwb);
+
+    gwb.forEachPointInRadius(
+      pos, static_cast<unsigned short>(fisherWorkRadius),
+      [&](const MapPoint shorePt, unsigned) {
+          if(!shorePt.isValid() || !humanCond.isNodeOk(shorePt))
+              return;
+          const bool reachable = engineConfirmedOutOfResources ? (shorePt != pos && gwb.findHumanPath(pos, shorePt, 20u))
+                                                               : canFarmhandReachTarget(gwb, pos, shorePt, 20u);
+          if(!reachable)
+              return;
+          for(const MapPoint nb : gwb.getNeighbours(shorePt))
+          {
+              if(nb.isValid() && gwb.isWaterPoint(nb))
+                  depletedFishWaterNodes_.insert(encode(nb));
+          }
+      },
+      false);
+
+    tickCtx_.fisheryValid = false;
+    validSiteMemo_.clear();
 }
 
 void SmartFairAI::ensureTickOwnMilAndHqPositions() const
