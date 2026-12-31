@@ -40,7 +40,8 @@ private:
         MountainExpansion,
         OffensiveExpansion,
         AllDirectionExpansion,
-        TerritoryDefenseWatchtower
+        TerritoryDefenseWatchtower,
+        GoldDefense
     };
 
     struct BuildRequest
@@ -61,6 +62,7 @@ private:
     {
         unsigned boards = 0;
         unsigned stones = 0;
+        unsigned warehouseStones = 0;
         unsigned coal = 0;
         unsigned ironOre = 0;
         unsigned iron = 0;
@@ -85,6 +87,7 @@ private:
         unsigned sawmills = 0;
         unsigned foresters = 0;
         unsigned quarries = 0;
+        unsigned workingQuarries = 0;
 
         unsigned fisheries = 0;
         unsigned hunters = 0;
@@ -252,6 +255,7 @@ private:
 
     bool hasDiscoveredResourceForMine(BuildingType mineType) const;
     bool hasAnyOwnedMineSpot() const;
+    bool needsEmergencyGraniteMine(const EconomyState& eco) const;
     unsigned getAccessibleGraniteCount() const;
     unsigned getDesiredQuarries(const EconomyState& eco) const;
     unsigned getDesiredFisheries(const EconomyState& eco) const;
@@ -295,6 +299,8 @@ private:
     unsigned getMaxTerritoryWatchtowers(const EconomyState& eco) const;
     bool needsTerritoryWatchtower(const EconomyState& eco) const;
     bool hasValidTerritoryWatchtowerSite(const EconomyState& eco) const;
+    std::vector<MapPoint> getUnfortifiedGoldDefenseAnchors() const;
+    bool needsGoldDefenseStronghold(const EconomyState& eco) const;
     ExpansionGainEstimate estimateNewClaimedTerritory(MapPoint pos, BuildingType type) const;
     bool isForwardEarlyWarningFortress(const nobMilitary* mil) const;
     bool canSafelyDemolishMilitary(const nobMilitary* mil) const;
@@ -501,6 +507,8 @@ private:
         std::vector<MapPoint> unassignedPigFarms;
         bool foodWaterValid = false;
         std::vector<UnservedWaterConsumer> unservedWaterConsumers;
+        bool goldDefenseAnchorsValid = false;
+        std::vector<MapPoint> goldDefenseAnchors;
 
         void reset()
         {
@@ -545,6 +553,8 @@ private:
             unassignedPigFarms.clear();
             foodWaterValid = false;
             unservedWaterConsumers.clear();
+            goldDefenseAnchorsValid = false;
+            goldDefenseAnchors.clear();
         }
     };
 
@@ -583,8 +593,6 @@ private:
     unsigned goldInfraFirstNeededGF_ = 0u;
     unsigned lastForestedMountainCount_ = 0u;
 
-    bool armoriesPausedForCongestion_ = false;
-    bool ironsmeltersPaused_ = false;
     bool mintsPaused_ = false;
     bool sawmillsPaused_ = false;
     bool donkeyBreedersPaused_ = false;
@@ -647,6 +655,7 @@ private:
     mutable std::vector<const noFlag*> mainFlagsCache_;
     mutable std::vector<MapPoint> mainRoadSplitPointsCache_;
     mutable std::unordered_map<unsigned, BuildingType> knownOreSpots_;
+    mutable std::unordered_map<unsigned, unsigned> observedGoldDefenseSpots_;
     mutable unsigned accessibleGraniteCache_ = 0u;
     mutable bool candidateCacheValid_ = false;
     mutable bool mainNetworkCacheValid_ = false;
