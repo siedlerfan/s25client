@@ -88,7 +88,7 @@ public:
     BuildingQuality getBuildingQualityAnyOwner(MapPoint pt) const;
     /// Tries to find a free path for a road and return length and the route
     bool findFreePathForNewRoad(MapPoint start, MapPoint target, std::vector<Direction>* route = nullptr,
-                                unsigned* length = nullptr) const;
+                                unsigned* length = nullptr, unsigned maxLength = 100) const;
     /// Tries to find a route from start to target, returning length of that route if it exists
     bool findPathOnRoads(const noRoadNode& start, const noRoadNode& target, unsigned* length = nullptr) const;
     /// Checks if it is allowed to build catapults

@@ -587,7 +587,7 @@ bool GameServer::startGame()
 unsigned GameServer::calcNWFLength(std::chrono::milliseconds minDuration) const
 {
     // Ensure a reasonable minimum real-time NWF interval even when starting at very short GF lengths
-    const auto effectiveMinDuration = std::max(minDuration, SPEED_GF_LENGTHS[GameSpeed::VeryFast]);
+    const auto effectiveMinDuration = std::max(minDuration, REFERENCE_SPEED);
     constexpr unsigned maxNumGF = 100;
     for(unsigned i = 1; i < maxNumGF; ++i)
     {

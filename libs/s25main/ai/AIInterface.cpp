@@ -210,10 +210,13 @@ int AIInterface::calcResourceValue(const MapPoint pt, AIResource res, helpers::O
     const unsigned resRadius = RES_RADIUS[res];
     if(!direction) // calculate complete value from scratch (3n^2+3n+1)
     {
-        std::vector<MapPoint> pts = gwb.getPointsInRadiusWithCenter(pt, resRadius);
-        return std::accumulate(pts.begin(), pts.end(), 0, [this, res](int lhs, const auto& curPt) {
-            return lhs + this->getResourceRating(curPt, res);
-        });
+        int sum = 0;
+        gwb.forEachPointInRadius(pt, resRadius,
+                                 [this, res, &sum](const MapPoint curPt, unsigned) {
+                                     sum += this->getResourceRating(curPt, res);
+                                 },
+                                 true);
+        return sum;
     } else // calculate different nodes only (4n+2 ?anyways much faster)
     {
         const auto iDirection = rttr::enumCast(*direction);
@@ -263,12 +266,12 @@ int AIInterface::calcResourceValue(const MapPoint pt, AIResource res, helpers::O
 }
 
 bool AIInterface::findFreePathForNewRoad(MapPoint start, MapPoint target, std::vector<Direction>* route /*= nullptr*/,
-                                         unsigned* length /*= nullptr*/) const
+                                         unsigned* length /*= nullptr*/, unsigned maxLength /*= 100*/) const
 {
     bool boat = false;
-    return gwb.getFreePathFinder().findPathAlternatingConditions(start, target, false, 100, route, length, nullptr,
-                                                                 isPointOKRoadPath, isPointOKRoadPathEvenStep, nullptr,
-                                                                 (void*)&boat);
+    return gwb.getFreePathFinder().findPathAlternatingConditions(start, target, false, maxLength, route, length,
+                                                                 nullptr, isPointOKRoadPath, isPointOKRoadPathEvenStep,
+                                                                 nullptr, (void*)&boat);
 }
 
 bool AIInterface::calcBQSumDifference(const MapPoint pt1, const MapPoint pt2) const

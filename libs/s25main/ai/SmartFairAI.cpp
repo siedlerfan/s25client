@@ -989,6 +989,13 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     }
 
     candidateCacheValid_ = false;
+    mainNetworkCacheValid_ = false;
+    mainRoadSplitPointsValid_ = false;
+    reservedTrainingCastleSpotsValid_ = false;
+    validSiteMemo_.clear();
+    tickCtx_.reset();
+
+    const unsigned phase = (static_cast<unsigned>(aii.getPlayerId()) * 5u) % 19u;
 
     updateSawmillConnectivityState(gf);
     applyMilitarySettingsIfNeeded(gf);
@@ -998,7 +1005,6 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     if(gf >= nextConnectGF_)
     {
         ensureBuildingSitesConnected(gf);
-        candidateCacheValid_ = false;
         if(nextConnectGF_ <= gf)
             nextConnectGF_ = gf + 15u;
     }
@@ -1006,8 +1012,7 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     if(gf >= nextRoadOptGF_)
     {
         optimizeRoadFlags();
-        candidateCacheValid_ = false;
-        nextRoadOptGF_ = gf + (pendingBypass_.has_value() ? 15u : 35u);
+        nextRoadOptGF_ = pendingBypass_.has_value() ? (gf + 15u) : (gf + 37u + (gf == 0u ? phase : 0u));
     }
 
     std::optional<EconomyState> cachedEco;
@@ -1052,7 +1057,11 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
 
         // Bei akut knappen Brettern unbegonnene Konkurrenz-Baustellen abbrechen, um Bretter & Bauarbeiter zu retten
         if(shouldCheckCancel && cancelCompetingSitesForSawmillEmergency(initEco))
+        {
             cachedEco.reset();
+            validSiteMemo_.clear();
+            tickCtx_.reset();
+        }
 
         // Schlosserei sofort drosseln, damit keine letzten Bretter fuer sonstige Werkzeuge verbraucht werden
         if(shouldThrottleMetalworks)
@@ -1074,7 +1083,7 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
     if(gf >= nextMineManageGF_)
     {
         manageMinesAndQuarries(gf);
-        nextMineManageGF_ = gf + 45u;
+        nextMineManageGF_ = gf + 47u + (gf == 0u ? ((phase + 7u) % 19u) : 0u);
     }
 
     if(gf >= nextMilitaryManageGF_)
@@ -1085,19 +1094,19 @@ void SmartFairAI::runGF(unsigned gf, bool gfisnwf)
         manageArmories(eco);
         manageToolProduction(eco);
         manageCoalAndSurplusConsumers(eco);
-        nextMilitaryManageGF_ = gf + 50u;
+        nextMilitaryManageGF_ = gf + 53u + (gf == 0u ? ((phase + 13u) % 19u) : 0u);
     }
 
     if(gf >= nextAttackGF_)
     {
         evaluateTacticalAttacks();
-        nextAttackGF_ = gf + 60u;
+        nextAttackGF_ = gf + 61u + (gf == 0u ? ((phase + 3u) % 19u) : 0u);
     }
 
     if(gf >= nextGeologistGF_)
     {
         dispatchGeologists(gf);
-        nextGeologistGF_ = gf + 45u;
+        nextGeologistGF_ = gf + 43u + (gf == 0u ? ((phase + 11u) % 19u) : 0u);
     }
 }
 
@@ -1106,7 +1115,7 @@ void SmartFairAI::updateSawmillConnectivityState(unsigned currentGF)
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
 
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    const std::vector<const noFlag*>& mainFlags = collectMainNetworkFlags();
     std::unordered_set<unsigned> mainFlagKeys;
     mainFlagKeys.reserve(mainFlags.size());
     for(const noFlag* flag : mainFlags)
@@ -1277,7 +1286,7 @@ SmartFairAI::EconomyState SmartFairAI::analyzeEconomy() const
     // Saegewerke strikt nach echter Anbindung ans Haupt-Wegenetz (HQ, bzw. Lagerhaus falls HQ fehlt) bewerten
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    const std::vector<const noFlag*>& mainFlags = collectMainNetworkFlags();
     std::unordered_set<unsigned> mainFlagKeys;
     mainFlagKeys.reserve(mainFlags.size());
     for(const noFlag* flag : mainFlags)
@@ -1580,6 +1589,9 @@ void SmartFairAI::updateEconomyExpansionStage(const EconomyState& eco)
            || (allGeneralsWeaponFocus_ && eco.productiveMines >= 7u)))
     {
         economyExpansionActive_ = true;
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
         nextPlanGF_ = std::min(nextPlanGF_, currentGF_);
         nextMilitaryManageGF_ = std::min(nextMilitaryManageGF_, currentGF_);
     }
@@ -1588,6 +1600,9 @@ void SmartFairAI::updateEconomyExpansionStage(const EconomyState& eco)
        && (wantsTrainingFortress(eco) || hasMintOrSite()))
     {
         secondTrainingFortUnlocked_ = true;
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
         nextPlanGF_ = std::min(nextPlanGF_, currentGF_);
         nextMilitaryManageGF_ = std::min(nextMilitaryManageGF_, currentGF_);
     }
@@ -2756,23 +2771,29 @@ std::vector<SmartFairAI::UnservedWaterConsumer> SmartFairAI::getUnservedWaterCon
 
 bool SmartFairAI::hasUnservedConsumerWithNearbyWellSpot(BuildingType consumerType) const
 {
-    for(const UnservedWaterConsumer& c : getUnservedWaterConsumers())
+    if(!tickCtx_.foodWaterValid)
+    {
+        tickCtx_.unservedWaterConsumers = getUnservedWaterConsumers();
+        tickCtx_.foodWaterValid = true;
+    }
+    for(const UnservedWaterConsumer& c : tickCtx_.unservedWaterConsumers)
     {
         if(c.type != consumerType)
             continue;
         if(distanceToNearestBuildingOrSite(c.pos, BuildingType::Well) <= 7u)
             continue;
 
-        for(const MapPoint nb : gwb.getPointsInRadius(c.pos, 7))
-        {
-            if(!nb.isValid() || nb == c.pos || !aii.isOwnTerritory(nb))
-                continue;
-            if(gwb.calcDistance(c.pos, nb) < 2u || isNearAnyFarm(nb, 3))
-                continue;
-            const BuildingQuality nbq = aii.getBuildingQuality(nb);
-            if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
-                return true;
-        }
+        const bool hasSpot = gwb.checkPointsInRadius(
+          c.pos, 7,
+          [&](const MapPoint nb, unsigned d) {
+              if(d < 2u || !nb.isValid() || !aii.isOwnTerritory(nb) || isNearAnyFarm(nb, 3))
+                  return false;
+              const BuildingQuality nbq = aii.getBuildingQuality(nb);
+              return canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine;
+          },
+          false);
+        if(hasSpot)
+            return true;
     }
     return false;
 }
@@ -3082,16 +3103,23 @@ bool SmartFairAI::hasValidSiteForBuilding(BuildingType bType, const EconomyState
     if(!aii.canBuildBuildingtype(bType))
         return false;
 
-    for(const MapPoint pt : getOwnedCandidatePoints())
-    {
-        const BuildingQuality bq = aii.getBuildingQuality(pt);
-        if(!canFitBuildingOnBQ(bType, bq))
-            continue;
+    const uint32_t memoKey = (static_cast<uint32_t>(rttr::enumCast(bType)) << 8u)
+                             | (static_cast<uint32_t>(role) << 1u) | (clearingWoodcutter ? 1u : 0u);
+    const auto memoIt = validSiteMemo_.find(memoKey);
+    if(memoIt != validSiteMemo_.end())
+        return memoIt->second;
 
+    bool found = false;
+    for(const MapPoint pt : getCandidatePointsForBuilding(bType))
+    {
         if(scoreBuildingSite(pt, bType, eco, role, clearingWoodcutter) > 0.0)
-            return true;
+        {
+            found = true;
+            break;
+        }
     }
-    return false;
+    validSiteMemo_.emplace(memoKey, found);
+    return found;
 }
 
 void SmartFairAI::planNextBuilding(const EconomyState& eco)
@@ -3260,11 +3288,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
             return;
     }
 
-    const std::vector<MapPoint>& candidates = getOwnedCandidatePoints();
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
 
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    const std::vector<const noFlag*>& mainFlags = collectMainNetworkFlags();
     std::unordered_set<unsigned> mainFlagKeys;
     mainFlagKeys.reserve(mainFlags.size());
     std::unordered_set<unsigned> mainRoadTileKeys;
@@ -3298,13 +3325,9 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
                                      MapPoint preferNearCenter = MapPoint::invalid(),
                                      bool clearingWoodcutter = false) -> MapPoint {
         std::vector<std::pair<double, MapPoint>> scored;
-        for(const MapPoint pt : candidates)
+        for(const MapPoint pt : getCandidatePointsForBuilding(bType))
         {
             if(excludeCenter.isValid() && gwb.calcDistance(pt, excludeCenter) <= excludeRadius)
-                continue;
-
-            const BuildingQuality bq = aii.getBuildingQuality(pt);
-            if(!canFitBuildingOnBQ(bType, bq))
                 continue;
 
             double score = scoreBuildingSite(pt, bType, eco, role, clearingWoodcutter);
@@ -3420,10 +3443,13 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         }
 
         // Kurzzeitig nicht anschließbare Top-Kandidaten in Cooldown setzen, damit andere Bauauftraege nicht blockieren
-        if(markUnreachable)
+        if(markUnreachable && !candidatesToCheck.empty())
         {
             for(size_t i = 0u; i < candidatesToCheck.size(); ++i)
                 tempUnreachableCooldown_[encode(candidatesToCheck[i].second)] = currentGF_;
+            reservedTrainingCastleSpotsValid_ = false;
+            mainRoadSplitPointsValid_ = false;
+            validSiteMemo_.clear();
         }
 
         return MapPoint::invalid();
@@ -3437,6 +3463,10 @@ void SmartFairAI::planNextBuilding(const EconomyState& eco)
         aii.SetBuildingSite(spot, bType);
         lastPlannedSitePos_ = spot;
         lastPlannedSiteGF_ = currentGF_;
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
+        tickCtx_.reset();
         if(bType == BuildingType::Woodcutter && clearingWoodcutter)
             clearingWoodcutterSpots_.insert(encode(spot));
         if(isMineBuildingType(bType))
@@ -3718,15 +3748,16 @@ bool SmartFairAI::needsClearingWoodcutter(const EconomyState& eco, bool urgentOn
             const MapPoint sitePos(static_cast<MapCoord>(siteKey % width), static_cast<MapCoord>(siteKey / width));
             if(!sitePos.isValid())
                 continue;
-            for(const MapPoint treePt : gwb.getPointsInRadius(sitePos, 4))
-            {
-                if(treePt.isValid() && aii.isOwnTerritory(treePt)
-                   && aii.getSurfaceResource(treePt) == AISurfaceResource::Wood
-                   && !isTreeCoveredByWoodcutter(treePt, workRadius))
-                {
-                    return true;
-                }
-            }
+            const bool hasUncoveredTree = gwb.checkPointsInRadius(
+              sitePos, 4,
+              [&](const MapPoint treePt, unsigned) {
+                  return treePt.isValid() && aii.isOwnTerritory(treePt)
+                         && aii.getSurfaceResource(treePt) == AISurfaceResource::Wood
+                         && !isTreeCoveredByWoodcutter(treePt, workRadius);
+              },
+              false);
+            if(hasUncoveredTree)
+                return true;
         }
     }
 
@@ -3757,10 +3788,9 @@ bool SmartFairAI::needsClearingWoodcutter(const EconomyState& eco, bool urgentOn
     // D. Flache Castle-/Bauernhof-Flaechen durch Wald blockiert
     const unsigned char myId = aii.getPlayerId();
     unsigned freeCastleSpots = 0u;
-    for(const MapPoint cand : getOwnedCandidatePoints())
+    for(const MapPoint cand : getCandidatePointsForBuilding(BuildingType::Fortress))
     {
-        if(canFitBuildingOnBQ(BuildingType::Fortress, aii.getBuildingQuality(cand))
-           && !gwb.isMilitaryBuildingNearNode(cand, myId))
+        if(!gwb.isMilitaryBuildingNearNode(cand, myId))
         {
             if(++freeCastleSpots >= 6u)
                 break;
@@ -4048,49 +4078,48 @@ bool SmartFairAI::isBacklandBeingClearedForFortress() const
     {
         if(!wc || wc->isProductionDisabled())
             continue;
-        for(const MapPoint pt : gwb.getPointsInRadius(wc->getPos(), 7))
-        {
-            if(!pt.isValid() || !aii.isOwnTerritory(pt) || isFrontlineBuilding(pt)
-               || aii.getSurfaceResource(pt) != AISurfaceResource::Wood
-               || gwb.isMilitaryBuildingNearNode(pt, aii.getPlayerId()))
-            {
-                continue;
-            }
+        const bool clearingCandidate = gwb.checkPointsInRadius(
+          wc->getPos(), 7,
+          [&](const MapPoint pt, unsigned) {
+              if(!pt.isValid() || !aii.isOwnTerritory(pt) || isFrontlineBuilding(pt)
+                 || aii.getSurfaceResource(pt) != AISurfaceResource::Wood
+                 || gwb.isMilitaryBuildingNearNode(pt, aii.getPlayerId()))
+              {
+                  return false;
+              }
 
-            // Ein Gebaeude im Radius 2 verhindert laut Engine-BQ-Regel (BQCalculator) ohnehin jeden Castle-Bauplatz
-            bool blockedByNearbyBuilding = false;
-            for(const MapPoint checkPt : gwb.getPointsInRadius(pt, 2))
-            {
-                if(!checkPt.isValid())
-                    continue;
-                if(aii.isObjectTypeOnNode(checkPt, NodalObjectType::Building)
-                   || aii.isObjectTypeOnNode(checkPt, NodalObjectType::Buildingsite))
-                {
-                    blockedByNearbyBuilding = true;
-                    break;
-                }
-            }
-            if(blockedByNearbyBuilding)
-                continue;
+              // Ein Gebaeude im Radius 2 verhindert laut Engine-BQ-Regel (BQCalculator) ohnehin jeden Castle-Bauplatz
+              const bool blockedByNearbyBuilding = gwb.checkPointsInRadius(
+                pt, 2,
+                [&](const MapPoint checkPt, unsigned) {
+                    return checkPt.isValid()
+                           && (aii.isObjectTypeOnNode(checkPt, NodalObjectType::Building)
+                               || aii.isObjectTypeOnNode(checkPt, NodalObjectType::Buildingsite));
+                },
+                false);
+              if(blockedByNearbyBuilding)
+                  return false;
 
-            // Nur warten, wenn rund um den Baum ueberhaupt flaches, potenziell bebaubares Land liegt
-            // (kein Bergkamm, Felsen oder Kuestenstreifen, auf dem ohnehin kein Castle-Platz entsteht)
-            unsigned flatNeighbors = 0u;
-            for(const Direction dir : helpers::EnumRange<Direction>{})
-            {
-                const MapPoint nb = gwb.getNeighbour(pt, dir);
-                if(!nb.isValid() || !aii.isOwnTerritory(nb))
-                    continue;
-                const BuildingQuality nbq = aii.getBuildingQuality(nb);
-                if((nbq != BuildingQuality::Nothing && nbq != BuildingQuality::Mine)
-                   || aii.getSurfaceResource(nb) == AISurfaceResource::Wood)
-                {
-                    ++flatNeighbors;
-                }
-            }
-            if(flatNeighbors >= 4u)
-                return true;
-        }
+              // Nur warten, wenn rund um den Baum ueberhaupt flaches, potenziell bebaubares Land liegt
+              // (kein Bergkamm, Felsen oder Kuestenstreifen, auf dem ohnehin kein Castle-Platz entsteht)
+              unsigned flatNeighbors = 0u;
+              for(const Direction dir : helpers::EnumRange<Direction>{})
+              {
+                  const MapPoint nb = gwb.getNeighbour(pt, dir);
+                  if(!nb.isValid() || !aii.isOwnTerritory(nb))
+                      continue;
+                  const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                  if((nbq != BuildingQuality::Nothing && nbq != BuildingQuality::Mine)
+                     || aii.getSurfaceResource(nb) == AISurfaceResource::Wood)
+                  {
+                      ++flatNeighbors;
+                  }
+              }
+              return flatNeighbors >= 4u;
+          },
+          false);
+        if(clearingCandidate)
+            return true;
     }
     return false;
 }
@@ -4098,13 +4127,10 @@ bool SmartFairAI::isBacklandBeingClearedForFortress() const
 bool SmartFairAI::hasAnyCastleSpot() const
 {
     const unsigned char myId = aii.getPlayerId();
-    for(const MapPoint pt : getOwnedCandidatePoints())
+    for(const MapPoint pt : getCandidatePointsForBuilding(BuildingType::Fortress))
     {
-        if(canFitBuildingOnBQ(BuildingType::Fortress, aii.getBuildingQuality(pt))
-           && !gwb.isMilitaryBuildingNearNode(pt, myId))
-        {
+        if(!gwb.isMilitaryBuildingNearNode(pt, myId))
             return true;
-        }
     }
     return false;
 }
@@ -4153,15 +4179,19 @@ bool SmartFairAI::shouldPauseForestersForGoldInfra() const
             {
                 if(!wc)
                     continue;
-                for(const MapPoint pt : gwb.getPointsInRadius(wc->getPos(), 8))
-                {
-                    if(aii.isOwnTerritory(pt) && aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
-                    {
-                        uniqueTreeKeys.insert(static_cast<unsigned>(pt.y) * width + pt.x);
-                        if(uniqueTreeKeys.size() >= 4u)
-                            return true;
-                    }
-                }
+                const bool enoughTrees = gwb.checkPointsInRadius(
+                  wc->getPos(), 8,
+                  [&](const MapPoint pt, unsigned) {
+                      if(aii.isOwnTerritory(pt) && aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
+                      {
+                          uniqueTreeKeys.insert(static_cast<unsigned>(pt.y) * width + pt.x);
+                          return uniqueTreeKeys.size() >= 4u;
+                      }
+                      return false;
+                  },
+                  false);
+                if(enoughTrees)
+                    return true;
             }
             return false;
         }
@@ -4172,11 +4202,8 @@ bool SmartFairAI::shouldPauseForestersForGoldInfra() const
 
 bool SmartFairAI::hasDiscoveredResourceForMine(BuildingType mineType) const
 {
-    for(const MapPoint pt : getOwnedCandidatePoints())
+    for(const MapPoint pt : getCandidatePointsForBuilding(BuildingType::GoldMine))
     {
-        if(aii.getBuildingQuality(pt) != BuildingQuality::Mine)
-            continue;
-
         unsigned foundAmount = 0u;
         if(hasExploredSignWithResource(pt, mineType, foundAmount) && foundAmount > 0u)
             return true;
@@ -4187,10 +4214,8 @@ bool SmartFairAI::hasDiscoveredResourceForMine(BuildingType mineType) const
 bool SmartFairAI::hasAnyOwnedMineSpot() const
 {
     const unsigned width = gwb.getWidth();
-    for(const MapPoint pt : getOwnedCandidatePoints())
+    for(const MapPoint pt : getCandidatePointsForBuilding(BuildingType::GoldMine))
     {
-        if(aii.getBuildingQuality(pt) != BuildingQuality::Mine)
-            continue;
         const unsigned key = static_cast<unsigned>(pt.y) * width + pt.x;
         if(depletedMineSpots_.find(key) != depletedMineSpots_.end() && !getSignAt(gwb, pt))
             continue;
@@ -4641,43 +4666,55 @@ unsigned SmartFairAI::getFrontStagnationGF() const
     return (currentGF_ >= referenceGF) ? (currentGF_ - referenceGF) : 0u;
 }
 
-bool SmartFairAI::hasEnemyTargetInSoldierAttackRange() const
+bool SmartFairAI::hasEnemyTargetInSoldierAttackRange(bool forceRefresh) const
 {
-    // Echte Engine-Reichweite pruefen (relaxReserve=true -> minKeep=1), damit der Patt-Timer auch anlaeuft,
-    // wenn Frontgebaeude nur noch 2 Soldaten (1 Angreifer) uebrig haben
-    for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
+    if(!attackRangeCacheValid_ || forceRefresh || currentGF_ < lastAttackRangeCheckGF_
+       || (currentGF_ - lastAttackRangeCheckGF_) >= 45u)
     {
-        if(enemyMil && !enemyMil->isBeingCaptured()
-           && evaluateAvailableAttackForce(enemyMil->getPos(), false, true).totalSoldiers > 0u)
+        bool inRange = false;
+        bool unreachableHq = false;
+        // Echte Engine-Reichweite pruefen (relaxReserve=true -> minKeep=1), damit der Patt-Timer auch anlaeuft,
+        // wenn Frontgebaeude nur noch 2 Soldaten (1 Angreifer) uebrig haben
+        for(const nobMilitary* enemyMil : findVisibleEnemyMilitaryBuildings())
         {
-            return true;
+            if(enemyMil && !enemyMil->isBeingCaptured()
+               && evaluateAvailableAttackForce(enemyMil->getPos(), false, true).totalSoldiers > 0u)
+            {
+                inRange = true;
+                break;
+            }
         }
+        for(const nobBaseWarehouse* enemyWh : findVisibleEnemyAttackableWarehouses())
+        {
+            if(!enemyWh)
+                continue;
+            const bool isHq = (enemyWh->getBuildingType() == BuildingType::Headquarters);
+            if(inRange && (!isHq || unreachableHq))
+                continue;
+            const bool canAttack = (evaluateAvailableAttackForce(enemyWh->getPos(), isHq, true).totalSoldiers > 0u);
+            if(canAttack)
+                inRange = true;
+            else if(isHq && getLandDistanceFromOwnTerritory(enemyWh->getPos()) < LAND_DIST_INF)
+                unreachableHq = true;
+            if(inRange && unreachableHq)
+                break;
+        }
+        cachedHasEnemyInAttackRange_ = inRange;
+        cachedHasUnreachableEnemyHq_ = unreachableHq;
+        lastAttackRangeCheckGF_ = currentGF_;
+        attackRangeCacheValid_ = true;
     }
-    for(const nobBaseWarehouse* enemyWh : findVisibleEnemyAttackableWarehouses())
-    {
-        if(!enemyWh)
-            continue;
-        const bool isHq = (enemyWh->getBuildingType() == BuildingType::Headquarters);
-        if(evaluateAvailableAttackForce(enemyWh->getPos(), isHq, true).totalSoldiers > 0u)
-            return true;
-    }
-    return false;
+    return cachedHasEnemyInAttackRange_;
 }
 
-bool SmartFairAI::hasVisibleUnreachableEnemyHq() const
+bool SmartFairAI::hasVisibleUnreachableEnemyHq(bool forceRefresh) const
 {
-    for(const nobBaseWarehouse* enemyWh : findVisibleEnemyAttackableWarehouses())
+    if(!attackRangeCacheValid_ || forceRefresh || currentGF_ < lastAttackRangeCheckGF_
+       || (currentGF_ - lastAttackRangeCheckGF_) >= 45u)
     {
-        if(!enemyWh || enemyWh->getBuildingType() != BuildingType::Headquarters)
-            continue;
-        const MapPoint pos = enemyWh->getPos();
-        if(getLandDistanceFromOwnTerritory(pos) < LAND_DIST_INF
-           && evaluateAvailableAttackForce(pos, true, true).totalSoldiers == 0u)
-        {
-            return true;
-        }
+        (void)hasEnemyTargetInSoldierAttackRange(forceRefresh);
     }
-    return false;
+    return cachedHasUnreachableEnemyHq_;
 }
 
 bool SmartFairAI::needsOffensiveExpansion(const EconomyState& eco) const
@@ -4749,7 +4786,7 @@ unsigned SmartFairAI::countActiveFrontCatapults() const
                 return true;
             return distanceToNearestOwnFrontline(pos) <= 14u;
         }
-        return aii.calcResourceValue(pos, AIResource::Borderland) > 0;
+        return getBorderlandValue(pos) > 0;
     };
 
     unsigned count = 0u;
@@ -4822,10 +4859,8 @@ bool SmartFairAI::hasHighPriorityCatapultSite(const EconomyState& eco) const
     if(!aii.canBuildBuildingtype(BuildingType::Catapult))
         return false;
 
-    for(const MapPoint pt : getOwnedCandidatePoints())
+    for(const MapPoint pt : getCandidatePointsForBuilding(BuildingType::Catapult))
     {
-        if(!canFitBuildingOnBQ(BuildingType::Catapult, aii.getBuildingQuality(pt)))
-            continue;
         if(scoreBuildingSite(pt, BuildingType::Catapult, eco) >= 95.0)
             return true;
     }
@@ -5317,48 +5352,24 @@ SmartFairAI::ExpansionGainEstimate SmartFairAI::estimateNewClaimedTerritory(MapP
     if(!pos.isValid() || candRadius == 0u)
         return est;
 
-    struct Holder
+    ensureTickTerritoryHolders();
+    std::vector<TerritoryHolder> relevantHolders;
+    relevantHolders.reserve(tickCtx_.territoryHolders.size());
+    for(const TerritoryHolder& h : tickCtx_.territoryHolders)
     {
-        MapPoint pos;
-        unsigned radius;
-    };
-
-    std::vector<Holder> holders;
-    for(const nobMilitary* mil : aii.getMilitaryBuildings())
-    {
-        if(!mil || mil->isBeingCaptured())
-            continue;
-        const unsigned r = queryMilitaryRadius(mil, false);
-        if(r > 0u)
-            holders.push_back({mil->getPos(), r});
-    }
-    for(const noBuildingSite* site : aii.getBuildingSites())
-    {
-        if(!site || !isMilitaryBuildingType(site->getBuildingType()))
-            continue;
-        const unsigned r = getMilitaryRadiusForType(site->getBuildingType());
-        if(r > 0u)
-            holders.push_back({site->getPos(), r});
-    }
-    for(const nobBaseWarehouse* wh : aii.getStorehouses())
-    {
-        if(!wh || wh->getBuildingType() == BuildingType::Storehouse)
-            continue;
-        const unsigned r = queryMilitaryRadius(wh, false);
-        if(r > 0u)
-            holders.push_back({wh->getPos(), r});
+        if(gwb.calcDistance(pos, h.pos) <= candRadius + h.radius)
+            relevantHolders.push_back(h);
     }
 
     const unsigned char myId = aii.getPlayerId();
     const WorldDescription& desc = gwb.getDescription();
 
-    for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(candRadius)))
-    {
+    gwb.forEachPointInRadius(pos, static_cast<unsigned short>(candRadius), [&](const MapPoint pt, unsigned) {
         if(!pt.isValid() || aii.isOwnTerritory(pt))
-            continue;
+            return;
 
         bool alreadyCovered = false;
-        for(const Holder& h : holders)
+        for(const TerritoryHolder& h : relevantHolders)
         {
             if(gwb.calcDistance(pt, h.pos) <= h.radius)
             {
@@ -5367,17 +5378,17 @@ SmartFairAI::ExpansionGainEstimate SmartFairAI::estimateNewClaimedTerritory(MapP
             }
         }
         if(alreadyCovered)
-            continue;
+            return;
 
         if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
         {
             ++est.newInvisible;
-            continue;
+            return;
         }
 
         const MapNode& node = gwb.getNode(pt);
         if(node.owner != 0u)
-            continue;
+            return;
 
         if(desc.get(node.t1).is(ETerrain::Walkable) || desc.get(node.t2).is(ETerrain::Walkable))
         {
@@ -5388,7 +5399,7 @@ SmartFairAI::ExpansionGainEstimate SmartFairAI::estimateNewClaimedTerritory(MapP
                 ++est.newMountainTargets;
             }
         }
-    }
+    });
 
     return est;
 }
@@ -5501,10 +5512,9 @@ bool SmartFairAI::canSafelyDemolishMilitary(const nobMilitary* mil) const
     const unsigned milRadius = queryMilitaryRadius(mil, true);
     std::vector<MapPoint> lostTiles;
     std::unordered_set<unsigned> lostTileKeys;
-    for(const MapPoint pt : gwb.getPointsInRadius(milPos, static_cast<unsigned short>(milRadius)))
-    {
+    gwb.forEachPointInRadius(milPos, static_cast<unsigned short>(milRadius), [&](const MapPoint pt, unsigned) {
         if(!pt.isValid() || !aii.isOwnTerritory(pt))
-            continue;
+            return;
 
         unsigned bestOwnDist = std::numeric_limits<unsigned>::max();
         for(const Holder& h : otherOwnHolders)
@@ -5533,7 +5543,7 @@ bool SmartFairAI::canSafelyDemolishMilitary(const nobMilitary* mil) const
             lostTiles.push_back(pt);
             lostTileKeys.insert(encode(pt));
         }
-    }
+    });
 
     if(lostTiles.empty())
         return true;
@@ -5886,6 +5896,7 @@ void SmartFairAI::updateTrainingFortress()
     const unsigned width = gwb.getWidth();
     const auto encode = [&](MapPoint p) { return static_cast<unsigned>(p.y) * width + p.x; };
     std::unordered_set<unsigned> seenSlotKeys;
+    bool erasedAnySlot = false;
     for(auto it = trainingForts_.begin(); it != trainingForts_.end();)
     {
         const bool validPos = it->pos.isValid();
@@ -5895,9 +5906,20 @@ void SmartFairAI::updateTrainingFortress()
           (currentGF_ >= it->pinnedGF && (currentGF_ - it->pinnedGF) < TRAINING_PIN_GRACE_GF);
         const bool isDuplicate = validPos && !seenSlotKeys.insert(encode(it->pos)).second;
         if((!exists && !withinGrace) || isDuplicate || !validPos)
+        {
             it = trainingForts_.erase(it);
-        else
+            erasedAnySlot = true;
+        } else
+        {
             ++it;
+        }
+    }
+    if(erasedAnySlot)
+    {
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
+        tickCtx_.reset();
     }
 
     // 2. Fallback-Status nur ueber strenge echte Bedrohungspruefung (1A) sowie Grace-sicher (1B) aktualisieren
@@ -6087,6 +6109,10 @@ void SmartFairAI::updateTrainingFortress()
             slot.heldGeneralLimit = bestBackland->getMaxTroopsCt();
             slot.rotationHoldUntilGF = 0u;
             trainingForts_.push_back(slot);
+            reservedTrainingCastleSpotsValid_ = false;
+            mainRoadSplitPointsValid_ = false;
+            validSiteMemo_.clear();
+            tickCtx_.reset();
             if(pendingReplacementTrainingPos_.has_value() && slot.pos == *pendingReplacementTrainingPos_)
             {
                 pendingReplacementTrainingPos_.reset();
@@ -6126,6 +6152,10 @@ void SmartFairAI::updateTrainingFortress()
             slot.heldGeneralLimit = 9u;
             slot.rotationHoldUntilGF = 0u;
             trainingForts_.push_back(slot);
+            reservedTrainingCastleSpotsValid_ = false;
+            mainRoadSplitPointsValid_ = false;
+            validSiteMemo_.clear();
+            tickCtx_.reset();
             if(pendingReplacementTrainingPos_.has_value() && slot.pos == *pendingReplacementTrainingPos_)
             {
                 pendingReplacementTrainingPos_.reset();
@@ -6165,7 +6195,7 @@ void SmartFairAI::updateTrainingFortress()
 
     bool hasReachableBacklandCastleSpot = false;
     bool hasReachableAnyCastleSpot = false;
-    for(const MapPoint pt : getOwnedCandidatePoints())
+    for(const MapPoint pt : getCandidatePointsForBuilding(BuildingType::Fortress))
     {
         if(!isReachableCastleSpot(pt))
             continue;
@@ -6202,6 +6232,10 @@ void SmartFairAI::updateTrainingFortress()
         slot.heldGeneralLimit = bestFallback->getMaxTroopsCt();
         slot.rotationHoldUntilGF = 0u;
         trainingForts_.push_back(slot);
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
+        tickCtx_.reset();
         return;
     }
 
@@ -6228,6 +6262,10 @@ void SmartFairAI::updateTrainingFortress()
         slot.heldGeneralLimit = 9u;
         slot.rotationHoldUntilGF = 0u;
         trainingForts_.push_back(slot);
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
+        tickCtx_.reset();
         return;
     }
 
@@ -6270,6 +6308,10 @@ void SmartFairAI::updateTrainingFortress()
         slot.heldGeneralLimit = bestEmergencyCap;
         slot.rotationHoldUntilGF = 0u;
         trainingForts_.push_back(slot);
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
+        tickCtx_.reset();
         return;
     }
 
@@ -6296,6 +6338,10 @@ void SmartFairAI::updateTrainingFortress()
         slot.heldGeneralLimit = 6u;
         slot.rotationHoldUntilGF = 0u;
         trainingForts_.push_back(slot);
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
+        tickCtx_.reset();
     }
 }
 
@@ -6444,11 +6490,10 @@ void SmartFairAI::updateTrackedMines(unsigned currentGF)
         if(justRecaptured || justCleared)
         {
             // Alte Unerreichbarkeits-Cooldowns im Umfeld sofort loeschen
-            for(const MapPoint pt : gwb.getPointsInRadius(spot.pos, 6))
-            {
+            gwb.forEachPointInRadius(spot.pos, 6, [&](const MapPoint pt, unsigned) {
                 if(pt.isValid())
                     tempUnreachableCooldown_.erase(encode(pt));
-            }
+            });
 
             if(idx < pendingMineReplacements_.size() && currentMineTotals[idx] < target)
             {
@@ -6460,7 +6505,9 @@ void SmartFairAI::updateTrackedMines(unsigned currentGF)
             nextConnectGF_ = std::min(nextConnectGF_, currentGF);
             nextPlanGF_ = std::min(nextPlanGF_, currentGF);
             nextGeologistGF_ = std::min(nextGeologistGF_, currentGF);
-            candidateCacheValid_ = false;
+            reservedTrainingCastleSpotsValid_ = false;
+            mainRoadSplitPointsValid_ = false;
+            validSiteMemo_.clear();
         }
 
         spot.wasOwnedLastTick = nowOwned;
@@ -6529,15 +6576,14 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             continue;
 
         unsigned unexploredCount = 0;
-        for(const MapPoint pt : gwb.getPointsInRadius(flagPos, 6))
-        {
+        gwb.forEachPointInRadius(flagPos, 6, [&](const MapPoint pt, unsigned) {
             if(!pt.isValid())
-                continue;
+                return;
             const uint8_t owner = gwb.getNode(pt).owner;
             if(owner != myOwner && owner != 0u)
-                continue;
+                return;
             if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
-                continue;
+                return;
 
             // Auch neutrale Bergfelder direkt jenseits der Grenzfahne mitzaehlen (Geologen laufen ueber die Grenze!)
             const bool isMineSpot = (aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine);
@@ -6548,7 +6594,7 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             {
                 ++unexploredCount;
             }
-        }
+        });
 
         if(unexploredCount > 0)
         {
@@ -6605,15 +6651,13 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
     if(!probeOffCooldown)
         return;
 
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    const std::vector<const noFlag*>& mainFlags = collectMainNetworkFlags();
     if(mainFlags.empty())
         return;
 
     std::vector<MapPoint> deepUnexploredMines;
-    for(const MapPoint pt : getOwnedCandidatePoints())
+    for(const MapPoint pt : getCandidatePointsForBuilding(BuildingType::GoldMine))
     {
-        if(aii.getBuildingQuality(pt) != BuildingQuality::Mine)
-            continue;
         if((!aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing)
             && !aii.isObjectTypeOnNode(pt, NodalObjectType::Environment))
            || getSignAt(gwb, pt))
@@ -6650,20 +6694,19 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
 
     for(const MapPoint mPt : deepUnexploredMines)
     {
-        for(const MapPoint cand : gwb.getPointsInRadius(mPt, 3))
-        {
+        gwb.forEachPointInRadius(mPt, 3, [&](const MapPoint cand, unsigned) {
             if(!cand.isValid() || !aii.isOwnTerritory(cand))
-                continue;
+                return;
             const unsigned key = encode(cand);
             if(!seenProbeKeys.insert(key).second)
-                continue;
+                return;
 
             if(!aii.isObjectTypeOnNode(cand, NodalObjectType::Nothing))
-                continue;
+                return;
             if(aii.getBuildingQuality(cand) == BuildingQuality::Nothing)
-                continue;
+                return;
             if(hasAdjacentFlag(cand) || isNearAnyFarm(cand, 2))
-                continue;
+                return;
 
             unsigned nearestFlagDist = std::numeric_limits<unsigned>::max();
             for(const noFlag* flag : mainFlags)
@@ -6675,7 +6718,7 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
                     nearestFlagDist = d;
             }
             if(nearestFlagDist < 3u || nearestFlagDist > 20u)
-                continue;
+                return;
 
             unsigned coveredUnexplored = 0u;
             for(const MapPoint otherMine : deepUnexploredMines)
@@ -6684,7 +6727,7 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
                     ++coveredUnexplored;
             }
             if(coveredUnexplored == 0u)
-                continue;
+                return;
 
             double goldProbeBonus = 0.0;
             for(const MapPoint gPt : knownGoldSigns)
@@ -6711,7 +6754,7 @@ void SmartFairAI::dispatchGeologists(unsigned currentGF)
             const double score = static_cast<double>(coveredUnexplored) * 14.0
                                  - static_cast<double>(nearestFlagDist) * 1.8 + goldProbeBonus + lostMineProbeBonus;
             probeCandidates.push_back({score, cand});
-        }
+        });
     }
 
     if(probeCandidates.empty())
@@ -6933,7 +6976,6 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
 
         if(demolishedAnySurplus)
         {
-            candidateCacheValid_ = false;
             nextPlanGF_ = std::min(nextPlanGF_, currentGF + 1u);
         }
     }
@@ -7009,7 +7051,6 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             }
             if(demolishedAnyMint)
             {
-                candidateCacheValid_ = false;
                 nextPlanGF_ = std::min(nextPlanGF_, currentGF + 1u);
             }
         }
@@ -7093,16 +7134,10 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         if(inserted || age < 90u)
             continue;
 
-        bool hasGraniteLeft = false;
         const unsigned quarryWorkRadius = getStonemasonWorkRadius(gwb);
-        for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(quarryWorkRadius)))
-        {
-            if(aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
-            {
-                hasGraniteLeft = true;
-                break;
-            }
-        }
+        const bool hasGraniteLeft = gwb.checkPointsInRadius(
+          pos, static_cast<unsigned short>(quarryWorkRadius),
+          [&](const MapPoint pt, unsigned) { return aii.isObjectTypeOnNode(pt, NodalObjectType::Granite); }, false);
 
         if(!hasGraniteLeft)
         {
@@ -7229,15 +7264,12 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             continue;
         }
 
-        bool hasTreesNearby = false;
-        for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(wcWorkRadius)))
-        {
-            if(pt.isValid() && aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
-            {
-                hasTreesNearby = true;
-                break;
-            }
-        }
+        const bool hasTreesNearby = gwb.checkPointsInRadius(
+          pos, static_cast<unsigned short>(wcWorkRadius),
+          [&](const MapPoint pt, unsigned) {
+              return pt.isValid() && aii.getSurfaceResource(pt) == AISurfaceResource::Wood;
+          },
+          false);
 
         if(hasTreesNearby)
         {
@@ -7254,14 +7286,25 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             {
                 demolishWithStubFlag(wc, key);
                 activeTrackedKeys.erase(key);
+                bool clearedUnreach = false;
                 for(auto uIt = tempUnreachableCooldown_.begin(); uIt != tempUnreachableCooldown_.end();)
                 {
                     const MapPoint uPos(static_cast<MapCoord>(uIt->first % width),
                                         static_cast<MapCoord>(uIt->first / width));
                     if(uPos.isValid() && gwb.calcDistance(pos, uPos) <= 12u)
+                    {
                         uIt = tempUnreachableCooldown_.erase(uIt);
-                    else
+                        clearedUnreach = true;
+                    } else
+                    {
                         ++uIt;
+                    }
+                }
+                if(clearedUnreach)
+                {
+                    reservedTrainingCastleSpotsValid_ = false;
+                    mainRoadSplitPointsValid_ = false;
+                    validSiteMemo_.clear();
                 }
                 for(auto bIt = blockedSiteCooldown_.begin(); bIt != blockedSiteCooldown_.end();)
                 {
@@ -7339,7 +7382,7 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         if(worstFarm)
         {
             bool foundBetterMeadow = false;
-            for(const MapPoint cand : getOwnedCandidatePoints())
+            for(const MapPoint cand : getCandidatePointsForBuilding(BuildingType::Farm))
             {
                 if(aii.getBuildingQuality(cand) != BuildingQuality::Castle)
                     continue;
@@ -7373,7 +7416,6 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
                 demolishWithStubFlag(worstFarm, wKey);
                 activeTrackedKeys.erase(wKey);
                 lastFarmRelocationGF_ = currentGF;
-                candidateCacheValid_ = false;
                 nextPlanGF_ = std::min(nextPlanGF_, currentGF + 1u);
             }
         }
@@ -7465,44 +7507,41 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
         {
             const unsigned char myId = aii.getPlayerId();
             const uint8_t myOwner = static_cast<uint8_t>(myId + 1u);
-            bool coversUsefulMineSpot = false;
-            for(const MapPoint pt : gwb.getPointsInRadius(fPos, 6))
-            {
-                if(!pt.isValid())
-                    continue;
-                const uint8_t owner = gwb.getNode(pt).owner;
-                if(owner != myOwner && owner != 0u)
-                    continue;
-                if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
-                    continue;
-                const unsigned ptKey = encode(pt);
-                if(depletedMineSpots_.find(ptKey) != depletedMineSpots_.end())
-                    continue;
+            const bool coversUsefulMineSpot = gwb.checkPointsInRadius(
+              fPos, 6,
+              [&](const MapPoint pt, unsigned) {
+                  if(!pt.isValid())
+                      return false;
+                  const uint8_t owner = gwb.getNode(pt).owner;
+                  if(owner != myOwner && owner != 0u)
+                      return false;
+                  if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
+                      return false;
+                  const unsigned ptKey = encode(pt);
+                  if(depletedMineSpots_.find(ptKey) != depletedMineSpots_.end())
+                      return false;
 
-                if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine)
-                {
-                    const bool isUnexplored =
-                      (aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing)
-                       || aii.isObjectTypeOnNode(pt, NodalObjectType::Environment))
-                      && !getSignAt(gwb, pt);
-                    const bool hasKnownOre =
-                      (getSignAt(gwb, pt) != nullptr || knownOreSpots_.find(ptKey) != knownOreSpots_.end())
-                      && gwb.getNode(pt).resources.getAmount() > 0u;
-                    if(isUnexplored || hasKnownOre)
-                    {
-                        coversUsefulMineSpot = true;
-                        break;
-                    }
-                } else if(aii.isObjectTypeOnNode(pt, NodalObjectType::Fire)
-                          && (lostMineSpots_.find(ptKey) != lostMineSpots_.end()
-                              || knownOreSpots_.find(ptKey) != knownOreSpots_.end())
-                          && gwb.getNode(pt).resources.getAmount() > 0u)
-                {
-                    // Zufahrtsfahne nicht abreissen, solange eine zerstoerte Mine auf bekanntem Erz noch brennt
-                    coversUsefulMineSpot = true;
-                    break;
-                }
-            }
+                  if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine)
+                  {
+                      const bool isUnexplored = (aii.isObjectTypeOnNode(pt, NodalObjectType::Nothing)
+                                                 || aii.isObjectTypeOnNode(pt, NodalObjectType::Environment))
+                                                && !getSignAt(gwb, pt);
+                      const bool hasKnownOre =
+                        (getSignAt(gwb, pt) != nullptr || knownOreSpots_.find(ptKey) != knownOreSpots_.end())
+                        && gwb.getNode(pt).resources.getAmount() > 0u;
+                      return isUnexplored || hasKnownOre;
+                  }
+                  if(aii.isObjectTypeOnNode(pt, NodalObjectType::Fire)
+                     && (lostMineSpots_.find(ptKey) != lostMineSpots_.end()
+                         || knownOreSpots_.find(ptKey) != knownOreSpots_.end())
+                     && gwb.getNode(pt).resources.getAmount() > 0u)
+                  {
+                      // Zufahrtsfahne nicht abreissen, solange eine zerstoerte Mine auf bekanntem Erz noch brennt
+                      return true;
+                  }
+                  return false;
+              },
+              false);
             if(coversUsefulMineSpot)
                 continue;
         }
@@ -7516,7 +7555,6 @@ void SmartFairAI::manageMinesAndQuarries(unsigned currentGF)
             aii.DestroyFlag(flag);
             deadEndFlagTicks_.erase(fKey);
             activeDeadEndKeys.erase(fKey);
-            candidateCacheValid_ = false;
             ++prunedFlagsThisTick;
         }
     }
@@ -7925,14 +7963,62 @@ void SmartFairAI::manageStorehouses()
 // 4. FAHNEN-SPLITTING, BAUERNHOF-SCHUTZ & STRASSENNETZ-ANBINDUNG / REPARATUR
 // ============================================================================
 
-std::vector<const noFlag*> SmartFairAI::collectMainNetworkFlags() const
+const std::vector<const noFlag*>& SmartFairAI::collectMainNetworkFlags() const
 {
-    if(const nobHQ* hq = aii.getHeadquarter())
+    if(!mainNetworkCacheValid_)
     {
-        if(const noFlag* hqFlag = hq->getFlag())
-            return collectFlagsFromSeeds(aii, {hqFlag});
+        if(const nobHQ* hq = aii.getHeadquarter())
+        {
+            if(const noFlag* hqFlag = hq->getFlag())
+                mainFlagsCache_ = collectFlagsFromSeeds(aii, {hqFlag});
+            else
+                mainFlagsCache_ = collectFlags(aii);
+        } else
+        {
+            mainFlagsCache_ = collectFlags(aii);
+        }
+        mainNetworkCacheValid_ = true;
     }
-    return collectFlags(aii);
+    return mainFlagsCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getMainRoadSplitPoints() const
+{
+    if(!mainRoadSplitPointsValid_)
+    {
+        mainRoadSplitPointsCache_.clear();
+        std::unordered_set<const RoadSegment*> visitedSegs;
+        for(const noFlag* netFlag : collectMainNetworkFlags())
+        {
+            if(!netFlag)
+                continue;
+            for(const Direction dir : helpers::EnumRange<Direction>{})
+            {
+                const RoadSegment* seg = netFlag->getRoute(dir);
+                if(!isRoadToFlag(seg) || seg->getF1() != netFlag || !visitedSegs.insert(seg).second)
+                    continue;
+
+                const unsigned segLen = seg->getLength();
+                if(segLen < 4u)
+                    continue;
+
+                MapPoint cur = netFlag->getPos();
+                for(unsigned step = 0u; step + 1u < segLen; ++step)
+                {
+                    cur = gwb.getNeighbour(cur, seg->getRoute(step));
+                    if(!cur.isValid())
+                        break;
+                    if(step < 1u || step + 2u >= segLen)
+                        continue;
+                    if(!canSafelyPlaceSplitFlag(cur))
+                        continue;
+                    mainRoadSplitPointsCache_.push_back(cur);
+                }
+            }
+        }
+        mainRoadSplitPointsValid_ = true;
+    }
+    return mainRoadSplitPointsCache_;
 }
 
 bool SmartFairAI::connectFlagComponentToNetwork(const std::vector<const noFlag*>& islandFlags,
@@ -8010,7 +8096,7 @@ bool SmartFairAI::connectFlagComponentToNetwork(const std::vector<const noFlag*>
 
         std::vector<Direction> route;
         unsigned rawLength = 0u;
-        if(!aii.findFreePathForNewRoad(p.startPos, p.endPos, &route, &rawLength))
+        if(!aii.findFreePathForNewRoad(p.startPos, p.endPos, &route, &rawLength, std::min(maxLength, bestLength)))
             continue;
 
         const unsigned stepLen = static_cast<unsigned>(route.size());
@@ -8239,7 +8325,7 @@ bool SmartFairAI::bridgeComponentViaOwnCorridor(const std::vector<const noFlag*>
     {
         std::vector<Direction> route;
         unsigned rawLen = 0u;
-        if(!aii.findFreePathForNewRoad(reachedIslandPos, targetSeed.pos, &route, &rawLen) || route.empty())
+        if(!aii.findFreePathForNewRoad(reachedIslandPos, targetSeed.pos, &route, &rawLen, directLimit) || route.empty())
             route = buildRouteFromCorrPath(0u, corrPath.size() - 1u);
         if(!route.empty())
             return aii.BuildRoad(reachedIslandPos, false, route);
@@ -8293,7 +8379,9 @@ bool SmartFairAI::bridgeComponentViaOwnCorridor(const std::vector<const noFlag*>
         nextConnectGF_ = currentGF + 1u;
         std::vector<Direction> subRoute;
         unsigned rawLen = 0u;
-        if(!aii.findFreePathForNewRoad(reachedIslandPos, relayPos, &subRoute, &rawLen) || subRoute.empty())
+        const unsigned relayMaxLen = std::min(95u, static_cast<unsigned>(relayIdx) + 12u);
+        if(!aii.findFreePathForNewRoad(reachedIslandPos, relayPos, &subRoute, &rawLen, relayMaxLen)
+           || subRoute.empty())
             subRoute = buildRouteFromCorrPath(0u, relayIdx);
         if(!subRoute.empty())
             aii.BuildRoad(reachedIslandPos, false, subRoute);
@@ -8739,12 +8827,23 @@ void SmartFairAI::ensureBuildingSitesConnected(unsigned currentGF)
             ++it;
     }
 
+    bool clearedUnreach = false;
     for(auto it = tempUnreachableCooldown_.begin(); it != tempUnreachableCooldown_.end();)
     {
         if((currentGF - it->second) >= TEMP_UNREACHABLE_COOLDOWN_GF)
+        {
             it = tempUnreachableCooldown_.erase(it);
-        else
+            clearedUnreach = true;
+        } else
+        {
             ++it;
+        }
+    }
+    if(clearedUnreach)
+    {
+        reservedTrainingCastleSpotsValid_ = false;
+        mainRoadSplitPointsValid_ = false;
+        validSiteMemo_.clear();
     }
 
     for(auto it = congestionBypassCooldown_.begin(); it != congestionBypassCooldown_.end();)
@@ -8766,7 +8865,7 @@ void SmartFairAI::optimizeHqRoadNetwork()
         return;
 
     const MapPoint hqFlagPos = hqFlag->getPos();
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    const std::vector<const noFlag*>& mainFlags = collectMainNetworkFlags();
     if(mainFlags.size() < 2u)
         return;
 
@@ -8808,8 +8907,11 @@ void SmartFairAI::optimizeHqRoadNetwork()
 
                 std::vector<Direction> route;
                 unsigned rawLength = 0u;
-                if(!aii.findFreePathForNewRoad(hqFlagPos, targetPos, &route, &rawLength))
+                if(!aii.findFreePathForNewRoad(hqFlagPos, targetPos, &route, &rawLength,
+                                               std::min(12u, approxDist + 2u)))
+                {
                     continue;
+                }
 
                 const unsigned stepLen = static_cast<unsigned>(route.size());
                 // Nur kurze, moeglichst gerade Stern-Strahlen bauen (keine verwundenen Umwege)
@@ -8874,8 +8976,8 @@ void SmartFairAI::relieveCongestedRoadSegments()
         {
             std::vector<Direction> routeB;
             unsigned lenB = 0u;
-            if(aii.findFreePathForNewRoad(bp.midFlag, bp.flagB, &routeB, &lenB) && !routeB.empty()
-               && lenB <= CONGESTION_BYPASS_MAX_LEG_LEN + 1u
+            if(aii.findFreePathForNewRoad(bp.midFlag, bp.flagB, &routeB, &lenB, CONGESTION_BYPASS_MAX_LEG_LEN + 1u)
+               && !routeB.empty() && lenB <= CONGESTION_BYPASS_MAX_LEG_LEN + 1u
                && !routePassesThrough(bp.midFlag, routeB, bp.flagA))
             {
                 aii.BuildRoad(bp.midFlag, false, routeB);
@@ -8898,7 +9000,7 @@ void SmartFairAI::relieveCongestedRoadSegments()
         }
     }
 
-    const std::vector<const noFlag*> allFlags = collectMainNetworkFlags();
+    const std::vector<const noFlag*>& allFlags = collectMainNetworkFlags();
     if(allFlags.size() < 2u)
         return;
 
@@ -9031,7 +9133,7 @@ void SmartFairAI::relieveCongestedRoadSegments()
 
             std::vector<Direction> route;
             unsigned len = 0u;
-            if(!aii.findFreePathForNewRoad(fromPos, toPos, &route, &len))
+            if(!aii.findFreePathForNewRoad(fromPos, toPos, &route, &len, CONGESTION_BYPASS_MAX_LEG_LEN))
                 continue;
             if(route.empty() || len > CONGESTION_BYPASS_MAX_LEG_LEN)
                 continue;
@@ -9095,7 +9197,7 @@ void SmartFairAI::relieveCongestedRoadSegments()
 
             std::vector<Direction> routeA;
             unsigned lenA = 0u;
-            if(!aii.findFreePathForNewRoad(posA, cand, &routeA, &lenA) || routeA.empty()
+            if(!aii.findFreePathForNewRoad(posA, cand, &routeA, &lenA, CONGESTION_BYPASS_MAX_LEG_LEN) || routeA.empty()
                || lenA > CONGESTION_BYPASS_MAX_LEG_LEN)
             {
                 return;
@@ -9107,7 +9209,7 @@ void SmartFairAI::relieveCongestedRoadSegments()
 
             std::vector<Direction> routeB;
             unsigned lenB = 0u;
-            if(!aii.findFreePathForNewRoad(posB, cand, &routeB, &lenB) || routeB.empty()
+            if(!aii.findFreePathForNewRoad(posB, cand, &routeB, &lenB, CONGESTION_BYPASS_MAX_LEG_LEN) || routeB.empty()
                || lenB > CONGESTION_BYPASS_MAX_LEG_LEN)
             {
                 return;
@@ -9134,10 +9236,8 @@ void SmartFairAI::relieveCongestedRoadSegments()
             }
         };
 
-        for(const MapPoint cand : gwb.getPointsInRadius(posA, 5))
-            evaluateMidCandidate(cand);
-        for(const MapPoint cand : gwb.getPointsInRadius(posB, 5))
-            evaluateMidCandidate(cand);
+        gwb.forEachPointInRadius(posA, 5, [&](const MapPoint cand, unsigned) { evaluateMidCandidate(cand); });
+        gwb.forEachPointInRadius(posB, 5, [&](const MapPoint cand, unsigned) { evaluateMidCandidate(cand); });
 
         if(bestMidPos.isValid() && !bestRouteA.empty())
         {
@@ -9364,43 +9464,16 @@ std::optional<MapPoint> SmartFairAI::findCloserRoadSplitPoint(MapPoint startFlag
     if(!startFlagPos.isValid() || maxDistExclusive <= 2u)
         return std::nullopt;
 
-    std::unordered_set<const RoadSegment*> visitedSegs;
     std::optional<MapPoint> bestSplit;
     unsigned bestDist = maxDistExclusive;
 
-    for(const noFlag* flag : collectMainNetworkFlags())
+    for(const MapPoint cur : getMainRoadSplitPoints())
     {
-        if(!flag)
-            continue;
-        for(const Direction dir : helpers::EnumRange<Direction>{})
+        const unsigned d = gwb.calcDistance(startFlagPos, cur);
+        if(d >= 2u && d < bestDist)
         {
-            const RoadSegment* seg = flag->getRoute(dir);
-            if(!isRoadToFlag(seg) || seg->getF1() != flag || !visitedSegs.insert(seg).second)
-                continue;
-
-            const unsigned len = seg->getLength();
-            if(len < 4u)
-                continue;
-
-            MapPoint cur = flag->getPos();
-            for(unsigned step = 0u; step + 1u < len; ++step)
-            {
-                cur = gwb.getNeighbour(cur, seg->getRoute(step));
-                if(!cur.isValid())
-                    break;
-                // Mindestens 2 Schritte Abstand zu beiden Endfahnen der Strasse
-                if(step < 1u || step + 2u >= len)
-                    continue;
-                if(!canSafelyPlaceSplitFlag(cur))
-                    continue;
-
-                const unsigned d = gwb.calcDistance(startFlagPos, cur);
-                if(d >= 2u && d < bestDist)
-                {
-                    bestDist = d;
-                    bestSplit = cur;
-                }
-            }
+            bestDist = d;
+            bestSplit = cur;
         }
     }
 
@@ -9464,82 +9537,154 @@ std::optional<SmartFairAI::RoadPathResult>
 SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength, bool strictFarmCheck,
                                        MapPoint forbiddenPoint, bool allowRoadSplits) const
 {
-    struct TargetCandidate
+    if(!startFlagPos.isValid() || maxLength == 0u)
+        return std::nullopt;
+
+    const unsigned width = gwb.getWidth();
+    const unsigned height = gwb.getHeight();
+    const size_t totalTiles = static_cast<size_t>(width) * height;
+    const auto toIdx = [&](MapPoint p) { return static_cast<size_t>(p.y) * width + p.x; };
+
+    if(roadTargetStamp_.size() != totalTiles)
     {
-        unsigned approxDist;
-        MapPoint pos;
-        bool needsFlag;
-    };
+        roadTargetStamp_.assign(totalTiles, 0u);
+        roadTargetNeedsFlag_.assign(totalTiles, 0u);
+        roadTargetEpoch_ = 0u;
+    }
+    if(++roadTargetEpoch_ == 0u)
+    {
+        std::fill(roadTargetStamp_.begin(), roadTargetStamp_.end(), 0u);
+        roadTargetEpoch_ = 1u;
+    }
+    const uint32_t targetEpoch = roadTargetEpoch_;
 
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
-    std::vector<TargetCandidate> candidates;
-    candidates.reserve(mainFlags.size() * 2u);
-
-    for(const noFlag* netFlag : mainFlags)
+    unsigned targetCount = 0u;
+    for(const noFlag* netFlag : collectMainNetworkFlags())
     {
         if(!netFlag)
             continue;
 
         const MapPoint targetPos = netFlag->getPos();
-        if(!targetPos.isValid() || targetPos == startFlagPos)
+        if(!targetPos.isValid() || targetPos == startFlagPos || targetPos == forbiddenPoint)
             continue;
 
         const unsigned approxDist = gwb.calcDistance(startFlagPos, targetPos);
         if(approxDist == 0u || approxDist > maxLength)
             continue;
 
-        candidates.push_back({approxDist, targetPos, false});
+        const size_t k = toIdx(targetPos);
+        if(roadTargetStamp_[k] != targetEpoch)
+        {
+            roadTargetStamp_[k] = targetEpoch;
+            roadTargetNeedsFlag_[k] = 0u;
+            ++targetCount;
+        }
     }
 
     // Optional auch gueltige T-Kreuzungspunkte auf noch ungesplitteten Hauptstrassen als Ziel aufnehmen
     if(allowRoadSplits)
     {
-        std::unordered_set<const RoadSegment*> visitedSegs;
-        for(const noFlag* netFlag : mainFlags)
+        for(const MapPoint cur : getMainRoadSplitPoints())
         {
-            if(!netFlag)
+            if(!cur.isValid() || cur == startFlagPos || cur == forbiddenPoint)
                 continue;
-            for(const Direction dir : helpers::EnumRange<Direction>{})
+
+            const unsigned approxDist = gwb.calcDistance(startFlagPos, cur);
+            if(approxDist < 2u || approxDist > maxLength)
+                continue;
+
+            const size_t k = toIdx(cur);
+            if(roadTargetStamp_[k] != targetEpoch)
             {
-                const RoadSegment* seg = netFlag->getRoute(dir);
-                if(!isRoadToFlag(seg) || seg->getF1() != netFlag || !visitedSegs.insert(seg).second)
-                    continue;
-
-                const unsigned segLen = seg->getLength();
-                if(segLen < 4u)
-                    continue;
-
-                MapPoint cur = netFlag->getPos();
-                for(unsigned step = 0u; step + 1u < segLen; ++step)
-                {
-                    cur = gwb.getNeighbour(cur, seg->getRoute(step));
-                    if(!cur.isValid())
-                        break;
-                    if(step < 1u || step + 2u >= segLen)
-                        continue;
-
-                    const unsigned approxDist = gwb.calcDistance(startFlagPos, cur);
-                    if(approxDist < 2u || approxDist > maxLength)
-                        continue;
-                    if(!canSafelyPlaceSplitFlag(cur))
-                        continue;
-
-                    candidates.push_back({approxDist, cur, true});
-                }
+                roadTargetStamp_[k] = targetEpoch;
+                roadTargetNeedsFlag_[k] = 1u;
+                ++targetCount;
             }
         }
     }
 
-    std::sort(candidates.begin(), candidates.end(), [](const TargetCandidate& a, const TargetCandidate& b) {
-        if(a.approxDist != b.approxDist)
-            return a.approxDist < b.approxDist;
+    if(targetCount == 0u)
+        return std::nullopt;
+
+    // Stufe 1: Eine begrenzte Multi-Target-BFS ueber bebaubares eigenes Land als exakter Erreichbarkeitsfilter
+    // und Distanz-Untergrenze (ohne forbiddenPoint)
+    if(roadBfsStamp_.size() != totalTiles)
+    {
+        roadBfsStamp_.assign(totalTiles, 0u);
+        roadBfsDist_.assign(totalTiles, 0u);
+        roadBfsEpoch_ = 0u;
+    }
+    if(++roadBfsEpoch_ == 0u)
+    {
+        std::fill(roadBfsStamp_.begin(), roadBfsStamp_.end(), 0u);
+        roadBfsEpoch_ = 1u;
+    }
+    const uint32_t bfsEpoch = roadBfsEpoch_;
+
+    struct ReachedTarget
+    {
+        unsigned minSteps;
+        MapPoint pos;
+        bool needsFlag;
+    };
+
+    std::vector<ReachedTarget> reachedTargets;
+    reachedTargets.reserve(std::min<unsigned>(targetCount, 64u));
+
+    roadBfsQueue_.clear();
+    const size_t startIdx = toIdx(startFlagPos);
+    roadBfsStamp_[startIdx] = bfsEpoch;
+    roadBfsDist_[startIdx] = 0u;
+    roadBfsQueue_.push_back(startFlagPos);
+
+    for(size_t head = 0u; head < roadBfsQueue_.size(); ++head)
+    {
+        const MapPoint cur = roadBfsQueue_[head];
+        const unsigned curDist = roadBfsDist_[toIdx(cur)];
+        if(curDist >= maxLength)
+            continue;
+
+        const unsigned nextDist = curDist + 1u;
+        for(const Direction dir : helpers::EnumRange<Direction>{})
+        {
+            const MapPoint nb = gwb.getNeighbour(cur, dir);
+            if(!nb.isValid() || nb == forbiddenPoint)
+                continue;
+            const size_t nbIdx = toIdx(nb);
+
+            if(roadTargetStamp_[nbIdx] == targetEpoch)
+            {
+                reachedTargets.push_back({nextDist, nb, roadTargetNeedsFlag_[nbIdx] != 0u});
+                roadTargetStamp_[nbIdx] = 0u;
+            }
+
+            if(roadBfsStamp_[nbIdx] != bfsEpoch && aii.isOwnTerritory(nb) && gwb.isRoadAvailable(false, nb))
+            {
+                roadBfsStamp_[nbIdx] = bfsEpoch;
+                roadBfsDist_[nbIdx] = static_cast<uint16_t>(nextDist);
+                roadBfsQueue_.push_back(nb);
+            }
+        }
+    }
+
+    if(reachedTargets.empty())
+        return std::nullopt;
+
+    std::sort(reachedTargets.begin(), reachedTargets.end(), [](const ReachedTarget& a, const ReachedTarget& b) {
+        if(a.minSteps != b.minSteps)
+            return a.minSteps < b.minSteps;
         return a.needsFlag < b.needsFlag;
     });
 
-    auto findRouteAvoidingForbidden = [&](MapPoint targetPos, std::vector<Direction>& outRoute) -> bool {
+    // Stufe 2: Exakte Komfortstrassen-Suche (inkl. Even-Step-Abstandsregel) nur fuer erreichbare Top-Ziele
+    auto findRouteAvoidingForbidden = [&](MapPoint targetPos, unsigned searchMaxLen,
+                                          std::vector<Direction>& outRoute) -> bool {
+        if(searchMaxLen == 0u)
+            return false;
         std::vector<Direction> directRoute;
         unsigned rawLen = 0u;
-        if(aii.findFreePathForNewRoad(startFlagPos, targetPos, &directRoute, &rawLen) && !directRoute.empty())
+        if(aii.findFreePathForNewRoad(startFlagPos, targetPos, &directRoute, &rawLen, searchMaxLen)
+           && !directRoute.empty())
         {
             if(!routePassesThrough(startFlagPos, directRoute, forbiddenPoint))
             {
@@ -9550,7 +9695,7 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
 
         // Falls der direkte Weg durch eine noch nicht gesetzte Baustelle (forbiddenPoint) fuehrte:
         // kuerzesten 1-Feld-Umweg ueber die freien Nachbarfelder von startFlagPos suchen
-        if(!forbiddenPoint.isValid())
+        if(!forbiddenPoint.isValid() || searchMaxLen <= 1u)
             return false;
 
         unsigned bestDetourLen = std::numeric_limits<unsigned>::max();
@@ -9558,15 +9703,25 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
 
         for(const Direction firstDir : helpers::EnumRange<Direction>{})
         {
+            unsigned maxSubLen = searchMaxLen - 1u;
+            if(bestDetourLen < std::numeric_limits<unsigned>::max())
+            {
+                if(bestDetourLen <= 2u)
+                    break;
+                maxSubLen = std::min(maxSubLen, bestDetourLen - 2u);
+            }
+
             const MapPoint nb = gwb.getNeighbour(startFlagPos, firstDir);
             if(!nb.isValid() || nb == forbiddenPoint || !aii.isOwnTerritory(nb))
                 continue;
             if(!aii.isObjectTypeOnNode(nb, NodalObjectType::Nothing))
                 continue;
+            if(gwb.calcDistance(nb, targetPos) > maxSubLen)
+                continue;
 
             std::vector<Direction> subRoute;
             unsigned subRawLen = 0u;
-            if(!aii.findFreePathForNewRoad(nb, targetPos, &subRoute, &subRawLen) || subRoute.empty())
+            if(!aii.findFreePathForNewRoad(nb, targetPos, &subRoute, &subRawLen, maxSubLen) || subRoute.empty())
                 continue;
             if(routePassesThrough(nb, subRoute, forbiddenPoint) || routePassesThrough(nb, subRoute, startFlagPos))
                 continue;
@@ -9595,13 +9750,14 @@ SmartFairAI::findShortestRoadToNetwork(MapPoint startFlagPos, unsigned maxLength
     bool bestFarmSafe = false;
     bool bestNeedsFlag = true;
 
-    for(const TargetCandidate& cand : candidates)
+    for(const ReachedTarget& cand : reachedTargets)
     {
-        if(cand.approxDist > bestEffectiveLen)
+        if(cand.minSteps > bestEffectiveLen)
             break;
 
+        const unsigned searchMaxLen = std::min(maxLength, bestEffectiveLen);
         std::vector<Direction> route;
-        if(!findRouteAvoidingForbidden(cand.pos, route))
+        if(!findRouteAvoidingForbidden(cand.pos, searchMaxLen, route))
             continue;
 
         const unsigned stepLen = static_cast<unsigned>(route.size());
@@ -9762,7 +9918,8 @@ double SmartFairAI::scoreBuildingSite(MapPoint pos, BuildingType type, const Eco
 
 double SmartFairAI::evaluateWoodcutterSite(MapPoint pos, bool clearingMode) const
 {
-    const unsigned workRadius = getWoodcutterWorkRadius(gwb);
+    ensureTickWoodcutterContext();
+    const unsigned workRadius = tickCtx_.woodcutterWorkRadius;
 
     if(clearingMode)
     {
@@ -9770,82 +9927,33 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos, bool clearingMode) cons
             return -1.0;
 
         unsigned uncoveredMountainTrees = 0u;
-        for(const MapPoint pt : getForestedMountainPoints())
+        for(const MapPoint pt : tickCtx_.uncoveredMountainTrees)
         {
-            if(gwb.calcDistance(pos, pt) <= workRadius && !isTreeCoveredByWoodcutter(pt, workRadius))
+            if(gwb.calcDistance(pos, pt) <= workRadius)
                 ++uncoveredMountainTrees;
         }
 
         unsigned uncoveredUnconnectedTrees = 0u;
-        if(!unconnectedSiteFirstSeenGF_.empty())
+        for(const MapPoint pt : tickCtx_.uncoveredUnconnectedTrees)
         {
-            const unsigned width = gwb.getWidth();
-            std::unordered_set<unsigned> countedUnconn;
-            for(const auto& [siteKey, firstGF] : unconnectedSiteFirstSeenGF_)
-            {
-                (void)firstGF;
-                const MapPoint sitePos(static_cast<MapCoord>(siteKey % width), static_cast<MapCoord>(siteKey / width));
-                if(!sitePos.isValid() || gwb.calcDistance(pos, sitePos) > workRadius + 4u)
-                    continue;
-                for(const MapPoint pt : gwb.getPointsInRadius(sitePos, 4))
-                {
-                    if(!pt.isValid() || gwb.calcDistance(pos, pt) > workRadius)
-                        continue;
-                    if(!aii.isOwnTerritory(pt) || aii.getSurfaceResource(pt) != AISurfaceResource::Wood)
-                        continue;
-                    const unsigned treeKey = static_cast<unsigned>(pt.y) * width + pt.x;
-                    if(!isTreeCoveredByWoodcutter(pt, workRadius) && countedUnconn.insert(treeKey).second)
-                        ++uncoveredUnconnectedTrees;
-                }
-            }
+            if(gwb.calcDistance(pos, pt) <= workRadius)
+                ++uncoveredUnconnectedTrees;
         }
 
         unsigned uncoveredBorderTrees = 0u;
-        for(const MapPoint pt : getBorderForestPoints())
+        for(const MapPoint pt : tickCtx_.uncoveredBorderTrees)
         {
-            if(gwb.calcDistance(pos, pt) <= workRadius
-               && distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
-               && !isTreeCoveredByWoodcutter(pt, workRadius))
-            {
+            if(gwb.calcDistance(pos, pt) <= workRadius)
                 ++uncoveredBorderTrees;
-            }
         }
 
         unsigned uncoveredFlatTrees = 0u;
-        const std::vector<MapPoint>& flatForests = getFlatForestPoints();
-        if(!flatForests.empty())
+        if(tickCtx_.needsFlatForestClearing)
         {
-            const unsigned char myId = aii.getPlayerId();
-            unsigned freeCastleSpots = 0u;
-            unsigned goodFarmSpots = 0u;
-            const bool wantsMoreFarms = (aii.getBuildings(BuildingType::Farm).size() < getMaxFarms());
-            for(const MapPoint cand : getOwnedCandidatePoints())
+            for(const MapPoint pt : tickCtx_.uncoveredFlatTrees)
             {
-                if(!canFitBuildingOnBQ(BuildingType::Fortress, aii.getBuildingQuality(cand)))
-                    continue;
-                if(freeCastleSpots < 6u && !gwb.isMilitaryBuildingNearNode(cand, myId))
-                    ++freeCastleSpots;
-                if(wantsMoreFarms && goodFarmSpots < 2u && !aii.isBuildingNearby(BuildingType::Farm, cand, 4)
-                   && !aii.isBuildingNearby(BuildingType::Forester, cand, 5)
-                   && countFarmableTilesInRadius2(cand) >= FARM_MIN_TILES_NORMAL)
-                {
-                    ++goodFarmSpots;
-                }
-                if(freeCastleSpots >= 6u && (!wantsMoreFarms || goodFarmSpots >= 2u))
-                    break;
-            }
-            const bool needsGoodFarmSpot = wantsMoreFarms && (goodFarmSpots < 2u);
-            if(freeCastleSpots < 6u || needsGoodFarmSpot)
-            {
-                for(const MapPoint pt : flatForests)
-                {
-                    if(gwb.calcDistance(pos, pt) <= workRadius
-                       && distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
-                       && !isTreeCoveredByWoodcutter(pt, workRadius))
-                    {
-                        ++uncoveredFlatTrees;
-                    }
-                }
+                if(gwb.calcDistance(pos, pt) <= workRadius)
+                    ++uncoveredFlatTrees;
             }
         }
 
@@ -9856,11 +9964,10 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos, bool clearingMode) cons
         }
 
         unsigned totalReachableWood = 0u;
-        for(const MapPoint pt : gwb.getPointsInRadius(pos, static_cast<unsigned short>(workRadius)))
-        {
+        gwb.forEachPointInRadius(pos, static_cast<unsigned short>(workRadius), [&](const MapPoint pt, unsigned) {
             if(pt.isValid() && aii.getSurfaceResource(pt) == AISurfaceResource::Wood)
                 ++totalReachableWood;
-        }
+        });
 
         double score = static_cast<double>(uncoveredMountainTrees) * 45.0
                        + static_cast<double>(uncoveredUnconnectedTrees) * 40.0
@@ -9888,9 +9995,9 @@ double SmartFairAI::evaluateWoodcutterSite(MapPoint pos, bool clearingMode) cons
         score += 10.0;
 
     unsigned uncoveredMountainTrees = 0u;
-    for(const MapPoint pt : getForestedMountainPoints())
+    for(const MapPoint pt : tickCtx_.uncoveredMountainTrees)
     {
-        if(gwb.calcDistance(pos, pt) <= workRadius && !isTreeCoveredByWoodcutter(pt, workRadius))
+        if(gwb.calcDistance(pos, pt) <= workRadius)
             ++uncoveredMountainTrees;
     }
     score += std::min(90.0, static_cast<double>(uncoveredMountainTrees) * 18.0);
@@ -9931,20 +10038,17 @@ double SmartFairAI::evaluateForesterSite(MapPoint pos) const
     }
     if(!nearMountain)
     {
-        for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
-        {
-            if(!pt.isValid())
-                continue;
-            if(aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine || isMineableMountainTerrain(gwb, pt))
-            {
-                nearMountain = true;
-                break;
-            }
-        }
+        nearMountain = gwb.checkPointsInRadius(
+          pos, 7,
+          [&](const MapPoint pt, unsigned) {
+              return pt.isValid()
+                     && (aii.getBuildingQualityAnyOwner(pt) == BuildingQuality::Mine || isMineableMountainTerrain(gwb, pt));
+          },
+          false);
     }
     if(nearMountain)
         score -= 35.0;
-    if(aii.calcResourceValue(pos, AIResource::Borderland) > 0)
+    if(getBorderlandValue(pos) > 0)
         score -= 20.0;
 
     return score;
@@ -9957,11 +10061,10 @@ double SmartFairAI::evaluateQuarrySite(MapPoint pos) const
         return -1.0;
 
     unsigned nearbyGraniteNodes = 0u;
-    for(const MapPoint pt : gwb.getPointsInRadius(pos, 7))
-    {
+    gwb.forEachPointInRadius(pos, 7, [&](const MapPoint pt, unsigned) {
         if(pt.isValid() && aii.isObjectTypeOnNode(pt, NodalObjectType::Granite))
             ++nearbyGraniteNodes;
-    }
+    });
 
     const unsigned nearestQuarry = distanceToNearestBuildingOrSite(pos, BuildingType::Quarry);
     if(nearestQuarry <= 1u)
@@ -10083,13 +10186,9 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) cons
         unsigned castleSpots = 0u;
         unsigned houseSpots = 0u;
         unsigned hutSpots = 0u;
-        for(const MapPoint nb : gwb.getPointsInRadius(pos, 8))
-        {
-            if(!nb.isValid() || !aii.isOwnTerritory(nb))
-                continue;
-            const unsigned d = gwb.calcDistance(pos, nb);
-            if(d < 4u || isNearAnyFarm(nb, 3))
-                continue;
+        gwb.forEachPointInRadius(pos, 8, [&](const MapPoint nb, unsigned d) {
+            if(d < 4u || !nb.isValid() || !aii.isOwnTerritory(nb) || isNearAnyFarm(nb, 3))
+                return;
             const BuildingQuality nbq = aii.getBuildingQuality(nb);
             if(canFitBuildingOnBQ(BuildingType::PigFarm, nbq))
                 ++castleSpots;
@@ -10097,7 +10196,7 @@ double SmartFairAI::evaluateFarmSite(MapPoint pos, const EconomyState& eco) cons
                 ++houseSpots;
             if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
                 ++hutSpots;
-        }
+        });
         if(eco.farms < 2u)
         {
             if(houseSpots >= 2u && hutSpots >= 3u)
@@ -10199,7 +10298,12 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         {
             // Muehle nahe eines noch unversorgten Bauernhofs (weder Muehle noch Schweinezucht zugeordnet)
             // sowie an einer Stelle, die direkt daneben (Radius 2..6) Platz fuer Baeckerei & Brunnen bietet
-            const unsigned farmDist = findClosestPoint(getUnassignedFarmPositions()).first;
+            if(!tickCtx_.foodUnassignedFarmsValid)
+            {
+                tickCtx_.unassignedFarms = getUnassignedFarmPositions();
+                tickCtx_.foodUnassignedFarmsValid = true;
+            }
+            const unsigned farmDist = findClosestPoint(tickCtx_.unassignedFarms).first;
             if(farmDist <= 6u)
                 score += 55.0;
             else if(farmDist <= 9u)
@@ -10220,21 +10324,17 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             // Cluster-Pruefung: Hat dieser Muehlen-Standort direkt daneben (Radius 2..6) Platz fuer Baeckerei + Brunnen?
             unsigned nearbyBakerySpots = 0u;
             unsigned nearbyWellSpots = 0u;
-            for(const MapPoint nb : gwb.getPointsInRadius(pos, 6))
-            {
-                if(!nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
-                    continue;
-                const unsigned d = gwb.calcDistance(pos, nb);
-                if(d < 2u || isNearAnyFarm(nb, 3))
-                    continue;
+            gwb.forEachPointInRadius(pos, 6, [&](const MapPoint nb, unsigned d) {
+                if(nearbyBakerySpots >= 2u && nearbyWellSpots >= 3u)
+                    return;
+                if(d < 2u || !nb.isValid() || !aii.isOwnTerritory(nb) || isNearAnyFarm(nb, 3))
+                    return;
                 const BuildingQuality nbq = aii.getBuildingQuality(nb);
                 if(canFitBuildingOnBQ(BuildingType::Bakery, nbq))
                     ++nearbyBakerySpots;
                 if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
                     ++nearbyWellSpots;
-                if(nearbyBakerySpots >= 2u && nearbyWellSpots >= 3u)
-                    break;
-            }
+            });
             if((nearbyBakerySpots >= 1u || bakeryDist <= 6u) && (nearbyWellSpots >= 2u || wellDist <= 6u))
                 score += 55.0;
             else if((nearbyBakerySpots >= 1u || bakeryDist <= 6u) && nearbyWellSpots >= 1u)
@@ -10246,8 +10346,12 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         case BuildingType::Bakery:
         {
             // Baeckerei zwingend moeglichst eng an noch unversorgter Muehle (1:1-Zuordnung) UND Brunnen platzieren
-            const auto [millDist, targetMillPos] =
-              findClosestPoint(getUnassignedBuildingPositions(BuildingType::Mill, BuildingType::Bakery, 12u));
+            if(!tickCtx_.foodUnassignedMillsValid)
+            {
+                tickCtx_.unassignedMills = getUnassignedBuildingPositions(BuildingType::Mill, BuildingType::Bakery, 12u);
+                tickCtx_.foodUnassignedMillsValid = true;
+            }
+            const auto [millDist, targetMillPos] = findClosestPoint(tickCtx_.unassignedMills);
             const unsigned wellAtMillDist =
               targetMillPos.isValid() ? distanceToNearestBuildingOrSite(targetMillPos, BuildingType::Well) : infDist;
             const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
@@ -10269,23 +10373,18 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             {
                 // Falls an dieser Muehle noch kein Brunnen steht, Standorte bevorzugen, die einen gemeinsamen
                 // Hut-Platz (Radius 2..5 zu Muehle UND Baeckerei) frei lassen
-                bool hasSharedWellSpot = false;
-                for(const MapPoint nb : gwb.getPointsInRadius(targetMillPos, 5))
-                {
-                    if(!nb.isValid() || nb == pos || nb == targetMillPos || !aii.isOwnTerritory(nb))
-                        continue;
-                    if(gwb.calcDistance(pos, nb) < 2u || gwb.calcDistance(pos, nb) > 5u
-                       || gwb.calcDistance(targetMillPos, nb) < 2u || isNearAnyFarm(nb, 3))
-                    {
-                        continue;
-                    }
-                    const BuildingQuality nbq = aii.getBuildingQuality(nb);
-                    if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
-                    {
-                        hasSharedWellSpot = true;
-                        break;
-                    }
-                }
+                const bool hasSharedWellSpot = gwb.checkPointsInRadius(
+                  targetMillPos, 5,
+                  [&](const MapPoint nb, unsigned dMill) {
+                      if(dMill < 2u || !nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
+                          return false;
+                      const unsigned dPos = gwb.calcDistance(pos, nb);
+                      if(dPos < 2u || dPos > 5u || isNearAnyFarm(nb, 3))
+                          return false;
+                      const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                      return canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine;
+                  },
+                  false);
                 if(hasSharedWellSpot)
                     score += 22.0;
                 else
@@ -10298,7 +10397,12 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             if(aii.getBuildingQuality(pos) == BuildingQuality::Mine)
                 return -1.0;
 
-            const std::vector<UnservedWaterConsumer> unserved = getUnservedWaterConsumers();
+            if(!tickCtx_.foodWaterValid)
+            {
+                tickCtx_.unservedWaterConsumers = getUnservedWaterConsumers();
+                tickCtx_.foodWaterValid = true;
+            }
+            const std::vector<UnservedWaterConsumer>& unserved = tickCtx_.unservedWaterConsumers;
             unsigned bestUnservedBakeryDist = infDist;
             MapPoint bestBakeryPartner = MapPoint::invalid();
             unsigned bestUnservedPigDist = infDist;
@@ -10387,7 +10491,12 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         {
             // Schweinezucht (Castle-Groesse) nahe eines noch unversorgten Bauernhofs (1:1-Zuordnung)
             // und an einem Platz mit direktem Raum (Radius 2..6, bevorzugt >= 3) fuer Metzgerei + Brunnen
-            const unsigned farmDist = findClosestPoint(getUnassignedFarmPositions()).first;
+            if(!tickCtx_.foodUnassignedFarmsValid)
+            {
+                tickCtx_.unassignedFarms = getUnassignedFarmPositions();
+                tickCtx_.foodUnassignedFarmsValid = true;
+            }
+            const unsigned farmDist = findClosestPoint(tickCtx_.unassignedFarms).first;
             if(farmDist <= 6u)
                 score += 55.0;
             else if(farmDist <= 9u)
@@ -10401,13 +10510,9 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
             unsigned safeSlaughterSpots = 0u;
             unsigned nearbyWellSpots = 0u;
             unsigned safeWellSpots = 0u;
-            for(const MapPoint nb : gwb.getPointsInRadius(pos, 6))
-            {
-                if(!nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
-                    continue;
-                const unsigned d = gwb.calcDistance(pos, nb);
-                if(d < 2u || isNearAnyFarm(nb, 3))
-                    continue;
+            gwb.forEachPointInRadius(pos, 6, [&](const MapPoint nb, unsigned d) {
+                if(d < 2u || !nb.isValid() || !aii.isOwnTerritory(nb) || isNearAnyFarm(nb, 3))
+                    return;
                 const BuildingQuality nbq = aii.getBuildingQuality(nb);
                 if(canFitBuildingOnBQ(BuildingType::Slaughterhouse, nbq))
                 {
@@ -10421,7 +10526,7 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
                     if(d >= 3u)
                         ++safeWellSpots;
                 }
-            }
+            });
             if(safeSlaughterSpots >= 1u && safeWellSpots >= 2u)
                 score += 60.0;
             else if(nearbySlaughterSpots >= 1u && nearbyWellSpots >= 2u)
@@ -10442,8 +10547,13 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
         case BuildingType::Slaughterhouse:
         {
             // Metzgerei zwingend eng an noch unversorgter Schweinezucht (1:1-Zuordnung) UND Brunnen platzieren
-            const auto [pigDist, targetPigPos] = findClosestPoint(
-              getUnassignedBuildingPositions(BuildingType::PigFarm, BuildingType::Slaughterhouse, 12u));
+            if(!tickCtx_.foodUnassignedPigFarmsValid)
+            {
+                tickCtx_.unassignedPigFarms =
+                  getUnassignedBuildingPositions(BuildingType::PigFarm, BuildingType::Slaughterhouse, 12u);
+                tickCtx_.foodUnassignedPigFarmsValid = true;
+            }
+            const auto [pigDist, targetPigPos] = findClosestPoint(tickCtx_.unassignedPigFarms);
             const unsigned wellDist = distanceToNearestBuildingOrSite(pos, BuildingType::Well);
 
             if(pigDist <= 5u)
@@ -10460,20 +10570,17 @@ double SmartFairAI::evaluateFoodProcessingSite(MapPoint pos, BuildingType type, 
                     score += 35.0;
             } else if(pigDist <= 5u && targetPigPos.isValid())
             {
-                bool hasSharedWellSpot = false;
-                for(const MapPoint nb : gwb.getPointsInRadius(targetPigPos, 5))
-                {
-                    if(!nb.isValid() || nb == pos || nb == targetPigPos || !aii.isOwnTerritory(nb))
-                        continue;
-                    if(gwb.calcDistance(pos, nb) < 2u || gwb.calcDistance(targetPigPos, nb) < 2u || isNearAnyFarm(nb, 3))
-                        continue;
-                    const BuildingQuality nbq = aii.getBuildingQuality(nb);
-                    if(canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine)
-                    {
-                        hasSharedWellSpot = true;
-                        break;
-                    }
-                }
+                const bool hasSharedWellSpot = gwb.checkPointsInRadius(
+                  targetPigPos, 5,
+                  [&](const MapPoint nb, unsigned dPig) {
+                      if(dPig < 2u || !nb.isValid() || nb == pos || !aii.isOwnTerritory(nb))
+                          return false;
+                      if(gwb.calcDistance(pos, nb) < 2u || isNearAnyFarm(nb, 3))
+                          return false;
+                      const BuildingQuality nbq = aii.getBuildingQuality(nb);
+                      return canFitBuildingOnBQ(BuildingType::Well, nbq) && nbq != BuildingQuality::Mine;
+                  },
+                  false);
                 if(hasSharedWellSpot)
                     score += 22.0;
                 else
@@ -10618,7 +10725,7 @@ double SmartFairAI::evaluateCatapultSite(MapPoint pos) const
     // Nur landseitig erreichbare feindliche Militaergebaeude bewerten (keine Schussziele ueber unueberwindbares Wasser)
     if(enemyMilLandDist <= 28u)
     {
-        const std::vector<const nobMilitary*> enemies = findReachableEnemyMilitaryBuildings();
+        const std::vector<const nobMilitary*>& enemies = findReachableEnemyMilitaryBuildings();
         for(const nobMilitary* enemy : enemies)
         {
             if(!enemy)
@@ -10700,7 +10807,7 @@ double SmartFairAI::evaluateCatapultSite(MapPoint pos) const
     // Zone 2: Uebergangs-/Aussenzone ohne Feindsicht (nur im Frieden, distToHq > 18, Mindestabstand 16 Felder)
     if(!hasActiveReachableFront())
     {
-        const int borderVal = aii.calcResourceValue(pos, AIResource::Borderland);
+        const int borderVal = getBorderlandValue(pos);
         if(borderVal > 0)
         {
             if(minCatapultDist < CATAPULT_MIN_DIST_PEACE)
@@ -10770,119 +10877,116 @@ double SmartFairAI::evaluateMountainExpansionBonus(MapPoint pos, const EconomySt
     if(mountainPoints.empty() && unclaimedOreSigns.empty())
         return 0.0;
 
+    ensureTickOwnMilAndHqPositions();
+
     auto calcBestExistingDist = [&](MapPoint target) -> unsigned {
         unsigned best = std::numeric_limits<unsigned>::max();
-        if(const nobHQ* hq = aii.getHeadquarter())
-            best = gwb.calcDistance(hq->getPos(), target);
-        for(const nobMilitary* mil : aii.getMilitaryBuildings())
-        {
-            if(mil)
-                best = std::min(best, gwb.calcDistance(mil->getPos(), target));
-        }
-        for(const noBuildingSite* site : aii.getBuildingSites())
-        {
-            if(site && isMilitaryBuildingType(site->getBuildingType()))
-                best = std::min(best, gwb.calcDistance(site->getPos(), target));
-        }
+        for(const MapPoint ownPos : tickCtx_.ownMilAndHqPositions)
+            best = std::min(best, gwb.calcDistance(ownPos, target));
         return best;
     };
-
-    // ------------------------------------------------------------------------
-    // A) Hoechster Fokus bei Goldfund: Militaergebaeude SO NAH WIE MOEGLICH
-    //    an unerschlossene Goldschilder und angrenzende neutrale Gold-Bergfelder bauen!
-    // ------------------------------------------------------------------------
-    std::vector<MapPoint> goldRefs = getVisibleGoldSignPoints();
-    for(const nobUsual* gm : aii.getBuildings(BuildingType::GoldMine))
-    {
-        if(gm)
-            goldRefs.push_back(gm->getPos());
-    }
-    for(const noBuildingSite* site : aii.getBuildingSites())
-    {
-        if(site && site->getBuildingType() == BuildingType::GoldMine)
-            goldRefs.push_back(site->getPos());
-    }
 
     const unsigned targetGoldMines = getTargetGoldMines();
     const unsigned targetIronMines = getTargetIronMines();
     const unsigned maxOreMines = getMaxOreMines();
     const bool skipGoldFocus = allGeneralsWeaponFocus_ && eco.goldMines >= targetGoldMines;
 
-    std::vector<MapPoint> goldTargets;
+    // ------------------------------------------------------------------------
+    // A) Hoechster Fokus bei Goldfund: Militaergebaeude SO NAH WIE MOEGLICH
+    //    an unerschlossene Goldschilder und angrenzende neutrale Gold-Bergfelder bauen!
+    // ------------------------------------------------------------------------
+    double goldExpansionBonus = 0.0;
     if(!skipGoldFocus)
     {
-        for(const MapPoint gSign : getVisibleGoldSignPoints())
+        if(!tickCtx_.mountainGoldValid)
         {
-            const MapPoint se = gwb.getNeighbour(gSign, Direction::SouthEast);
-            const bool readyToMine =
-              aii.isOwnTerritory(gSign) && se.isValid() && aii.isOwnTerritory(se)
-              && (aii.isObjectTypeOnNode(gSign, NodalObjectType::Building)
-                  || aii.isObjectTypeOnNode(gSign, NodalObjectType::Buildingsite)
-                  || aii.getBuildingQuality(gSign) == BuildingQuality::Mine);
-            if(!readyToMine && getLandDistanceFromOwnTerritory(gSign) <= 30u && !hasExpansionSiteNear(gSign, 9u))
-                goldTargets.push_back(gSign);
-        }
-
-        // Auch bei bereits vorhandenen Goldminen angrenzende neutrale Bergfelder am Goldvorkommen sichern,
-        // bevor der Gegner die Goldader uebernehmen kann
-        if(!goldRefs.empty())
-        {
-            for(const MapPoint mPt : mountainPoints)
+            tickCtx_.goldTargetsWithExistingDist.clear();
+            std::vector<MapPoint> goldRefs = getVisibleGoldSignPoints();
+            for(const nobUsual* gm : aii.getBuildings(BuildingType::GoldMine))
             {
-                if(getLandDistanceFromOwnTerritory(mPt) > 28u || hasExpansionSiteNear(mPt, 9u))
-                    continue;
-                for(const MapPoint gRef : goldRefs)
+                if(gm)
+                    goldRefs.push_back(gm->getPos());
+            }
+            for(const noBuildingSite* site : aii.getBuildingSites())
+            {
+                if(site && site->getBuildingType() == BuildingType::GoldMine)
+                    goldRefs.push_back(site->getPos());
+            }
+
+            for(const MapPoint gSign : getVisibleGoldSignPoints())
+            {
+                const MapPoint se = gwb.getNeighbour(gSign, Direction::SouthEast);
+                const bool readyToMine =
+                  aii.isOwnTerritory(gSign) && se.isValid() && aii.isOwnTerritory(se)
+                  && (aii.isObjectTypeOnNode(gSign, NodalObjectType::Building)
+                      || aii.isObjectTypeOnNode(gSign, NodalObjectType::Buildingsite)
+                      || aii.getBuildingQuality(gSign) == BuildingQuality::Mine);
+                if(!readyToMine && getLandDistanceFromOwnTerritory(gSign) <= 30u && !hasExpansionSiteNear(gSign, 9u))
+                    tickCtx_.goldTargetsWithExistingDist.emplace_back(gSign, calcBestExistingDist(gSign));
+            }
+
+            // Auch bei bereits vorhandenen Goldminen angrenzende neutrale Bergfelder am Goldvorkommen sichern,
+            // bevor der Gegner die Goldader uebernehmen kann
+            if(!goldRefs.empty())
+            {
+                for(const MapPoint mPt : mountainPoints)
                 {
-                    if(gwb.calcDistance(mPt, gRef) <= 12u)
+                    if(getLandDistanceFromOwnTerritory(mPt) > 28u || hasExpansionSiteNear(mPt, 9u))
+                        continue;
+                    for(const MapPoint gRef : goldRefs)
                     {
-                        goldTargets.push_back(mPt);
-                        break;
+                        if(gwb.calcDistance(mPt, gRef) <= 12u)
+                        {
+                            tickCtx_.goldTargetsWithExistingDist.emplace_back(mPt, calcBestExistingDist(mPt));
+                            break;
+                        }
                     }
                 }
             }
-        }
-    }
-
-    double goldExpansionBonus = 0.0;
-    if(!goldTargets.empty())
-    {
-        unsigned nearestGoldDist = std::numeric_limits<unsigned>::max();
-        MapPoint nearestGoldTarget = MapPoint::invalid();
-        unsigned coveredGoldTiles = 0u;
-        unsigned newlyClaimedGoldTiles = 0u;
-
-        for(const MapPoint gTarget : goldTargets)
-        {
-            const unsigned d = gwb.calcDistance(pos, gTarget);
-            if(d < nearestGoldDist)
-            {
-                nearestGoldDist = d;
-                nearestGoldTarget = gTarget;
-            }
-            if(d <= 9u)
-            {
-                ++coveredGoldTiles;
-                if(calcBestExistingDist(gTarget) > 8u)
-                    ++newlyClaimedGoldTiles;
-            }
+            tickCtx_.mountainGoldValid = true;
         }
 
-        if(nearestGoldTarget.isValid() && nearestGoldDist <= 30u)
+        if(!tickCtx_.goldTargetsWithExistingDist.empty())
         {
-            const unsigned bestExistingGoldDist = calcBestExistingDist(nearestGoldTarget);
-            const bool advancesCloser =
-              (bestExistingGoldDist < std::numeric_limits<unsigned>::max() && nearestGoldDist < bestExistingGoldDist);
+            unsigned nearestGoldDist = std::numeric_limits<unsigned>::max();
+            MapPoint nearestGoldTarget = MapPoint::invalid();
+            unsigned bestExistingGoldDist = std::numeric_limits<unsigned>::max();
+            unsigned coveredGoldTiles = 0u;
+            unsigned newlyClaimedGoldTiles = 0u;
 
-            if(advancesCloser || newlyClaimedGoldTiles > 0u)
+            for(const auto& [gTarget, existingDist] : tickCtx_.goldTargetsWithExistingDist)
             {
-                // Steiler Naehe-Gradient (-15 Punkte pro Feld Abstand): erzwingt den baufaehigen Platz
-                // direkt an der Felskante des Goldvorkommens statt auf der flachen Wiese dahinter
-                goldExpansionBonus = 155.0 + static_cast<double>(newlyClaimedGoldTiles) * 24.0
-                                     + static_cast<double>(coveredGoldTiles) * 9.0;
-                if(nearestGoldDist <= 24u)
-                    goldExpansionBonus += static_cast<double>(25u - nearestGoldDist) * 15.0;
-                if(advancesCloser)
-                    goldExpansionBonus += static_cast<double>(bestExistingGoldDist - nearestGoldDist) * 24.0;
+                const unsigned d = gwb.calcDistance(pos, gTarget);
+                if(d < nearestGoldDist)
+                {
+                    nearestGoldDist = d;
+                    nearestGoldTarget = gTarget;
+                    bestExistingGoldDist = existingDist;
+                }
+                if(d <= 9u)
+                {
+                    ++coveredGoldTiles;
+                    if(existingDist > 8u)
+                        ++newlyClaimedGoldTiles;
+                }
+            }
+
+            if(nearestGoldTarget.isValid() && nearestGoldDist <= 30u)
+            {
+                const bool advancesCloser = (bestExistingGoldDist < std::numeric_limits<unsigned>::max()
+                                             && nearestGoldDist < bestExistingGoldDist);
+
+                if(advancesCloser || newlyClaimedGoldTiles > 0u)
+                {
+                    // Steiler Naehe-Gradient (-15 Punkte pro Feld Abstand): erzwingt den baufaehigen Platz
+                    // direkt an der Felskante des Goldvorkommens statt auf der flachen Wiese dahinter
+                    goldExpansionBonus = 155.0 + static_cast<double>(newlyClaimedGoldTiles) * 24.0
+                                         + static_cast<double>(coveredGoldTiles) * 9.0;
+                    if(nearestGoldDist <= 24u)
+                        goldExpansionBonus += static_cast<double>(25u - nearestGoldDist) * 15.0;
+                    if(advancesCloser)
+                        goldExpansionBonus += static_cast<double>(bestExistingGoldDist - nearestGoldDist) * 24.0;
+                }
             }
         }
     }
@@ -10948,30 +11052,25 @@ double SmartFairAI::evaluateOffensiveExpansionBonus(MapPoint pos) const
     if(enemyMilLandDist >= LAND_DIST_INF && enemyBorderLandDist >= LAND_DIST_INF)
         return 0.0;
 
-    unsigned bestOwnMilLandDist = LAND_DIST_INF;
-    unsigned bestOwnBorderLandDist = LAND_DIST_INF;
-
-    auto considerExisting = [&](MapPoint ownPos) {
-        const unsigned dMil = getLandDistanceToEnemyMilitary(ownPos);
-        if(dMil < bestOwnMilLandDist)
-            bestOwnMilLandDist = dMil;
-        const unsigned dBor = getLandDistanceToEnemyBorder(ownPos);
-        if(dBor < bestOwnBorderLandDist)
-            bestOwnBorderLandDist = dBor;
-    };
-
-    if(const nobHQ* hq = aii.getHeadquarter())
-        considerExisting(hq->getPos());
-    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    if(!tickCtx_.offensiveValid)
     {
-        if(mil)
-            considerExisting(mil->getPos());
+        ensureTickOwnMilAndHqPositions();
+        tickCtx_.bestOwnMilLandDist = LAND_DIST_INF;
+        tickCtx_.bestOwnBorderLandDist = LAND_DIST_INF;
+        for(const MapPoint ownPos : tickCtx_.ownMilAndHqPositions)
+        {
+            const unsigned dMil = getLandDistanceToEnemyMilitary(ownPos);
+            if(dMil < tickCtx_.bestOwnMilLandDist)
+                tickCtx_.bestOwnMilLandDist = dMil;
+            const unsigned dBor = getLandDistanceToEnemyBorder(ownPos);
+            if(dBor < tickCtx_.bestOwnBorderLandDist)
+                tickCtx_.bestOwnBorderLandDist = dBor;
+        }
+        tickCtx_.offensiveValid = true;
     }
-    for(const noBuildingSite* site : aii.getBuildingSites())
-    {
-        if(site && isMilitaryBuildingType(site->getBuildingType()))
-            considerExisting(site->getPos());
-    }
+
+    const unsigned bestOwnMilLandDist = tickCtx_.bestOwnMilLandDist;
+    const unsigned bestOwnBorderLandDist = tickCtx_.bestOwnBorderLandDist;
 
     double bonus = 0.0;
     if(enemyMilLandDist < LAND_DIST_INF)
@@ -10992,34 +11091,16 @@ double SmartFairAI::evaluateOffensiveExpansionBonus(MapPoint pos) const
     }
 
     // Strategischer Druck auf aufgeklaerte feindliche Katapulte, Minen, Lagerhaeuser und HQs (100% fair, kein FoW-Cheat)
-    const unsigned char myId = aii.getPlayerId();
-    const uint8_t myOwner = static_cast<uint8_t>(myId + 1u);
-    const unsigned numPlayers = aii.getNumPlayers();
+    ensureTickEnemyStrategicBuildings();
     double strategicNearBonus = 0.0;
 
-    for(const MapPoint pt : gwb.getPointsInRadius(pos, 16))
+    for(const VisibleEnemyStrategicBld& bld : tickCtx_.visibleEnemyStrategicBuildings)
     {
-        if(!pt.isValid())
-            continue;
-        const uint8_t owner = gwb.getNode(pt).owner;
-        if(owner == 0u || owner == myOwner)
-            continue;
-        const unsigned pid = static_cast<unsigned>(owner - 1u);
-        if(pid >= numPlayers || !aii.isPlayerAttackable(static_cast<unsigned char>(pid))
-           || gwb.getPlayer(pid).isDefeated())
-        {
-            continue;
-        }
-        if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
-            continue;
-        if(!aii.isObjectTypeOnNode(pt, NodalObjectType::Building))
+        const unsigned dist = gwb.calcDistance(pos, bld.pos);
+        if(dist == 0u || dist > 16u)
             continue;
 
-        const noBase* obj = gwb.getNO(pt);
-        if(!obj)
-            continue;
-
-        switch(static_cast<const noBaseBuilding*>(obj)->getBuildingType())
+        switch(bld.type)
         {
             case BuildingType::Headquarters: strategicNearBonus += 45.0; break;
             case BuildingType::Catapult: strategicNearBonus += 40.0; break;
@@ -11037,21 +11118,8 @@ double SmartFairAI::evaluateOffensiveExpansionBonus(MapPoint pos) const
 
 double SmartFairAI::evaluateDirectionalExpansionBonus(MapPoint pos) const
 {
-    MapPoint hqPos = MapPoint::invalid();
-    if(const nobHQ* hq = aii.getHeadquarter())
-    {
-        hqPos = hq->getPos();
-    } else
-    {
-        for(const nobBaseWarehouse* wh : aii.getStorehouses())
-        {
-            if(wh && wh->getPos().isValid())
-            {
-                hqPos = wh->getPos();
-                break;
-            }
-        }
-    }
+    ensureTickDirectionalContext();
+    const MapPoint hqPos = tickCtx_.dirHqPos;
     if(!hqPos.isValid() || pos == hqPos)
         return 0.0;
 
@@ -11059,39 +11127,24 @@ double SmartFairAI::evaluateDirectionalExpansionBonus(MapPoint pos) const
     const double h = static_cast<double>(gwb.getHeight());
     constexpr double PI = 3.14159265358979323846;
 
-    auto getSector = [&](MapPoint pt) -> unsigned {
-        double dx = static_cast<double>(static_cast<int>(pt.x) - static_cast<int>(hqPos.x));
-        double dy = static_cast<double>(static_cast<int>(pt.y) - static_cast<int>(hqPos.y));
-        if(dx > w * 0.5)
-            dx -= w;
-        else if(dx < -w * 0.5)
-            dx += w;
-        if(dy > h * 0.5)
-            dy -= h;
-        else if(dy < -h * 0.5)
-            dy += h;
+    double dx = static_cast<double>(static_cast<int>(pos.x) - static_cast<int>(hqPos.x));
+    double dy = static_cast<double>(static_cast<int>(pos.y) - static_cast<int>(hqPos.y));
+    if(dx > w * 0.5)
+        dx -= w;
+    else if(dx < -w * 0.5)
+        dx += w;
+    if(dy > h * 0.5)
+        dy -= h;
+    else if(dy < -h * 0.5)
+        dy += h;
 
-        double angle = std::atan2(dy, dx);
-        if(angle < 0.0)
-            angle += 2.0 * PI;
-        const unsigned sector = static_cast<unsigned>(angle / (2.0 * PI / 8.0));
-        return std::min(7u, sector);
-    };
+    double angle = std::atan2(dy, dx);
+    if(angle < 0.0)
+        angle += 2.0 * PI;
+    const unsigned sector = std::min(7u, static_cast<unsigned>(angle / (2.0 * PI / 8.0)));
 
-    std::array<unsigned, 8> sectorCounts = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    for(const nobMilitary* mil : aii.getMilitaryBuildings())
-    {
-        if(mil && mil->getPos() != hqPos)
-            ++sectorCounts[getSector(mil->getPos())];
-    }
-    for(const noBuildingSite* site : aii.getBuildingSites())
-    {
-        if(site && isMilitaryBuildingType(site->getBuildingType()) && site->getPos() != hqPos)
-            ++sectorCounts[getSector(site->getPos())];
-    }
-
-    const unsigned minCount = *std::min_element(sectorCounts.begin(), sectorCounts.end());
-    const unsigned myCount = sectorCounts[getSector(pos)];
+    const unsigned minCount = tickCtx_.dirMinSectorCount;
+    const unsigned myCount = tickCtx_.dirSectorCounts[sector];
 
     if(myCount == 0u)
         return 60.0;
@@ -11114,19 +11167,18 @@ double SmartFairAI::evaluateOpenMeadowExpansionBonus(MapPoint pos) const
     unsigned neutralCastleSpots = 0u;
     unsigned neutralFlatTiles = 0u;
 
-    for(const MapPoint pt : gwb.getPointsInRadius(pos, 10))
-    {
+    gwb.forEachPointInRadius(pos, 10, [&](const MapPoint pt, unsigned) {
         if(!pt.isValid() || gwb.getNode(pt).owner != 0u)
-            continue;
+            return;
         if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
-            continue;
+            return;
 
         const BuildingQuality bq = aii.getBuildingQualityAnyOwner(pt);
         if(bq == BuildingQuality::Castle)
             ++neutralCastleSpots;
         else if(bq == BuildingQuality::House || bq == BuildingQuality::Hut)
             ++neutralFlatTiles;
-    }
+    });
 
     double bonus = std::min(180.0, static_cast<double>(neutralCastleSpots) * 45.0)
                    + std::min(40.0, static_cast<double>(neutralFlatTiles) * 2.5);
@@ -11181,7 +11233,7 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
         return score;
     }
 
-    const int borderVal = aii.calcResourceValue(pos, AIResource::Borderland);
+    const int borderVal = getBorderlandValue(pos);
 
     // Grenz-Ausbildungsburg (1A): erweitert das Gebiet an der Grenze (statt Baracke/Wachstube)
     // und dient sofort als Ausbildungsburg, solange im Hinterland kein Burg-Bauplatz verfuegbar ist
@@ -11251,44 +11303,12 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
                 return -1.0;
         }
 
+        ensureTickTerritoryWatchtowerContext();
         unsigned uncoveredAnchors = 0u;
-        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        for(const auto& [anchorPos, weight] : tickCtx_.uncoveredTerritoryWatchtowerAnchors)
         {
-            if(!mil || isTrainingFortress(mil))
-                continue;
-            const MapPoint mPos = mil->getPos();
-            if(gwb.calcDistance(pos, mPos) <= WATCHTOWER_GRID_COVER_RADIUS
-               && countOwnStrongholdsNear(mPos, WATCHTOWER_GRID_COVER_RADIUS, true) == 0u)
-            {
-                uncoveredAnchors += (isFrontlineBuilding(mPos) || isApproachingEnemyZone(mPos)) ? 2u : 1u;
-            }
-        }
-        for(const nobBaseWarehouse* wh : aii.getStorehouses())
-        {
-            if(!wh || wh->getBuildingType() == BuildingType::Headquarters)
-                continue;
-            const MapPoint wPos = wh->getPos();
-            if(gwb.calcDistance(pos, wPos) <= WATCHTOWER_GRID_COVER_RADIUS
-               && countOwnStrongholdsNear(wPos, WATCHTOWER_GRID_COVER_RADIUS, true) == 0u)
-            {
-                uncoveredAnchors += 2u;
-            }
-        }
-        constexpr BuildingType oreMineTypes[] = {BuildingType::CoalMine, BuildingType::IronMine,
-                                                 BuildingType::GoldMine};
-        for(const BuildingType mt : oreMineTypes)
-        {
-            for(const nobUsual* mine : aii.getBuildings(mt))
-            {
-                if(!mine)
-                    continue;
-                const MapPoint minePos = mine->getPos();
-                if(gwb.calcDistance(pos, minePos) <= WATCHTOWER_GRID_COVER_RADIUS
-                   && countOwnStrongholdsNear(minePos, WATCHTOWER_GRID_COVER_RADIUS, true) == 0u)
-                {
-                    ++uncoveredAnchors;
-                }
-            }
+            if(gwb.calcDistance(pos, anchorPos) <= WATCHTOWER_GRID_COVER_RADIUS)
+                uncoveredAnchors += weight;
         }
 
         if(uncoveredAnchors == 0u && borderVal <= 0 && !approachingEnemy)
@@ -11401,7 +11421,6 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
     if(role == MilitaryRole::BorderStronghold)
     {
         const bool isWatchtower = (type == BuildingType::Watchtower);
-        const std::vector<const nobMilitary*> enemies = findReachableEnemyMilitaryBuildings();
         const unsigned enemyMilLandDist = getLandDistanceToEnemyMilitary(pos);
         const unsigned enemyBorderLandDist = getLandDistanceToEnemyBorder(pos);
 
@@ -11417,25 +11436,23 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
                 return -1.0;
         }
 
+        ensureTickBorderStrongholdContext();
+
         unsigned minEnemyDist = std::numeric_limits<unsigned>::max();
         unsigned minUncoveredEnemyDist = std::numeric_limits<unsigned>::max();
 
         const unsigned maxEnemyCheckDist = isWatchtower ? 24u : EARLY_WARNING_MIL_LAND_DIST;
         const unsigned maxEnemyCoverDist = isWatchtower ? 24u : 34u;
-        const unsigned enemyStrongholdRadius = isWatchtower ? 22u : 26u;
         if(enemyMilLandDist <= maxEnemyCheckDist)
         {
-            for(const nobMilitary* enemy : enemies)
+            for(const ReachableEnemyInfo& enemyInfo : tickCtx_.borderStrongholdEnemies)
             {
-                if(!enemy)
-                    continue;
-                const unsigned d = gwb.calcDistance(pos, enemy->getPos());
+                const unsigned d = gwb.calcDistance(pos, enemyInfo.pos);
                 if(d < minEnemyDist)
                     minEnemyDist = d;
-                const unsigned existingCover =
-                  isWatchtower ? countOwnStrongholdsNear(enemy->getPos(), enemyStrongholdRadius, true)
-                               : countOwnFrontFortressesNear(enemy->getPos(), enemyStrongholdRadius);
-                if(d <= maxEnemyCoverDist && existingCover == 0u && d < minUncoveredEnemyDist)
+                const bool uncovered =
+                  isWatchtower ? enemyInfo.uncoveredForWatchtower : enemyInfo.uncoveredForFortress;
+                if(d <= maxEnemyCoverDist && uncovered && d < minUncoveredEnemyDist)
                     minUncoveredEnemyDist = d;
             }
         }
@@ -11445,22 +11462,11 @@ double SmartFairAI::evaluateMilitarySite(MapPoint pos, BuildingType type, const 
         if(!coversUncoveredFront)
         {
             const unsigned coverRadius = isWatchtower ? BORDER_WATCHTOWER_COVER_RADIUS : BORDER_FORTRESS_COVER_RADIUS;
-            for(const nobMilitary* mil : aii.getMilitaryBuildings())
+            const auto& uncoveredMils =
+              isWatchtower ? tickCtx_.borderWatchtowerUncoveredOwnMils : tickCtx_.borderFortressUncoveredOwnMils;
+            for(const MapPoint mPos : uncoveredMils)
             {
-                if(!mil)
-                    continue;
-                const MapPoint mPos = mil->getPos();
-                if(isWatchtower)
-                {
-                    if(!isFrontlineBuilding(mPos))
-                        continue;
-                } else if(!isFrontlineBuilding(mPos) && !isApproachingEnemyZone(mPos))
-                {
-                    continue;
-                }
-                const unsigned existingCover = isWatchtower ? countOwnStrongholdsNear(mPos, coverRadius, true)
-                                                            : countOwnFrontFortressesNear(mPos, coverRadius);
-                if(gwb.calcDistance(pos, mPos) <= coverRadius && existingCover == 0u)
+                if(gwb.calcDistance(pos, mPos) <= coverRadius)
                 {
                     coversUncoveredFront = true;
                     break;
@@ -11794,14 +11800,25 @@ void SmartFairAI::enforceGoldPolicy(unsigned currentGF)
             nextConnectGF_ = std::min(nextConnectGF_, currentGF);
 
             const MapPoint milPos = mil->getPos();
+            bool clearedUnreach = false;
             for(auto uIt = tempUnreachableCooldown_.begin(); uIt != tempUnreachableCooldown_.end();)
             {
                 const MapPoint uPos(static_cast<MapCoord>(uIt->first % width),
                                     static_cast<MapCoord>(uIt->first / width));
                 if(uPos.isValid() && gwb.calcDistance(milPos, uPos) <= 16u)
+                {
                     uIt = tempUnreachableCooldown_.erase(uIt);
-                else
+                    clearedUnreach = true;
+                } else
+                {
                     ++uIt;
+                }
+            }
+            if(clearedUnreach)
+            {
+                reservedTrainingCastleSpotsValid_ = false;
+                mainRoadSplitPointsValid_ = false;
+                validSiteMemo_.clear();
             }
             for(auto bIt = blockedSiteCooldown_.begin(); bIt != blockedSiteCooldown_.end();)
             {
@@ -11968,7 +11985,7 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
         const bool frontline = isFrontlineBuilding(pos);
         const unsigned frontDist = distanceToNearestOwnFrontline(pos);
         const unsigned enemyLandDist = getLandDistanceToEnemyMilitary(pos);
-        const bool onOuterBorder = (aii.calcResourceValue(pos, AIResource::Borderland) > 0);
+        const bool onOuterBorder = (getBorderlandValue(pos) > 0);
         const auto ageIt = militaryFirstSeenGF_.find(encode(pos));
         const unsigned milAge =
           (ageIt != militaryFirstSeenGF_.end() && currentGF >= ageIt->second) ? (currentGF - ageIt->second) : 0u;
@@ -12038,7 +12055,6 @@ void SmartFairAI::manageMilitaryAndCoins(unsigned currentGF, const EconomyState&
             aii.DestroyFlag(flag);
         demolishedMilitaryCooldown_[encode(demolishedPos)] = currentGF;
         militaryFirstSeenGF_.erase(encode(demolishedPos));
-        candidateCacheValid_ = false;
         landBfsCacheValid_ = false;
     }
 
@@ -12618,8 +12634,8 @@ void SmartFairAI::evaluateTacticalAttacks()
             ++it;
     }
 
-    const std::vector<const nobMilitary*> enemyMils = findVisibleEnemyMilitaryBuildings();
-    const std::vector<const nobBaseWarehouse*> enemyWhs = findVisibleEnemyAttackableWarehouses();
+    const std::vector<const nobMilitary*>& enemyMils = findVisibleEnemyMilitaryBuildings();
+    const std::vector<const nobBaseWarehouse*>& enemyWhs = findVisibleEnemyAttackableWarehouses();
     if(enemyMils.empty() && enemyWhs.empty())
     {
         frontContactStartGF_ = 0u;
@@ -12640,7 +12656,7 @@ void SmartFairAI::evaluateTacticalAttacks()
     }
 
     // Pruefen, ob mindestens ein sichtbares Ziel ueberhaupt in Angriffsreichweite unserer Soldaten liegt
-    if(!hasEnemyTargetInSoldierAttackRange())
+    if(!hasEnemyTargetInSoldierAttackRange(true))
         return;
 
     if(frontContactStartGF_ == 0u)
@@ -12760,14 +12776,22 @@ SmartFairAI::AttackForceSummary SmartFairAI::evaluateAvailableAttackForce(MapPoi
                                                                           bool relaxReserve) const
 {
     AttackForceSummary summary;
-    const std::vector<const nobMilitary*> visibleEnemies = findVisibleEnemyMilitaryBuildings();
+    const std::vector<const nobMilitary*>& visibleEnemies = findVisibleEnemyMilitaryBuildings();
 
     for(const nobMilitary* mil : aii.getMilitaryBuildings())
     {
         if(!mil || mil->isNewBuilt() || mil->isBeingCaptured())
             continue;
 
+        const unsigned troops = mil->getNumTroops();
+        if(troops <= 1u)
+            continue;
+
         const MapPoint milPos = mil->getPos();
+        // Exakte Vorpruefung analog nobMilitary::getNumSoldiersForAttack (spart FoW/Front/findHumanPath)
+        if(gwb.calcDistance(milPos, dest) > BASE_ATTACKING_DISTANCE + (troops - 2u) * EXTENDED_ATTACKING_DISTANCE)
+            continue;
+
         const bool frontline = isFrontlineBuilding(milPos);
         const bool isTraining = isTrainingFortress(mil);
         const bool trainingThreatened = isTraining && isTrainingFortressThreatened(mil);
@@ -12777,7 +12801,6 @@ SmartFairAI::AttackForceSummary SmartFairAI::evaluateAvailableAttackForce(MapPoi
         if(isTraining && !trainingThreatened && !isHqTarget && !relaxReserve)
             continue;
 
-        const unsigned troops = mil->getNumTroops();
         unsigned minKeep = 1u;
         if(!relaxReserve)
         {
@@ -12861,39 +12884,34 @@ double SmartFairAI::computeStrategicTargetBonus(MapPoint targetPos, uint8_t enem
     if(!targetPos.isValid() || enemyOwner == 0u)
         return 0.0;
 
-    const unsigned char myId = aii.getPlayerId();
     double hqBonus = 0.0;
     double catapultBonus = 0.0;
     double mineBonus = 0.0;
     double storehouseBonus = 0.0;
 
+    ensureTickEnemyStrategicBuildings();
+
     // Nur aufgeklaerte feindliche Gebaeude im 12-Felder-Einflussbereich beruecksichtigen (kein FoW-Cheating):
     // 1. Schneise zum gegnerischen HQ oeffnen (+120), 2. Katapult vernichten (+85),
     // 3. Minen abschneiden (+45 Gold / +30 Eisen&Kohle / +15 Granit), 4. Lagerhaus vernichten (+60)
-    for(const MapPoint pt : gwb.getPointsInRadius(targetPos, 12))
+    for(const VisibleEnemyStrategicBld& bld : tickCtx_.visibleEnemyStrategicBuildings)
     {
-        if(!pt.isValid() || pt == targetPos || gwb.getNode(pt).owner != enemyOwner)
+        if(bld.owner != enemyOwner || bld.pos == targetPos)
             continue;
-        if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
-            continue;
-        if(!aii.isObjectTypeOnNode(pt, NodalObjectType::Building))
-            continue;
-
-        const noBase* obj = gwb.getNO(pt);
-        if(!obj)
+        const unsigned dist = gwb.calcDistance(targetPos, bld.pos);
+        if(dist > 12u)
             continue;
 
-        const BuildingType bt = static_cast<const noBaseBuilding*>(obj)->getBuildingType();
-        if(bt == BuildingType::Headquarters)
+        if(bld.type == BuildingType::Headquarters)
         {
             hqBonus += 120.0;
             continue;
         }
 
-        if(gwb.calcDistance(targetPos, pt) > 10u)
+        if(dist > 10u)
             continue;
 
-        switch(bt)
+        switch(bld.type)
         {
             case BuildingType::Catapult: catapultBonus += 85.0; break;
             case BuildingType::GoldMine: mineBonus += 45.0; break;
@@ -13191,13 +13209,7 @@ double SmartFairAI::computeRoadConnectionPenalty(MapPoint buildingPos, BuildingT
     if(!flagPos.isValid())
         return 1000.0;
 
-    unsigned minDist = std::numeric_limits<unsigned>::max();
-    for(const MapPoint netFlagPos : getMainNetworkFlagPositions())
-    {
-        const unsigned dist = gwb.calcDistance(flagPos, netFlagPos);
-        if(dist < minDist)
-            minDist = dist;
-    }
+    const unsigned minDist = getDistanceToNearestMainFlag(flagPos);
 
     const bool isMine = isMineBuildingType(type);
     const bool isEmergencySawmill = (type == BuildingType::Sawmill && extendedReach);
@@ -13330,35 +13342,27 @@ unsigned SmartFairAI::countFarmableTilesInRadius2(MapPoint pos) const
 
     unsigned farmable = 0u;
 
-    for(const MapPoint pt : gwb.getPointsInRadius(pos, 2))
-    {
-        if(!pt.isValid() || gwb.calcDistance(pos, pt) != 2u)
-            continue;
+    gwb.forEachPointInRadius(pos, 2, [&](const MapPoint pt, unsigned dist) {
+        if(dist != 2u || !pt.isValid())
+            return;
         if(!aii.isOwnTerritory(pt))
-            continue;
+            return;
 
         const NodalObjectType noType = gwb.getNO(pt)->getType();
         if(noType != NodalObjectType::Nothing && noType != NodalObjectType::Environment
            && noType != NodalObjectType::Grainfield)
         {
-            continue;
+            return;
         }
 
         // Entspricht nofFarmer::getNewFieldPointQuality: keine Strassen auf dem Feld
-        bool hasRoad = false;
         for(const auto dir : helpers::EnumRange<Direction>{})
         {
             if(gwb.getPointRoad(pt, dir) != PointRoad::None)
-            {
-                hasRoad = true;
-                break;
-            }
+                return;
         }
-        if(hasRoad)
-            continue;
 
         // Keine direkt angrenzenden Gebaeude, Baustellen oder Weinfelder
-        bool blockedByNeighbour = false;
         for(const MapPoint nb : gwb.getNeighbours(pt))
         {
             if(!nb.isValid())
@@ -13367,19 +13371,16 @@ unsigned SmartFairAI::countFarmableTilesInRadius2(MapPoint pos) const
             if(nbType == NodalObjectType::Building || nbType == NodalObjectType::Buildingsite
                || nbType == NodalObjectType::Grapefield)
             {
-                blockedByNeighbour = true;
-                break;
+                return;
             }
         }
-        if(blockedByNeighbour)
-            continue;
 
         // Echter Gruenland-Check (alle 6 Dreiecke Vital -> schliesst Sand, Wueste, Strand, Berg aus)
         if(!isVitalMeadowTile(gwb, aii, pt))
-            continue;
+            return;
 
         ++farmable;
-    }
+    });
 
     return farmable;
 }
@@ -13870,6 +13871,11 @@ void SmartFairAI::refreshMapCaches() const
     refreshLandReachabilityCache();
 
     candidateCache_.clear();
+    mineCandidates_.clear();
+    hutCandidates_.clear();
+    houseCandidates_.clear();
+    castleCandidates_.clear();
+    harborCandidates_.clear();
     unclaimedMountainCache_.clear();
     forestedMountainCache_.clear();
     borderForestCache_.clear();
@@ -13878,15 +13884,19 @@ void SmartFairAI::refreshMapCaches() const
     unclaimedOreSignCache_.clear();
     enemyBorderCache_.clear();
     mainFlagPosCache_.clear();
-    reservedTrainingCastleSpots_.clear();
     ownedFlagsCache_.clear();
     accessibleGraniteCache_ = 0u;
 
     const unsigned width = gwb.getWidth();
     const unsigned height = gwb.getHeight();
+    const size_t totalTiles = static_cast<size_t>(width) * height;
     const unsigned char myId = aii.getPlayerId();
     const uint8_t myOwner = static_cast<uint8_t>(myId + 1u);
     const unsigned numPlayers = aii.getNumPlayers();
+
+    nearBorderlandMask_.assign(totalTiles, 0u);
+    borderlandDist_.assign(totalTiles, 255u);
+    scratchBfsQueue_.clear();
 
     for(unsigned y = 0u; y < height; ++y)
     {
@@ -13955,6 +13965,13 @@ void SmartFairAI::refreshMapCaches() const
 
             if(owner == myOwner)
             {
+                if(aii.isBorder(pt))
+                {
+                    borderlandDist_[ptKey] = 0u;
+                    nearBorderlandMask_[ptKey] = 1u;
+                    scratchBfsQueue_.push_back(pt);
+                }
+
                 if(const noBase* obj = gwb.getNO(pt); obj && obj->getGOT() == GO_Type::Flag)
                     ownedFlagsCache_.push_back(static_cast<const noFlag*>(obj));
 
@@ -13966,20 +13983,18 @@ void SmartFairAI::refreshMapCaches() const
                     } else
                     {
                         const WorldDescription& desc = gwb.getDescription();
-                        bool nearNeutralWalkable = false;
-                        for(const MapPoint nb : gwb.getPointsInRadius(pt, 3))
-                        {
-                            if(!nb.isValid() || gwb.getNode(nb).owner != 0u)
-                                continue;
-                            if(gwb.calcVisiblityWithAllies(nb, myId) == Visibility::Invisible)
-                                continue;
-                            const MapNode& nbNode = gwb.getNode(nb);
-                            if(desc.get(nbNode.t1).is(ETerrain::Walkable) || desc.get(nbNode.t2).is(ETerrain::Walkable))
-                            {
-                                nearNeutralWalkable = true;
-                                break;
-                            }
-                        }
+                        const bool nearNeutralWalkable = gwb.checkPointsInRadius(
+                          pt, 3,
+                          [&](const MapPoint nb, unsigned) {
+                              if(!nb.isValid() || gwb.getNode(nb).owner != 0u)
+                                  return false;
+                              if(gwb.calcVisiblityWithAllies(nb, myId) == Visibility::Invisible)
+                                  return false;
+                              const MapNode& nbNode = gwb.getNode(nb);
+                              return desc.get(nbNode.t1).is(ETerrain::Walkable)
+                                     || desc.get(nbNode.t2).is(ETerrain::Walkable);
+                          },
+                          false);
                         if(nearNeutralWalkable)
                             borderForestCache_.push_back(pt);
                         if(isFlatBuildableTerrain(gwb, pt))
@@ -13989,7 +14004,30 @@ void SmartFairAI::refreshMapCaches() const
 
                 const BuildingQuality bq = aii.getBuildingQuality(pt);
                 if(bq != BuildingQuality::Nothing && bq != BuildingQuality::Flag)
+                {
                     candidateCache_.push_back(pt);
+                    switch(bq)
+                    {
+                        case BuildingQuality::Mine: mineCandidates_.push_back(pt); break;
+                        case BuildingQuality::Hut: hutCandidates_.push_back(pt); break;
+                        case BuildingQuality::House:
+                            hutCandidates_.push_back(pt);
+                            houseCandidates_.push_back(pt);
+                            break;
+                        case BuildingQuality::Castle:
+                            hutCandidates_.push_back(pt);
+                            houseCandidates_.push_back(pt);
+                            castleCandidates_.push_back(pt);
+                            break;
+                        case BuildingQuality::Harbor:
+                            hutCandidates_.push_back(pt);
+                            houseCandidates_.push_back(pt);
+                            castleCandidates_.push_back(pt);
+                            harborCandidates_.push_back(pt);
+                            break;
+                        default: break;
+                    }
+                }
             } else if(owner == 0u)
             {
                 if(isVisible
@@ -14019,16 +14057,86 @@ void SmartFairAI::refreshMapCaches() const
         }
     }
 
-    const std::vector<const noFlag*> mainFlags = collectMainNetworkFlags();
+    // Exakte Borderland-Vormaske: jedes eigene Feld mit Borderland > 0 liegt innerhalb von RES_RADIUS[Borderland]
+    // Schritten (ausschliesslich ueber eigene Felder) zu einem eigenen Grenzfeld
+    constexpr unsigned borderRadius = RES_RADIUS[AIResource::Borderland];
+    for(size_t head = 0u; head < scratchBfsQueue_.size(); ++head)
+    {
+        const MapPoint cur = scratchBfsQueue_[head];
+        const unsigned curIdx = static_cast<unsigned>(cur.y) * width + cur.x;
+        const unsigned curDist = borderlandDist_[curIdx];
+        if(curDist >= borderRadius)
+            continue;
+        const uint8_t nextDist = static_cast<uint8_t>(curDist + 1u);
+        for(const Direction dir : helpers::EnumRange<Direction>{})
+        {
+            const MapPoint nb = gwb.getNeighbour(cur, dir);
+            if(!nb.isValid())
+                continue;
+            const unsigned nbIdx = static_cast<unsigned>(nb.y) * width + nb.x;
+            if(borderlandDist_[nbIdx] <= nextDist || gwb.getNode(nb).owner != myOwner)
+                continue;
+            borderlandDist_[nbIdx] = nextDist;
+            nearBorderlandMask_[nbIdx] = 1u;
+            scratchBfsQueue_.push_back(nb);
+        }
+    }
+
+    const std::vector<const noFlag*>& mainFlags = collectMainNetworkFlags();
     mainFlagPosCache_.reserve(mainFlags.size());
+    distToMainFlagCache_.assign(totalTiles, 255u);
+    scratchBfsQueue_.clear();
     for(const noFlag* flag : mainFlags)
     {
         if(flag && flag->getPos().isValid())
-            mainFlagPosCache_.push_back(flag->getPos());
+        {
+            const MapPoint fPos = flag->getPos();
+            mainFlagPosCache_.push_back(fPos);
+            const unsigned fIdx = static_cast<unsigned>(fPos.y) * width + fPos.x;
+            if(distToMainFlagCache_[fIdx] != 0u)
+            {
+                distToMainFlagCache_[fIdx] = 0u;
+                scratchBfsQueue_.push_back(fPos);
+            }
+        }
     }
 
+    // Uneingeschraenkte 6-Nachbarn-Hex-BFS bis Tiefe 45 (exakt gleich min gwb.calcDistance fuer alle Distanzen <= 45)
+    constexpr unsigned MAX_MAIN_FLAG_BFS_DEPTH = 45u;
+    for(size_t head = 0u; head < scratchBfsQueue_.size(); ++head)
+    {
+        const MapPoint cur = scratchBfsQueue_[head];
+        const unsigned curIdx = static_cast<unsigned>(cur.y) * width + cur.x;
+        const unsigned curDist = distToMainFlagCache_[curIdx];
+        if(curDist >= MAX_MAIN_FLAG_BFS_DEPTH)
+            continue;
+        const uint8_t nextDist = static_cast<uint8_t>(curDist + 1u);
+        for(const Direction dir : helpers::EnumRange<Direction>{})
+        {
+            const MapPoint nb = gwb.getNeighbour(cur, dir);
+            if(!nb.isValid())
+                continue;
+            const unsigned nbIdx = static_cast<unsigned>(nb.y) * width + nb.x;
+            if(distToMainFlagCache_[nbIdx] <= nextDist)
+                continue;
+            distToMainFlagCache_[nbIdx] = nextDist;
+            scratchBfsQueue_.push_back(nb);
+        }
+    }
+
+    reservedTrainingCastleSpotsValid_ = false;
+    candidateCacheValid_ = true;
+}
+
+void SmartFairAI::refreshReservedTrainingCastleSpots() const
+{
+    if(reservedTrainingCastleSpotsValid_)
+        return;
+
+    reservedTrainingCastleSpots_.clear();
+
     // Solange noch nicht alle gewuenschten Hinterland-Ausbildungsburgen stehen (1 in Stufe 1, 2 ab Stufe 2),
-    // 1-2 beste HQ-nahe regelkonforme Castle-Plaetze reservieren, damit Bauernhoefe, Foerster, Baracken und Strassen sie nicht verbauen
+    // 1-2 beste HQ-nahe Castle-Plaetze reservieren, damit Bauernhoefe, Foerster, Baracken und Strassen sie nicht verbauen
     const unsigned desiredTrainingSlots =
       (secondTrainingFortUnlocked_ || economyExpansionActive_) ? MAX_TRAINING_FORTRESSES_STAGE2
                                                                : MAX_TRAINING_FORTRESSES_STAGE1;
@@ -14037,14 +14145,14 @@ void SmartFairAI::refreshMapCaches() const
       || (hasFallbackTrainingFortress() && countSafeBacklandFortresses() < static_cast<unsigned>(trainingForts_.size()));
     if(needsReservedCastleSpot)
     {
+        const unsigned width = gwb.getWidth();
+        const unsigned char myId = aii.getPlayerId();
         const nobHQ* hq = aii.getHeadquarter();
         const MapPoint hqPos = hq ? hq->getPos() : MapPoint::invalid();
         std::vector<std::pair<double, MapPoint>> castleCandidates;
 
-        for(const MapPoint pt : candidateCache_)
+        for(const MapPoint pt : castleCandidates_)
         {
-            if(!canFitBuildingOnBQ(BuildingType::Fortress, aii.getBuildingQuality(pt)))
-                continue;
             if(gwb.isMilitaryBuildingNearNode(pt, myId))
                 continue;
 
@@ -14063,13 +14171,7 @@ void SmartFairAI::refreshMapCaches() const
             if(!flagPos.isValid() || !aii.isOwnTerritory(flagPos))
                 continue;
 
-            unsigned minFlagDist = std::numeric_limits<unsigned>::max();
-            for(const MapPoint netFlagPos : mainFlagPosCache_)
-            {
-                const unsigned d = gwb.calcDistance(flagPos, netFlagPos);
-                if(d < minFlagDist)
-                    minFlagDist = d;
-            }
+            const unsigned minFlagDist = getDistanceToNearestMainFlag(flagPos);
             if(minFlagDist == std::numeric_limits<unsigned>::max() || minFlagDist > 36u)
                 continue;
 
@@ -14120,13 +14222,436 @@ void SmartFairAI::refreshMapCaches() const
         }
     }
 
-    candidateCacheValid_ = true;
+    reservedTrainingCastleSpotsValid_ = true;
+}
+
+unsigned SmartFairAI::getDistanceToNearestMainFlag(MapPoint pos) const
+{
+    refreshMapCaches();
+    if(!pos.isValid())
+        return std::numeric_limits<unsigned>::max();
+    const size_t idx = static_cast<size_t>(pos.y) * gwb.getWidth() + pos.x;
+    if(idx >= distToMainFlagCache_.size())
+        return std::numeric_limits<unsigned>::max();
+    const uint8_t d = distToMainFlagCache_[idx];
+    return (d >= 255u) ? std::numeric_limits<unsigned>::max() : static_cast<unsigned>(d);
+}
+
+int SmartFairAI::getBorderlandValue(MapPoint pos) const
+{
+    if(!pos.isValid())
+        return 0;
+    refreshMapCaches();
+    if(aii.isOwnTerritory(pos))
+    {
+        const size_t idx = static_cast<size_t>(pos.y) * gwb.getWidth() + pos.x;
+        if(idx < nearBorderlandMask_.size() && nearBorderlandMask_[idx] == 0u)
+            return 0;
+    }
+    return aii.calcResourceValue(pos, AIResource::Borderland);
+}
+
+void SmartFairAI::ensureTickVisibleEnemies() const
+{
+    if(tickCtx_.visibleEnemiesValid)
+        return;
+
+    tickCtx_.visibleEnemyMils.clear();
+    tickCtx_.visibleEnemyAttackableWhs.clear();
+    const unsigned numPlayers = aii.getNumPlayers();
+    const unsigned char myId = aii.getPlayerId();
+
+    for(unsigned pid = 0u; pid < numPlayers; ++pid)
+    {
+        if(pid == myId || !aii.isPlayerAttackable(static_cast<unsigned char>(pid)))
+            continue;
+
+        const GamePlayer& enemy = gwb.getPlayer(pid);
+        if(enemy.isDefeated())
+            continue;
+
+        const BuildingRegister& reg = enemy.getBuildingRegister();
+        for(const nobMilitary* mil : reg.getMilitaryBuildings())
+        {
+            if(mil && gwb.calcVisiblityWithAllies(mil->getPos(), myId) != Visibility::Invisible)
+                tickCtx_.visibleEnemyMils.push_back(mil);
+        }
+        for(const nobBaseWarehouse* wh : reg.getStorehouses())
+        {
+            if(!wh || wh->getBuildingType() == BuildingType::Storehouse)
+                continue;
+            if(gwb.calcVisiblityWithAllies(wh->getPos(), myId) != Visibility::Invisible)
+                tickCtx_.visibleEnemyAttackableWhs.push_back(wh);
+        }
+    }
+    tickCtx_.visibleEnemiesValid = true;
+}
+
+void SmartFairAI::ensureTickWoodcutterContext() const
+{
+    if(tickCtx_.woodcutterValid)
+        return;
+
+    const unsigned workRadius = getWoodcutterWorkRadius(gwb);
+    tickCtx_.woodcutterWorkRadius = workRadius;
+    tickCtx_.uncoveredMountainTrees.clear();
+    tickCtx_.uncoveredUnconnectedTrees.clear();
+    tickCtx_.uncoveredBorderTrees.clear();
+    tickCtx_.uncoveredFlatTrees.clear();
+    tickCtx_.needsFlatForestClearing = false;
+
+    for(const MapPoint pt : getForestedMountainPoints())
+    {
+        if(!isTreeCoveredByWoodcutter(pt, workRadius))
+            tickCtx_.uncoveredMountainTrees.push_back(pt);
+    }
+
+    if(!unconnectedSiteFirstSeenGF_.empty())
+    {
+        const unsigned width = gwb.getWidth();
+        std::unordered_set<unsigned> seenUnconn;
+        for(const auto& [siteKey, firstGF] : unconnectedSiteFirstSeenGF_)
+        {
+            (void)firstGF;
+            const MapPoint sitePos(static_cast<MapCoord>(siteKey % width), static_cast<MapCoord>(siteKey / width));
+            if(!sitePos.isValid())
+                continue;
+            gwb.forEachPointInRadius(sitePos, 4, [&](const MapPoint pt, unsigned) {
+                if(!pt.isValid() || !aii.isOwnTerritory(pt) || aii.getSurfaceResource(pt) != AISurfaceResource::Wood)
+                    return;
+                const unsigned treeKey = static_cast<unsigned>(pt.y) * width + pt.x;
+                if(seenUnconn.find(treeKey) != seenUnconn.end())
+                    return;
+                if(!isTreeCoveredByWoodcutter(pt, workRadius))
+                {
+                    seenUnconn.insert(treeKey);
+                    tickCtx_.uncoveredUnconnectedTrees.push_back(pt);
+                }
+            });
+        }
+    }
+
+    for(const MapPoint pt : getBorderForestPoints())
+    {
+        if(distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
+           && !isTreeCoveredByWoodcutter(pt, workRadius))
+        {
+            tickCtx_.uncoveredBorderTrees.push_back(pt);
+        }
+    }
+
+    const std::vector<MapPoint>& flatForests = getFlatForestPoints();
+    if(!flatForests.empty())
+    {
+        const unsigned char myId = aii.getPlayerId();
+        unsigned freeCastleSpots = 0u;
+        unsigned goodFarmSpots = 0u;
+        const bool wantsMoreFarms = (aii.getBuildings(BuildingType::Farm).size() < getMaxFarms());
+        for(const MapPoint cand : getCandidatePointsForBuilding(BuildingType::Fortress))
+        {
+            if(freeCastleSpots < 6u && !gwb.isMilitaryBuildingNearNode(cand, myId))
+                ++freeCastleSpots;
+            if(wantsMoreFarms && goodFarmSpots < 2u && !aii.isBuildingNearby(BuildingType::Farm, cand, 4)
+               && !aii.isBuildingNearby(BuildingType::Forester, cand, 5)
+               && countFarmableTilesInRadius2(cand) >= FARM_MIN_TILES_NORMAL)
+            {
+                ++goodFarmSpots;
+            }
+            if(freeCastleSpots >= 6u && (!wantsMoreFarms || goodFarmSpots >= 2u))
+                break;
+        }
+        const bool needsGoodFarmSpot = wantsMoreFarms && (goodFarmSpots < 2u);
+        tickCtx_.needsFlatForestClearing = (freeCastleSpots < 6u || needsGoodFarmSpot);
+        if(tickCtx_.needsFlatForestClearing)
+        {
+            for(const MapPoint pt : flatForests)
+            {
+                if(distanceToNearestBuildingOrSite(pt, BuildingType::Forester) > 6u
+                   && !isTreeCoveredByWoodcutter(pt, workRadius))
+                {
+                    tickCtx_.uncoveredFlatTrees.push_back(pt);
+                }
+            }
+        }
+    }
+
+    tickCtx_.woodcutterValid = true;
+}
+
+void SmartFairAI::ensureTickOwnMilAndHqPositions() const
+{
+    if(tickCtx_.ownMilAndHqValid)
+        return;
+
+    tickCtx_.ownMilAndHqPositions.clear();
+    if(const nobHQ* hq = aii.getHeadquarter())
+        tickCtx_.ownMilAndHqPositions.push_back(hq->getPos());
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(mil)
+            tickCtx_.ownMilAndHqPositions.push_back(mil->getPos());
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(site && isMilitaryBuildingType(site->getBuildingType()))
+            tickCtx_.ownMilAndHqPositions.push_back(site->getPos());
+    }
+    tickCtx_.ownMilAndHqValid = true;
+}
+
+void SmartFairAI::ensureTickEnemyStrategicBuildings() const
+{
+    if(tickCtx_.enemyStrategicValid)
+        return;
+
+    tickCtx_.visibleEnemyStrategicBuildings.clear();
+    const unsigned numPlayers = aii.getNumPlayers();
+    const unsigned char myId = aii.getPlayerId();
+    constexpr BuildingType trackedTypes[] = {BuildingType::Catapult, BuildingType::GoldMine, BuildingType::IronMine,
+                                             BuildingType::CoalMine, BuildingType::GraniteMine};
+
+    for(unsigned pid = 0u; pid < numPlayers; ++pid)
+    {
+        if(pid == myId || !aii.isPlayerAttackable(static_cast<unsigned char>(pid)))
+            continue;
+        const GamePlayer& enemy = gwb.getPlayer(pid);
+        if(enemy.isDefeated())
+            continue;
+
+        const uint8_t expectedOwner = static_cast<uint8_t>(pid + 1u);
+        const BuildingRegister& reg = enemy.getBuildingRegister();
+
+        for(const nobBaseWarehouse* wh : reg.getStorehouses())
+        {
+            if(!wh)
+                continue;
+            const BuildingType bt = wh->getBuildingType();
+            if(bt != BuildingType::Headquarters && bt != BuildingType::Storehouse)
+                continue;
+            const MapPoint pt = wh->getPos();
+            if(!pt.isValid() || gwb.getNode(pt).owner != expectedOwner)
+                continue;
+            if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
+                continue;
+            tickCtx_.visibleEnemyStrategicBuildings.push_back({pt, expectedOwner, bt});
+        }
+
+        for(const BuildingType bt : trackedTypes)
+        {
+            for(const nobUsual* bld : reg.getBuildings(bt))
+            {
+                if(!bld)
+                    continue;
+                const MapPoint pt = bld->getPos();
+                if(!pt.isValid() || gwb.getNode(pt).owner != expectedOwner)
+                    continue;
+                if(gwb.calcVisiblityWithAllies(pt, myId) == Visibility::Invisible)
+                    continue;
+                tickCtx_.visibleEnemyStrategicBuildings.push_back({pt, expectedOwner, bt});
+            }
+        }
+    }
+
+    tickCtx_.enemyStrategicValid = true;
+}
+
+void SmartFairAI::ensureTickDirectionalContext() const
+{
+    if(tickCtx_.directionalValid)
+        return;
+
+    MapPoint hqPos = MapPoint::invalid();
+    if(const nobHQ* hq = aii.getHeadquarter())
+    {
+        hqPos = hq->getPos();
+    } else
+    {
+        for(const nobBaseWarehouse* wh : aii.getStorehouses())
+        {
+            if(wh && wh->getPos().isValid())
+            {
+                hqPos = wh->getPos();
+                break;
+            }
+        }
+    }
+
+    tickCtx_.dirHqPos = hqPos;
+    tickCtx_.dirSectorCounts = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    tickCtx_.dirMinSectorCount = 0u;
+
+    if(hqPos.isValid())
+    {
+        const double w = static_cast<double>(gwb.getWidth());
+        const double h = static_cast<double>(gwb.getHeight());
+        constexpr double PI = 3.14159265358979323846;
+
+        auto getSector = [&](MapPoint pt) -> unsigned {
+            double dx = static_cast<double>(static_cast<int>(pt.x) - static_cast<int>(hqPos.x));
+            double dy = static_cast<double>(static_cast<int>(pt.y) - static_cast<int>(hqPos.y));
+            if(dx > w * 0.5)
+                dx -= w;
+            else if(dx < -w * 0.5)
+                dx += w;
+            if(dy > h * 0.5)
+                dy -= h;
+            else if(dy < -h * 0.5)
+                dy += h;
+
+            double angle = std::atan2(dy, dx);
+            if(angle < 0.0)
+                angle += 2.0 * PI;
+            const unsigned sector = static_cast<unsigned>(angle / (2.0 * PI / 8.0));
+            return std::min(7u, sector);
+        };
+
+        for(const nobMilitary* mil : aii.getMilitaryBuildings())
+        {
+            if(mil && mil->getPos() != hqPos)
+                ++tickCtx_.dirSectorCounts[getSector(mil->getPos())];
+        }
+        for(const noBuildingSite* site : aii.getBuildingSites())
+        {
+            if(site && isMilitaryBuildingType(site->getBuildingType()) && site->getPos() != hqPos)
+                ++tickCtx_.dirSectorCounts[getSector(site->getPos())];
+        }
+
+        tickCtx_.dirMinSectorCount =
+          *std::min_element(tickCtx_.dirSectorCounts.begin(), tickCtx_.dirSectorCounts.end());
+    }
+
+    tickCtx_.directionalValid = true;
+}
+
+void SmartFairAI::ensureTickBorderStrongholdContext() const
+{
+    if(tickCtx_.borderStrongholdValid)
+        return;
+
+    tickCtx_.borderStrongholdEnemies.clear();
+    tickCtx_.borderFortressUncoveredOwnMils.clear();
+    tickCtx_.borderWatchtowerUncoveredOwnMils.clear();
+
+    for(const nobMilitary* enemy : findReachableEnemyMilitaryBuildings())
+    {
+        if(!enemy)
+            continue;
+        const MapPoint ePos = enemy->getPos();
+        tickCtx_.borderStrongholdEnemies.push_back(
+          {enemy, ePos, countOwnFrontFortressesNear(ePos, 26u) == 0u,
+           countOwnStrongholdsNear(ePos, 22u, true) == 0u});
+    }
+
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil)
+            continue;
+        const MapPoint mPos = mil->getPos();
+        const bool isFront = isFrontlineBuilding(mPos);
+        const bool isApproach = isFront || isApproachingEnemyZone(mPos);
+        if(isFront && countOwnStrongholdsNear(mPos, BORDER_WATCHTOWER_COVER_RADIUS, true) == 0u)
+            tickCtx_.borderWatchtowerUncoveredOwnMils.push_back(mPos);
+        if(isApproach && countOwnFrontFortressesNear(mPos, BORDER_FORTRESS_COVER_RADIUS) == 0u)
+            tickCtx_.borderFortressUncoveredOwnMils.push_back(mPos);
+    }
+
+    tickCtx_.borderStrongholdValid = true;
+}
+
+void SmartFairAI::ensureTickTerritoryWatchtowerContext() const
+{
+    if(tickCtx_.territoryWatchtowerValid)
+        return;
+
+    tickCtx_.uncoveredTerritoryWatchtowerAnchors.clear();
+
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || isTrainingFortress(mil))
+            continue;
+        const MapPoint mPos = mil->getPos();
+        if(countOwnStrongholdsNear(mPos, WATCHTOWER_GRID_COVER_RADIUS, true) == 0u)
+        {
+            const unsigned weight = (isFrontlineBuilding(mPos) || isApproachingEnemyZone(mPos)) ? 2u : 1u;
+            tickCtx_.uncoveredTerritoryWatchtowerAnchors.emplace_back(mPos, weight);
+        }
+    }
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        if(!wh || wh->getBuildingType() == BuildingType::Headquarters)
+            continue;
+        const MapPoint wPos = wh->getPos();
+        if(countOwnStrongholdsNear(wPos, WATCHTOWER_GRID_COVER_RADIUS, true) == 0u)
+            tickCtx_.uncoveredTerritoryWatchtowerAnchors.emplace_back(wPos, 2u);
+    }
+    constexpr BuildingType oreMineTypes[] = {BuildingType::CoalMine, BuildingType::IronMine, BuildingType::GoldMine};
+    for(const BuildingType mt : oreMineTypes)
+    {
+        for(const nobUsual* mine : aii.getBuildings(mt))
+        {
+            if(!mine)
+                continue;
+            const MapPoint minePos = mine->getPos();
+            if(countOwnStrongholdsNear(minePos, WATCHTOWER_GRID_COVER_RADIUS, true) == 0u)
+                tickCtx_.uncoveredTerritoryWatchtowerAnchors.emplace_back(minePos, 1u);
+        }
+    }
+
+    tickCtx_.territoryWatchtowerValid = true;
+}
+
+void SmartFairAI::ensureTickTerritoryHolders() const
+{
+    if(tickCtx_.territoryHoldersValid)
+        return;
+
+    tickCtx_.territoryHolders.clear();
+    for(const nobMilitary* mil : aii.getMilitaryBuildings())
+    {
+        if(!mil || mil->isBeingCaptured())
+            continue;
+        const unsigned r = queryMilitaryRadius(mil, false);
+        if(r > 0u)
+            tickCtx_.territoryHolders.push_back({mil->getPos(), r});
+    }
+    for(const noBuildingSite* site : aii.getBuildingSites())
+    {
+        if(!site || !isMilitaryBuildingType(site->getBuildingType()))
+            continue;
+        const unsigned r = getMilitaryRadiusForType(site->getBuildingType());
+        if(r > 0u)
+            tickCtx_.territoryHolders.push_back({site->getPos(), r});
+    }
+    for(const nobBaseWarehouse* wh : aii.getStorehouses())
+    {
+        if(!wh || wh->getBuildingType() == BuildingType::Storehouse)
+            continue;
+        const unsigned r = queryMilitaryRadius(wh, false);
+        if(r > 0u)
+            tickCtx_.territoryHolders.push_back({wh->getPos(), r});
+    }
+
+    tickCtx_.territoryHoldersValid = true;
 }
 
 const std::vector<MapPoint>& SmartFairAI::getOwnedCandidatePoints() const
 {
     refreshMapCaches();
     return candidateCache_;
+}
+
+const std::vector<MapPoint>& SmartFairAI::getCandidatePointsForBuilding(BuildingType bType) const
+{
+    refreshMapCaches();
+    switch(BUILDING_SIZE[bType])
+    {
+        case BuildingQuality::Mine: return mineCandidates_;
+        case BuildingQuality::Hut: return hutCandidates_;
+        case BuildingQuality::House: return houseCandidates_;
+        case BuildingQuality::Castle: return castleCandidates_;
+        case BuildingQuality::Harbor: return harborCandidates_;
+        default: return candidateCache_;
+    }
 }
 
 const std::vector<MapPoint>& SmartFairAI::getUnclaimedMountainPoints() const
@@ -14180,6 +14705,7 @@ const std::vector<MapPoint>& SmartFairAI::getMainNetworkFlagPositions() const
 const std::vector<MapPoint>& SmartFairAI::getReservedTrainingCastleSpots() const
 {
     refreshMapCaches();
+    refreshReservedTrainingCastleSpots();
     return reservedTrainingCastleSpots_;
 }
 
@@ -14189,63 +14715,29 @@ const std::vector<const noFlag*>& SmartFairAI::getOwnedFlags() const
     return ownedFlagsCache_;
 }
 
-std::vector<const nobMilitary*> SmartFairAI::findVisibleEnemyMilitaryBuildings() const
+const std::vector<const nobMilitary*>& SmartFairAI::findVisibleEnemyMilitaryBuildings() const
 {
-    std::vector<const nobMilitary*> result;
-    const unsigned numPlayers = aii.getNumPlayers();
-    const unsigned char myId = aii.getPlayerId();
-
-    for(unsigned pid = 0u; pid < numPlayers; ++pid)
-    {
-        if(pid == myId || !aii.isPlayerAttackable(static_cast<unsigned char>(pid)))
-            continue;
-
-        const GamePlayer& enemy = gwb.getPlayer(pid);
-        if(enemy.isDefeated())
-            continue;
-
-        for(const nobMilitary* mil : enemy.getBuildingRegister().getMilitaryBuildings())
-        {
-            if(mil && gwb.calcVisiblityWithAllies(mil->getPos(), myId) != Visibility::Invisible)
-                result.push_back(mil);
-        }
-    }
-    return result;
+    ensureTickVisibleEnemies();
+    return tickCtx_.visibleEnemyMils;
 }
 
-std::vector<const nobMilitary*> SmartFairAI::findReachableEnemyMilitaryBuildings() const
+const std::vector<const nobMilitary*>& SmartFairAI::findReachableEnemyMilitaryBuildings() const
 {
-    std::vector<const nobMilitary*> result;
-    for(const nobMilitary* mil : findVisibleEnemyMilitaryBuildings())
+    if(!tickCtx_.reachableEnemiesValid)
     {
-        if(mil && getLandDistanceFromOwnTerritory(mil->getPos()) <= ENEMY_MILITARY_MAX_LAND_DIST)
-            result.push_back(mil);
+        tickCtx_.reachableEnemyMils.clear();
+        for(const nobMilitary* mil : findVisibleEnemyMilitaryBuildings())
+        {
+            if(mil && getLandDistanceFromOwnTerritory(mil->getPos()) <= ENEMY_MILITARY_MAX_LAND_DIST)
+                tickCtx_.reachableEnemyMils.push_back(mil);
+        }
+        tickCtx_.reachableEnemiesValid = true;
     }
-    return result;
+    return tickCtx_.reachableEnemyMils;
 }
 
-std::vector<const nobBaseWarehouse*> SmartFairAI::findVisibleEnemyAttackableWarehouses() const
+const std::vector<const nobBaseWarehouse*>& SmartFairAI::findVisibleEnemyAttackableWarehouses() const
 {
-    std::vector<const nobBaseWarehouse*> result;
-    const unsigned numPlayers = aii.getNumPlayers();
-    const unsigned char myId = aii.getPlayerId();
-
-    for(unsigned pid = 0u; pid < numPlayers; ++pid)
-    {
-        if(pid == myId || !aii.isPlayerAttackable(static_cast<unsigned char>(pid)))
-            continue;
-
-        const GamePlayer& enemy = gwb.getPlayer(pid);
-        if(enemy.isDefeated())
-            continue;
-
-        for(const nobBaseWarehouse* wh : enemy.getBuildingRegister().getStorehouses())
-        {
-            if(!wh || wh->getBuildingType() == BuildingType::Storehouse)
-                continue;
-            if(gwb.calcVisiblityWithAllies(wh->getPos(), myId) != Visibility::Invisible)
-                result.push_back(wh);
-        }
-    }
-    return result;
+    ensureTickVisibleEnemies();
+    return tickCtx_.visibleEnemyAttackableWhs;
 }

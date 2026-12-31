@@ -88,6 +88,9 @@ public:
     /// If includePt is true, then the point itself is also checked
     template<class T_IsValidPt>
     bool checkPointsInRadius(MapPoint pt, unsigned radius, T_IsValidPt&& isValid, bool includePt) const;
+    /// Invoke callback(point, dist) for every point in the given radius without allocating
+    template<class T_Callback>
+    void forEachPointInRadius(MapPoint pt, unsigned radius, T_Callback&& callback, bool includePt = false) const;
 
     /// Return the distance between 2 points on the map (includes wrapping around map borders)
     unsigned calcDistance(const Position& p1, const Position& p2) const;
@@ -188,4 +191,28 @@ inline bool MapBase::checkPointsInRadius(const MapPoint pt, unsigned radius, T_I
         }
     }
     return false;
+}
+
+template<class T_Callback>
+inline void MapBase::forEachPointInRadius(const MapPoint pt, unsigned radius, T_Callback&& callback,
+                                          bool includePt) const
+{
+    if(includePt)
+        callback(pt, 0u);
+    MapPoint curStartPt = pt;
+    for(unsigned r = 1; r <= radius; ++r)
+    {
+        // Go one level/hull to the left
+        curStartPt = getNeighbour(curStartPt, Direction::West);
+        // Now iterate over the "circle" of radius r by going r steps in one direction, turn right and repeat
+        MapPoint curPt = curStartPt;
+        for(const auto dir : helpers::enumRange(Direction::NorthEast))
+        {
+            for(unsigned step = 0; step < r; ++step)
+            {
+                callback(curPt, r);
+                curPt = getNeighbour(curPt, dir);
+            }
+        }
+    }
 }

@@ -268,8 +268,8 @@ private:
     bool hasActiveSoldierProduction() const;
     bool isDepletedEndgame() const;
     unsigned getFrontStagnationGF() const;
-    bool hasEnemyTargetInSoldierAttackRange() const;
-    bool hasVisibleUnreachableEnemyHq() const;
+    bool hasEnemyTargetInSoldierAttackRange(bool forceRefresh = false) const;
+    bool hasVisibleUnreachableEnemyHq(bool forceRefresh = false) const;
     bool needsOffensiveExpansion(const EconomyState& eco) const;
 
     bool hasActiveReachableFront() const;
@@ -316,7 +316,8 @@ private:
     void manageCoalAndSurplusConsumers(const EconomyState& eco);
     void manageStorehouses();
 
-    std::vector<const noFlag*> collectMainNetworkFlags() const;
+    const std::vector<const noFlag*>& collectMainNetworkFlags() const;
+    const std::vector<MapPoint>& getMainRoadSplitPoints() const;
     bool connectFlagComponentToNetwork(const std::vector<const noFlag*>& islandFlags,
                                        const std::vector<const noFlag*>& mainFlags, unsigned maxLength,
                                        bool strictFarmCheck);
@@ -398,7 +399,19 @@ private:
     unsigned getLandDistanceToEnemyBorder(MapPoint pos) const;
 
     void refreshMapCaches() const;
+    void refreshReservedTrainingCastleSpots() const;
+    void ensureTickVisibleEnemies() const;
+    void ensureTickWoodcutterContext() const;
+    void ensureTickOwnMilAndHqPositions() const;
+    void ensureTickEnemyStrategicBuildings() const;
+    void ensureTickDirectionalContext() const;
+    void ensureTickBorderStrongholdContext() const;
+    void ensureTickTerritoryWatchtowerContext() const;
+    void ensureTickTerritoryHolders() const;
+    unsigned getDistanceToNearestMainFlag(MapPoint pos) const;
+    int getBorderlandValue(MapPoint pos) const;
     const std::vector<MapPoint>& getOwnedCandidatePoints() const;
+    const std::vector<MapPoint>& getCandidatePointsForBuilding(BuildingType bType) const;
     const std::vector<MapPoint>& getUnclaimedMountainPoints() const;
     const std::vector<MapPoint>& getForestedMountainPoints() const;
     const std::vector<MapPoint>& getBorderForestPoints() const;
@@ -409,9 +422,131 @@ private:
     const std::vector<MapPoint>& getMainNetworkFlagPositions() const;
     const std::vector<MapPoint>& getReservedTrainingCastleSpots() const;
     const std::vector<const noFlag*>& getOwnedFlags() const;
-    std::vector<const nobMilitary*> findVisibleEnemyMilitaryBuildings() const;
-    std::vector<const nobMilitary*> findReachableEnemyMilitaryBuildings() const;
-    std::vector<const nobBaseWarehouse*> findVisibleEnemyAttackableWarehouses() const;
+    const std::vector<const nobMilitary*>& findVisibleEnemyMilitaryBuildings() const;
+    const std::vector<const nobMilitary*>& findReachableEnemyMilitaryBuildings() const;
+    const std::vector<const nobBaseWarehouse*>& findVisibleEnemyAttackableWarehouses() const;
+
+    struct VisibleEnemyStrategicBld
+    {
+        MapPoint pos;
+        uint8_t owner;
+        BuildingType type;
+    };
+
+    struct ReachableEnemyInfo
+    {
+        const nobMilitary* mil;
+        MapPoint pos;
+        bool uncoveredForFortress;
+        bool uncoveredForWatchtower;
+    };
+
+    struct TerritoryHolder
+    {
+        MapPoint pos;
+        unsigned radius;
+    };
+
+    struct TickPlanContext
+    {
+        bool visibleEnemiesValid = false;
+        std::vector<const nobMilitary*> visibleEnemyMils;
+        std::vector<const nobBaseWarehouse*> visibleEnemyAttackableWhs;
+
+        bool reachableEnemiesValid = false;
+        std::vector<const nobMilitary*> reachableEnemyMils;
+
+        bool woodcutterValid = false;
+        unsigned woodcutterWorkRadius = 0u;
+        std::vector<MapPoint> uncoveredMountainTrees;
+        std::vector<MapPoint> uncoveredUnconnectedTrees;
+        std::vector<MapPoint> uncoveredBorderTrees;
+        std::vector<MapPoint> uncoveredFlatTrees;
+        bool needsFlatForestClearing = false;
+
+        bool ownMilAndHqValid = false;
+        std::vector<MapPoint> ownMilAndHqPositions;
+
+        bool mountainGoldValid = false;
+        std::vector<std::pair<MapPoint, unsigned>> goldTargetsWithExistingDist;
+
+        bool offensiveValid = false;
+        unsigned bestOwnMilLandDist = 0u;
+        unsigned bestOwnBorderLandDist = 0u;
+
+        bool enemyStrategicValid = false;
+        std::vector<VisibleEnemyStrategicBld> visibleEnemyStrategicBuildings;
+
+        bool directionalValid = false;
+        MapPoint dirHqPos = MapPoint::invalid();
+        std::array<unsigned, 8> dirSectorCounts = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+        unsigned dirMinSectorCount = 0u;
+
+        bool borderStrongholdValid = false;
+        std::vector<ReachableEnemyInfo> borderStrongholdEnemies;
+        std::vector<MapPoint> borderFortressUncoveredOwnMils;
+        std::vector<MapPoint> borderWatchtowerUncoveredOwnMils;
+
+        bool territoryWatchtowerValid = false;
+        std::vector<std::pair<MapPoint, unsigned>> uncoveredTerritoryWatchtowerAnchors;
+
+        bool territoryHoldersValid = false;
+        std::vector<TerritoryHolder> territoryHolders;
+
+        bool foodUnassignedFarmsValid = false;
+        std::vector<MapPoint> unassignedFarms;
+        bool foodUnassignedMillsValid = false;
+        std::vector<MapPoint> unassignedMills;
+        bool foodUnassignedPigFarmsValid = false;
+        std::vector<MapPoint> unassignedPigFarms;
+        bool foodWaterValid = false;
+        std::vector<UnservedWaterConsumer> unservedWaterConsumers;
+
+        void reset()
+        {
+            visibleEnemiesValid = false;
+            visibleEnemyMils.clear();
+            visibleEnemyAttackableWhs.clear();
+            reachableEnemiesValid = false;
+            reachableEnemyMils.clear();
+            woodcutterValid = false;
+            woodcutterWorkRadius = 0u;
+            uncoveredMountainTrees.clear();
+            uncoveredUnconnectedTrees.clear();
+            uncoveredBorderTrees.clear();
+            uncoveredFlatTrees.clear();
+            needsFlatForestClearing = false;
+            ownMilAndHqValid = false;
+            ownMilAndHqPositions.clear();
+            mountainGoldValid = false;
+            goldTargetsWithExistingDist.clear();
+            offensiveValid = false;
+            bestOwnMilLandDist = 0u;
+            bestOwnBorderLandDist = 0u;
+            enemyStrategicValid = false;
+            visibleEnemyStrategicBuildings.clear();
+            directionalValid = false;
+            dirHqPos = MapPoint::invalid();
+            dirSectorCounts = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+            dirMinSectorCount = 0u;
+            borderStrongholdValid = false;
+            borderStrongholdEnemies.clear();
+            borderFortressUncoveredOwnMils.clear();
+            borderWatchtowerUncoveredOwnMils.clear();
+            territoryWatchtowerValid = false;
+            uncoveredTerritoryWatchtowerAnchors.clear();
+            territoryHoldersValid = false;
+            territoryHolders.clear();
+            foodUnassignedFarmsValid = false;
+            unassignedFarms.clear();
+            foodUnassignedMillsValid = false;
+            unassignedMills.clear();
+            foodUnassignedPigFarmsValid = false;
+            unassignedPigFarms.clear();
+            foodWaterValid = false;
+            unservedWaterConsumers.clear();
+        }
+    };
 
     std::unordered_map<unsigned, unsigned> geologistCallHistory_;
     std::unordered_map<unsigned, unsigned> buildingFirstSeenGF_;
@@ -494,6 +629,11 @@ private:
     unsigned nextGeologistGF_ = 0u;
 
     mutable std::vector<MapPoint> candidateCache_;
+    mutable std::vector<MapPoint> mineCandidates_;
+    mutable std::vector<MapPoint> hutCandidates_;
+    mutable std::vector<MapPoint> houseCandidates_;
+    mutable std::vector<MapPoint> castleCandidates_;
+    mutable std::vector<MapPoint> harborCandidates_;
     mutable std::vector<MapPoint> unclaimedMountainCache_;
     mutable std::vector<MapPoint> forestedMountainCache_;
     mutable std::vector<MapPoint> borderForestCache_;
@@ -504,9 +644,35 @@ private:
     mutable std::vector<MapPoint> mainFlagPosCache_;
     mutable std::vector<MapPoint> reservedTrainingCastleSpots_;
     mutable std::vector<const noFlag*> ownedFlagsCache_;
+    mutable std::vector<const noFlag*> mainFlagsCache_;
+    mutable std::vector<MapPoint> mainRoadSplitPointsCache_;
     mutable std::unordered_map<unsigned, BuildingType> knownOreSpots_;
     mutable unsigned accessibleGraniteCache_ = 0u;
     mutable bool candidateCacheValid_ = false;
+    mutable bool mainNetworkCacheValid_ = false;
+    mutable bool mainRoadSplitPointsValid_ = false;
+    mutable bool reservedTrainingCastleSpotsValid_ = false;
+
+    mutable std::vector<uint8_t> distToMainFlagCache_;
+    mutable std::vector<uint8_t> nearBorderlandMask_;
+    mutable std::vector<uint8_t> borderlandDist_;
+    mutable std::vector<MapPoint> scratchBfsQueue_;
+
+    mutable std::vector<uint32_t> roadBfsStamp_;
+    mutable std::vector<uint16_t> roadBfsDist_;
+    mutable std::vector<MapPoint> roadBfsQueue_;
+    mutable uint32_t roadBfsEpoch_ = 0u;
+    mutable std::vector<uint32_t> roadTargetStamp_;
+    mutable std::vector<uint8_t> roadTargetNeedsFlag_;
+    mutable uint32_t roadTargetEpoch_ = 0u;
+
+    mutable std::unordered_map<uint32_t, bool> validSiteMemo_;
+    mutable TickPlanContext tickCtx_;
+
+    mutable bool cachedHasEnemyInAttackRange_ = false;
+    mutable bool cachedHasUnreachableEnemyHq_ = false;
+    mutable unsigned lastAttackRangeCheckGF_ = 0u;
+    mutable bool attackRangeCacheValid_ = false;
 
     mutable std::vector<uint8_t> ownLandDistCache_;
     mutable std::vector<uint8_t> enemyMilLandDistCache_;

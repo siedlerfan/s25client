@@ -195,6 +195,11 @@ void GameClient::run()
         }
     }
 
+    if(state == ClientState::Stopped)
+        return;
+
+    mainPlayer.executeMsgs(*this);
+
     if(state == ClientState::Loaded)
     {
         // All players ready?
@@ -204,9 +209,8 @@ void GameClient::run()
         executeGameFrame();
 
     // Flush queued packets (allow more packets during gameplay for multi-GF high-speed ticks)
-    mainPlayer.sendMsgs((state == ClientState::Game) ? 32 : 10);
-
-    mainPlayer.executeMsgs(*this);
+    if(state != ClientState::Stopped)
+        mainPlayer.sendMsgs((state == ClientState::Game) ? 32 : 10);
 }
 
 /**
@@ -377,6 +381,12 @@ void GameClient::gameLoaded()
 void GameClient::exitGame()
 {
     RTTR_Assert(state == ClientState::Game || state == ClientState::Loaded || state == ClientState::Loading);
+    if(replayinfo && replayinfo->replay.isRecording() && game && getGFNumber() > 0u)
+    {
+        const unsigned lastCompletedGF = getGFNumber() - 1u;
+        if(lastCompletedGF > replayinfo->replay.getLastGF())
+            replayinfo->replay.updateLastGF(lastCompletedGF);
+    }
     game.reset();
     nwfInfo.reset();
     // Clear remaining commands
@@ -1324,6 +1334,25 @@ void GameClient::executeGameFrame()
 
         try
         {
+            bool isNWF = false;
+            if(!replayMode)
+            {
+                RTTR_Assert(curGF <= nwfInfo->getNextNWF());
+                isNWF = (curGF == nwfInfo->getNextNWF());
+                // Is it time for a NWF, check readiness before advancing simulation clock
+                if(isNWF && !nwfInfo->isReady())
+                {
+                    // If a player is a few GFs behind, he will never catch up and always lag
+                    // Hence, pause up to 4 GFs randomly before trying again to execute this NWF
+                    // Do not reset frameTime or lastTime as this will mess up interpolation for drawing
+                    framesinfo.forcePauseStart = currentTime;
+                    framesinfo.forcePauseLen = (rand() * 4 * framesinfo.gf_length) / RAND_MAX;
+                    if(framesinfo.frameTime >= framesinfo.gf_length)
+                        framesinfo.frameTime = framesinfo.gf_length - decltype(framesinfo.gf_length)(1);
+                    return;
+                }
+            }
+
             if(isSkipping)
             {
                 // We are always in realtime
@@ -1339,26 +1368,8 @@ void GameClient::executeGameFrame()
                 executeGameFrameReplay();
             } else
             {
-                RTTR_Assert(curGF <= nwfInfo->getNextNWF());
-                bool isNWF = (curGF == nwfInfo->getNextNWF());
-                // Is it time for a NWF, handle that first
                 if(isNWF)
                 {
-                    // If a player is lagging (we did not got his commands) "pause" the game by skipping the rest of
-                    // this function
-                    // -> Don't execute GF, don't autosave etc.
-                    if(!nwfInfo->isReady())
-                    {
-                        // If a player is a few GFs behind, he will never catch up and always lag
-                        // Hence, pause up to 4 GFs randomly before trying again to execute this NWF
-                        // Do not reset frameTime or lastTime as this will mess up interpolation for drawing
-                        framesinfo.forcePauseStart = currentTime;
-                        framesinfo.forcePauseLen = (rand() * 4 * framesinfo.gf_length) / RAND_MAX;
-                        if(framesinfo.frameTime >= framesinfo.gf_length)
-                            framesinfo.frameTime = framesinfo.gf_length - decltype(framesinfo.gf_length)(1);
-                        return;
-                    }
-
                     RTTR_Assert(nwfInfo->getServerInfo().gf == curGF);
 
                     executeNWF();
@@ -1377,8 +1388,8 @@ void GameClient::executeGameFrame()
                 RTTR_Assert(curGF <= nwfInfo->getNextNWF());
                 handleAutosave();
 
-                // GF-Ende im Replay aktualisieren
-                if(replayinfo && replayinfo->replay.isRecording())
+                // GF-Ende im Replay nur noch bei NWF oder Skip-Ende aktualisieren (reduziert header seek/write massiv)
+                if(replayinfo && replayinfo->replay.isRecording() && (isNWF || skiptogf == getGFNumber()))
                     replayinfo->replay.updateLastGF(curGF);
             }
 

@@ -85,7 +85,9 @@ bool FreePathFinder::findPathAlternatingConditions(const MapPoint start, const M
     // increase currentVisit, so we don't have to clear the visited-states at every run
     increaseCurrentVisit();
 
-    std::list<PathfindingPoint> todo;
+    std::vector<PathfindingPoint> todo;
+    todo.reserve(256);
+    size_t todoHead = 0;
     const unsigned destId = gwb_.getIdx(dest);
 
     bool prevStepEven = true; // flips between even and odd
@@ -104,12 +106,12 @@ bool FreePathFinder::findPathAlternatingConditions(const MapPoint start, const M
     const Direction startDir =
       randomRoute ? convertToDirection(gwb_.getIdx(start) * gwb_.getEvMgr().getCurrentGF()) : Direction::West;
 
-    while(!todo.empty())
+    while(todoHead < todo.size())
     {
         if(!stepsTilSwitch) // counter for next step and switch condition
         {
             prevStepEven = !prevStepEven;
-            stepsTilSwitch = todo.size();
+            stepsTilSwitch = todo.size() - todoHead;
             // prevstepEven ? LOG.write(("pf: even, to switch %i listsize %i ", stepsTilSwitch, todo.size()) :
             // LOG.write(("pf: odd, to switch %i listsize %i ", stepsTilSwitch, todo.size());
         }
@@ -119,9 +121,7 @@ bool FreePathFinder::findPathAlternatingConditions(const MapPoint start, const M
         stepsTilSwitch--;
 
         // Get node with lowest cost
-        PathfindingPoint best = *todo.begin();
-        // Knoten behandelt --> raus aus der todo Liste
-        todo.erase(todo.begin());
+        const PathfindingPoint best = todo[todoHead++];
 
         // printf("x: %u y: %u\n", best.x, best.y);
 
@@ -193,9 +193,13 @@ bool FreePathFinder::findPathAlternatingConditions(const MapPoint start, const M
                 {
                     if(!IsNodeOKAlternate(gwb_, neighbourPos, dir, param))
                         continue;
+                    if(gwb_.calcDistance(neighbourPos, start) < 2)
+                        continue;
+                    if(gwb_.calcDistance(neighbourPos, dest) < 2)
+                        continue;
                     MapPoint p = nodes[bestId].mapPt;
 
-                    std::vector<MapPoint> evenLocationsOnRoute;
+                    bool tooClose = false;
                     bool alternate = false;
                     unsigned backId = bestId;
                     for(unsigned i = nodes[bestId].way - 1; i > 1;
@@ -203,21 +207,15 @@ bool FreePathFinder::findPathAlternatingConditions(const MapPoint start, const M
                     {
                         Direction pdir = alternate ? nodes[backId].dirEven : nodes[backId].dir;
                         p = gwb_.getNeighbour(p, pdir + 3u);
-                        if(i % 2 == 0) // even step
+                        if(i % 2 == 0 && gwb_.calcDistance(neighbourPos, p) < 2) // even step
                         {
-                            evenLocationsOnRoute.push_back(p);
+                            tooClose = true;
+                            break;
                         }
                         backId = alternate ? nodes[backId].prevEven : nodes[backId].prev;
                         alternate = !alternate;
                     }
-                    bool tooClose = helpers::containsIf(evenLocationsOnRoute, [this, neighbourPos](const MapPoint& it) {
-                        return gwb_.calcDistance(neighbourPos, it) < 2;
-                    });
                     if(tooClose)
-                        continue;
-                    if(gwb_.calcDistance(neighbourPos, start) < 2)
-                        continue;
-                    if(gwb_.calcDistance(neighbourPos, dest) < 2)
                         continue;
                 }
             }
