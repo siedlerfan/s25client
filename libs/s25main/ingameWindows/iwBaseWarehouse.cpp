@@ -104,7 +104,7 @@ void iwBaseWarehouse::msgGroupButtonClick(const unsigned group_id, const unsigne
         iwWares::msgGroupButtonClick(group_id, ctrl_id);
     else
     {
-        if(GAMECLIENT.isReplayModeOn())
+        if(GAMECLIENT.isReplayModeOn() || gwv.getWorld().isAIOnlyGame())
             return;
         RTTR_Assert(getCurPage() == peoplePageID || getCurPage() == warePageID);
         auto* optiongroup = getCtrl<ctrlOptionGroup>(ID_STORE_SETTINGS_GROUP);
@@ -140,6 +140,8 @@ void iwBaseWarehouse::msgButtonClick(const unsigned ctrl_id)
     {
         case ID_DEMOLISH: // Gebäude abreißen
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             // Abreißen?
             close();
             WINDOWMANAGER.show(std::make_unique<iwDemolishBuilding>(gwv, wh));
@@ -147,7 +149,7 @@ void iwBaseWarehouse::msgButtonClick(const unsigned ctrl_id)
         break;
         case ID_SELECT_ALL: // "Alle auswählen"
         {
-            if(GAMECLIENT.isReplayModeOn())
+            if(GAMECLIENT.isReplayModeOn() || gwv.getWorld().isAIOnlyGame())
                 return;
             if(getCurPage() != warePageID && getCurPage() != peoplePageID)
                 return;

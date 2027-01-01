@@ -7,6 +7,7 @@
 #include "buildings/noBaseBuilding.h"
 #include "network/GameClient.h"
 #include "ogl/FontStyle.h"
+#include "world/GameWorldBase.h"
 #include "world/GameWorldView.h"
 #include "world/GameWorldViewer.h"
 #include "world/MapBase.h"
@@ -39,6 +40,8 @@ void iwDemolishBuilding::msgButtonClick(const unsigned ctrl_id)
     {
         case 0:
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             bool success = false;
             if(flag)
             {

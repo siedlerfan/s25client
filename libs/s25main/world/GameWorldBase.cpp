@@ -92,6 +92,19 @@ bool GameWorldBase::isSinglePlayer() const
     return true;
 }
 
+bool GameWorldBase::isAIOnlyGame() const
+{
+    bool hasAI = false;
+    for(const PlayerInfo& player : players)
+    {
+        if(player.isHuman())
+            return false;
+        if(player.ps == PlayerState::AI)
+            hasAI = true;
+    }
+    return hasAI;
+}
+
 ShipPathData& GameWorldBase::getShipPathData() const
 {
     if(!shipPathData)

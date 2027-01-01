@@ -165,6 +165,8 @@ public:
     s25util::span<GamePlayer> getPlayers();
     s25util::span<const GamePlayer> getPlayers() const;
     bool isSinglePlayer() const;
+    /// Return true iff no human player is participating and at least one AI player is active
+    bool isAIOnlyGame() const;
     /// Return the game settings
     const GlobalGameSettings& getGGS() const { return gameSettings; }
     /// Get the replay (minor) version with which (backward) compatibility is enabled.

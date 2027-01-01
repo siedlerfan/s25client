@@ -103,6 +103,9 @@ void iwBuilding::msgPaintBefore()
 
     // Haus unbesetzt ggf ausblenden
     getCtrl<ctrlText>(10)->setVisible(!building->hasWorker());
+
+    if(auto* prodBtn = getCtrl<ctrlImageButton>(6))
+        prodBtn->setImage(LOADER.getImageN("io", building->isProductionDisabledVirtual() ? 197 : 196));
 }
 
 void iwBuilding::msgPaintAfter()
@@ -164,6 +167,8 @@ void iwBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case 5: // Gebäude abbrennen
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             // Abreißen?
             close();
             WINDOWMANAGER.show(std::make_unique<iwDemolishBuilding>(gwv, building));
@@ -171,6 +176,8 @@ void iwBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case 6:
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             // Produktion einstellen/fortführen
             // NC senden
             if(gcFactory.SetProductionEnabled(building->getPos(), building->isProductionDisabledVirtual()))
@@ -199,6 +206,8 @@ void iwBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case 11: // Schiff/Boot umstellen bei Schiffsbauer
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             if(gcFactory.SetShipYardMode(building->getPos(), static_cast<const nobShipYard*>(building)->getMode()
                                                                == nobShipYard::Mode::Boats))
             {

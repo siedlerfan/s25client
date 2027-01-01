@@ -8,6 +8,7 @@
 #include "controls/ctrlImage.h"
 #include "controls/ctrlImageButton.h"
 #include "factories/GameCommandFactory.h"
+#include "world/GameWorldBase.h"
 #include "world/GameWorldView.h"
 
 iwTempleBuilding::iwTempleBuilding(GameWorldView& gwv, GameCommandFactory& gcFactory, nobUsual* const building)
@@ -24,6 +25,8 @@ void iwTempleBuilding::msgButtonClick(const unsigned ctrl_id)
 {
     if(ctrl_id == 8)
     {
+        if(gwv.getWorld().isAIOnlyGame())
+            return;
         const auto nextProductionMode = static_cast<nobTemple*>(building)->getNextProductionMode();
         if(gcFactory.SetTempleProductionMode(building->getPos(), nextProductionMode))
         {

@@ -10,6 +10,7 @@
 #include "iwHelp.h"
 #include "ogl/FontStyle.h"
 #include "ogl/glArchivItem_Bitmap.h"
+#include "world/GameWorldBase.h"
 #include "world/GameWorldView.h"
 #include "world/MapBase.h"
 #include "gameData/BuildingConsts.h"
@@ -49,6 +50,8 @@ void iwBuildingSite::msgButtonClick(const unsigned ctrl_id)
         break;
         case 3: // Gebäude abbrennen
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             // Abreißen?
             close();
             WINDOWMANAGER.show(std::make_unique<iwDemolishBuilding>(gwv, buildingsite));

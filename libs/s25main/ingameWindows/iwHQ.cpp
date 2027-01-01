@@ -8,6 +8,8 @@
 #include "controls/ctrlGroup.h"
 #include "network/GameClient.h"
 #include "ogl/FontStyle.h"
+#include "world/GameWorldBase.h"
+#include "world/GameWorldView.h"
 
 iwHQ::iwHQ(GameWorldView& gwv, GameCommandFactory& gcFactory, nobBaseWarehouse* wh)
     : iwBaseWarehouse(gwv, gcFactory, wh)
@@ -46,6 +48,8 @@ void iwHQ::msgGroupButtonClick(const unsigned group_id, const unsigned ctrl_id)
 {
     if(group_id == grpIdReserve)
     {
+        if(gwv.getWorld().isAIOnlyGame())
+            return;
         RTTR_Assert(ctrl_id >= 11 && ctrl_id < 21);
         unsigned rank = 0, newReserve = 0, oldReserve = 0;
 

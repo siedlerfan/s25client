@@ -238,6 +238,8 @@ void iwMilitaryBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case 5: // Gebäude abbrennen
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             // Darf das Gebäude abgerissen werden?
             if(!building->isDemolitionAllowed())
             {
@@ -253,7 +255,7 @@ void iwMilitaryBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case 6: // Gold einstellen/erlauben
         {
-            if(!GAMECLIENT.isReplayModeOn())
+            if(!GAMECLIENT.isReplayModeOn() && !gwv.getWorld().isAIOnlyGame())
             {
                 // NC senden
                 if(gcFactory.SetCoinsAllowed(building->getPos(), building->isGoldDisabledVirtual()))
@@ -297,6 +299,8 @@ void iwMilitaryBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case 10:
         {
+            if(gwv.getWorld().isAIOnlyGame())
+                return;
             if(gwv.getWorld().getGGS().getSelection(AddonId::MILITARY_CONTROL) == 1)
             {
                 // Send the highest rank soldiers in this building home and get new soldiers
@@ -317,7 +321,7 @@ void iwMilitaryBuilding::msgButtonClick(const unsigned ctrl_id)
         break;
         case ARMOR_ENABLE_BUTTON_ID:
         {
-            if(!GAMECLIENT.isReplayModeOn())
+            if(!GAMECLIENT.isReplayModeOn() && !gwv.getWorld().isAIOnlyGame())
             {
                 if(gcFactory.SetArmorAllowed(building->getPos(), !building->isArmorAllowedVirtual()))
                 {
@@ -334,6 +338,8 @@ void iwMilitaryBuilding::msgButtonClick(const unsigned ctrl_id)
         {
             if(ctrl_id > 10)
             {
+                if(gwv.getWorld().isAIOnlyGame())
+                    return;
                 const unsigned id = ctrl_id - 11;
                 if(id % 4 == 3)
                 {

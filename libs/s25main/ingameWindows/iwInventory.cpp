@@ -8,6 +8,9 @@
 #include "gameData/const_gui_ids.h"
 
 iwInventory::iwInventory(const GamePlayer& player)
-    : iwWares(CGI_INVENTORY, IngameWindow::posLastOrCenter, 0, _("Stock"), false, SmallFont, player.getInventory(),
-              player)
+    : iwInventory(CGI_INVENTORY, IngameWindow::posLastOrCenter, player)
+{}
+
+iwInventory::iwInventory(unsigned id, const DrawPoint& pos, const GamePlayer& player)
+    : iwWares(id, pos, 0, _("Stock"), false, SmallFont, player.getInventory(), player)
 {}

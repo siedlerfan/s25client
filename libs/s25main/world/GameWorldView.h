@@ -6,6 +6,7 @@
 
 #include "Cheats.h"
 #include "DrawPoint.h"
+#include "gameTypes/BuildingQuality.h"
 #include "gameTypes/BuildingType.h"
 #include "gameTypes/MapCoordinates.h"
 #include "gameTypes/MapTypes.h"
@@ -104,6 +105,9 @@ public:
 
     /// Show or hide construction aid
     void toggleShowBQ();
+    bool isShowBQ() const { return show_bq; }
+    /// Return building quality to display at pt (for all AI players in AI-only games, otherwise local viewer)
+    BuildingQuality getDisplayBQ(const MapPoint& pt, unsigned* outPlayerId = nullptr) const;
     /// Show or hide building names
     void toggleShowNames();
     /// Show or hide productivity
@@ -149,6 +153,7 @@ public:
 
     /// Gibt selektierten Punkt zurück
     MapPoint getSelectedPt() const { return selPt; }
+    void setSelectedPt(const MapPoint pt) { selPt = pt; }
 
     /// Gibt ersten Punkt an, der beim Zeichnen angezeigt wird
     Position getFirstPt() const { return firstPt; }

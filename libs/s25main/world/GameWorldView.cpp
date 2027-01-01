@@ -288,7 +288,7 @@ void GameWorldView::drawGUI(const RoadBuildState& rb, const TerrainRenderer& ter
                 unsigned mid = 22;
                 if(rb.mode == RoadBuildMode::Disabled)
                 {
-                    switch(gwv.getBQ(curPt))
+                    switch(getDisplayBQ(curPt))
                     {
                         case BuildingQuality::Flag: mid = 40; break;
                         case BuildingQuality::Mine: mid = 41; break;
@@ -525,9 +525,28 @@ constexpr auto getBqImgs()
     return imgs;
 }
 
+BuildingQuality GameWorldView::getDisplayBQ(const MapPoint& pt, unsigned* outPlayerId) const
+{
+    const GameWorldBase& world = getWorld();
+    if(world.isAIOnlyGame())
+    {
+        const unsigned char owner = world.getNode(pt).owner;
+        if(owner == 0 || owner > world.getNumPlayers())
+            return BuildingQuality::Nothing;
+        const unsigned ownerIdx = owner - 1;
+        if(outPlayerId)
+            *outPlayerId = ownerIdx;
+        return world.getBQ(pt, ownerIdx);
+    }
+    if(outPlayerId)
+        *outPlayerId = gwv.getPlayerId();
+    return gwv.getBQ(pt);
+}
+
 void GameWorldView::drawConstructionAid(const MapPoint& pt, const DrawPoint& curPos)
 {
-    BuildingQuality bq = gwv.getBQ(pt);
+    unsigned playerId = gwv.getPlayerId();
+    const BuildingQuality bq = getDisplayBQ(pt, &playerId);
     if(bq != BuildingQuality::Nothing)
     {
         constexpr auto bqImgs = getBqImgs();
@@ -537,7 +556,7 @@ void GameWorldView::drawConstructionAid(const MapPoint& pt, const DrawPoint& cur
         // Show ability to construct military buildings
         if(getWorld().getGGS().isEnabled(AddonId::MILITARY_AID))
         {
-            if(!getWorld().isMilitaryBuildingNearNode(pt, gwv.getPlayerId())
+            if(!getWorld().isMilitaryBuildingNearNode(pt, playerId)
                && (bq == BuildingQuality::Hut || bq == BuildingQuality::House || bq == BuildingQuality::Castle
                    || bq == BuildingQuality::Harbor))
                 LOADER.getImageN("map_new", 20000)->drawFull(curPos - DrawPoint(-1, bm->getSize().y + 5));

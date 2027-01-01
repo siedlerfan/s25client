@@ -9,6 +9,8 @@
 #include "controls/ctrlImageButton.h"
 #include "network/GameClient.h"
 #include "ogl/FontStyle.h"
+#include "world/GameWorldBase.h"
+#include "world/GameWorldView.h"
 
 iwHarborBuilding::iwHarborBuilding(GameWorldView& gwv, GameCommandFactory& gcFactory, nobHarborBuilding* hb)
     : iwHQ(gwv, gcFactory, hb)
@@ -94,6 +96,8 @@ void iwHarborBuilding::msgGroupButtonClick(const unsigned group_id, const unsign
 {
     if(group_id == grpIdExpedition) // Hafengruppe?
     {
+        if(gwv.getWorld().isAIOnlyGame())
+            return;
         switch(ctrl_id)
         {
             case 1: // Expedition starten

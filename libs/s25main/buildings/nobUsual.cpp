@@ -499,8 +499,8 @@ void nobUsual::SetProductionEnabled(const bool enabled)
         return;
     // Umstellen
     disableProduction = !enabled;
-    // Wenn das von einem fremden Spieler umgestellt wurde (oder vom Replay), muss auch das visuelle umgestellt werden
-    if(GAMECLIENT.getPlayerId() != player || GAMECLIENT.isReplayModeOn())
+    // Wenn das von einem fremden Spieler, einer KI oder vom Replay umgestellt wurde, muss auch das visuelle umgestellt werden
+    if(GAMECLIENT.getPlayerId() != player || GAMECLIENT.isReplayModeOn() || !world->getPlayer(player).isHuman())
         disableProductionVirtual = disableProduction;
 
     if(disableProduction)

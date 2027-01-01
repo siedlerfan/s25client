@@ -1291,8 +1291,8 @@ void nobMilitary::SetCoinsAllowed(const bool enabled)
 
     // Umstellen
     coinsDisabled = !enabled;
-    // Wenn das von einem fremden Spieler umgestellt wurde (oder vom Replay), muss auch das visuelle umgestellt werden
-    if(GAMECLIENT.getPlayerId() != player || GAMECLIENT.isReplayModeOn())
+    // Wenn das von einem fremden Spieler, einer KI oder vom Replay umgestellt wurde, muss auch das visuelle umgestellt werden
+    if(GAMECLIENT.getPlayerId() != player || GAMECLIENT.isReplayModeOn() || !world->getPlayer(player).isHuman())
         coinsDisabledVirtual = coinsDisabled;
 
     if(!coinsDisabled)
@@ -1319,7 +1319,7 @@ void nobMilitary::SetArmorAllowed(const bool enabled)
         return;
 
     armorAllowed = enabled;
-    if(GAMECLIENT.getPlayerId() != player || GAMECLIENT.isReplayModeOn())
+    if(GAMECLIENT.getPlayerId() != player || GAMECLIENT.isReplayModeOn() || !world->getPlayer(player).isHuman())
         armorAllowedVirtual = armorAllowed;
 
     if(armorAllowed)

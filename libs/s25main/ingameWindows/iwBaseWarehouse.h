@@ -14,7 +14,10 @@ class GameCommandFactory;
 /// Basisklasse für die HQ- und Lagerhäuserfenster
 class iwBaseWarehouse : public iwWares, public IDataChangedListener
 {
+protected:
     GameWorldView& gwv;
+
+private:
     GameCommandFactory& gcFactory;
 
 protected:

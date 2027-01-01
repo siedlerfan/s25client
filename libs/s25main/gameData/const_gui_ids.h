@@ -5,6 +5,7 @@
 #pragma once
 
 #include "MapConsts.h"
+#include "MaxPlayers.h"
 
 constexpr unsigned MAX_OBSERVATION_WINDOWS = 50;
 
@@ -57,5 +58,6 @@ enum GUI_ID : unsigned
     CGI_TRANSPORT,
     CGI_VICTORY,
     CGI_BUILDING, /// Building windows use this as the base ID and add a unique number for each building
-    CGI_NEXT = CGI_BUILDING + MAX_MAP_SIZE * MAX_MAP_SIZE
+    CGI_AI_INVENTORY = CGI_BUILDING + MAX_MAP_SIZE * MAX_MAP_SIZE, /// Per-player inventory windows in AI-only mode
+    CGI_NEXT = CGI_AI_INVENTORY + MAX_PLAYERS
 };

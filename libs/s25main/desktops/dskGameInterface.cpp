@@ -188,7 +188,7 @@ void dskGameInterface::initPlayer()
     }
 
     evBld = worldViewer.getWorld().getNotifications().subscribe<BuildingNote>([this](const auto& note) {
-        if(note.player == worldViewer.getPlayerId())
+        if(note.player == worldViewer.getPlayerId() || worldViewer.getWorld().isAIOnlyGame())
             this->onBuildingNote(note);
     });
     PostBox& postBox = getPostBox();
@@ -579,52 +579,83 @@ bool dskGameInterface::contextClick(const MouseCoords& mc)
             return true;
         }
 
-        // Evtl ists nen Haus? (unser Haus)
+        const bool isAIOnly = worldViewer.getWorld().isAIOnlyGame();
+
+        // Evtl ists nen Haus? (unser Haus, oder im Nur-KI-Modus beliebiges KI-Gebäude)
         const noBase& selObj = *worldViewer.getWorld().getNO(cSel);
-        if(selObj.getType() == NodalObjectType::Building && worldViewer.isOwner(cSel))
+        if(selObj.getType() == NodalObjectType::Building && (worldViewer.isOwner(cSel) || isAIOnly))
         {
+            const auto& building = static_cast<const noBuilding&>(selObj);
+            const BuildingType bt = building.getBuildingType();
+            auto openInventoryNextTo = [&](const IngameWindow& whWnd, const unsigned ownerId) {
+                const unsigned invWndId = CGI_AI_INVENTORY + ownerId;
+                auto& invWnd = WINDOWMANAGER.replaceWindow(std::make_unique<iwInventory>(
+                  invWndId, IngameWindow::posCenter, worldViewer.getWorld().getPlayer(ownerId)));
+                const Extent screenSize = VIDEODRIVER.getRenderSize();
+                const int gap = 2 * IngameWindow::borderSize.x;
+                const DrawPoint whPos = whWnd.getPos();
+                const Extent whSize = whWnd.getSize();
+                const Extent invSize = invWnd.getSize();
+                DrawPoint invPos(whPos.x + static_cast<int>(whSize.x) + gap, whPos.y);
+                if(invPos.x + static_cast<int>(invSize.x) > static_cast<int>(screenSize.x))
+                    invPos.x = whPos.x - static_cast<int>(invSize.x) - gap;
+                invWnd.setPos(invPos);
+            };
+
             if(auto* wnd = WINDOWMANAGER.findNonModalWindow(CGI_BUILDING + MapBase::createGUIID(cSel)))
             {
                 WINDOWMANAGER.setActiveWindow(*wnd);
+                if(isAIOnly && BuildingProperties::isWareHouse(bt))
+                {
+                    openInventoryNextTo(*wnd, building.getPlayer());
+                    WINDOWMANAGER.setActiveWindow(*wnd);
+                }
                 return true;
             }
-            BuildingType bt = static_cast<const noBuilding&>(selObj).getBuildingType();
+            IngameWindow* openedWnd = nullptr;
             // HQ
             if(bt == BuildingType::Headquarters)
-                WINDOWMANAGER.show(
+                openedWnd = &WINDOWMANAGER.show(
                   std::make_unique<iwHQ>(gwv, GAMECLIENT, worldViewer.getWorldNonConst().getSpecObj<nobHQ>(cSel)));
             // Lagerhäuser
             else if(bt == BuildingType::Storehouse)
-                WINDOWMANAGER.show(std::make_unique<iwBaseWarehouse>(
+                openedWnd = &WINDOWMANAGER.show(std::make_unique<iwBaseWarehouse>(
                   gwv, GAMECLIENT, worldViewer.getWorldNonConst().getSpecObj<nobStorehouse>(cSel)));
             // Hafengebäude
             else if(bt == BuildingType::HarborBuilding)
-                WINDOWMANAGER.show(std::make_unique<iwHarborBuilding>(
+                openedWnd = &WINDOWMANAGER.show(std::make_unique<iwHarborBuilding>(
                   gwv, GAMECLIENT, worldViewer.getWorldNonConst().getSpecObj<nobHarborBuilding>(cSel)));
             // Militärgebäude
             else if(BuildingProperties::isMilitary(bt))
-                WINDOWMANAGER.show(std::make_unique<iwMilitaryBuilding>(
+                openedWnd = &WINDOWMANAGER.show(std::make_unique<iwMilitaryBuilding>(
                   gwv, GAMECLIENT, worldViewer.getWorldNonConst().getSpecObj<nobMilitary>(cSel)));
             else if(bt == BuildingType::Temple)
-                WINDOWMANAGER.show(std::make_unique<iwTempleBuilding>(
+                openedWnd = &WINDOWMANAGER.show(std::make_unique<iwTempleBuilding>(
                   gwv, GAMECLIENT, worldViewer.getWorldNonConst().getSpecObj<nobTemple>(cSel)));
             else
-                WINDOWMANAGER.show(std::make_unique<iwBuilding>(
+                openedWnd = &WINDOWMANAGER.show(std::make_unique<iwBuilding>(
                   gwv, GAMECLIENT, worldViewer.getWorldNonConst().getSpecObj<nobUsual>(cSel)));
+            if(isAIOnly && BuildingProperties::isWareHouse(bt))
+            {
+                openInventoryNextTo(*openedWnd, building.getPlayer());
+                WINDOWMANAGER.setActiveWindow(*openedWnd);
+            }
             return true;
         }
         // oder vielleicht eine Baustelle?
-        else if(selObj.getType() == NodalObjectType::Buildingsite && worldViewer.isOwner(cSel))
+        else if(selObj.getType() == NodalObjectType::Buildingsite && (worldViewer.isOwner(cSel) || isAIOnly))
         {
-            if(!WINDOWMANAGER.findNonModalWindow(CGI_BUILDING + MapBase::createGUIID(cSel)))
+            if(auto* wnd = WINDOWMANAGER.findNonModalWindow(CGI_BUILDING + MapBase::createGUIID(cSel)))
+                WINDOWMANAGER.setActiveWindow(*wnd);
+            else
                 WINDOWMANAGER.show(
                   std::make_unique<iwBuildingSite>(gwv, worldViewer.getWorld().getSpecObj<noBuildingSite>(cSel)));
             return true;
         }
 
         actionTabs.watch = true;
-        // Unser Land
-        if(worldViewer.isOwner(cSel))
+        // Unser Land (im Nur-KI-Modus keine Bau-/Angriffs-/Handelsaktionen anbieten)
+        if(!isAIOnly && worldViewer.isOwner(cSel))
         {
             const BuildingQuality bq = worldViewer.getBQ(cSel);
             // Kann hier was gebaut werden?
@@ -670,7 +701,7 @@ bool dskGameInterface::contextClick(const MouseCoords& mc)
             }
         }
         // evtl ists ein feindliches Militärgebäude, welches NICHT im Nebel liegt?
-        else if(worldViewer.getVisibility(cSel) == Visibility::Visible)
+        else if(!isAIOnly && worldViewer.getVisibility(cSel) == Visibility::Visible)
         {
             if(selObj.getType() == NodalObjectType::Building)
             {
@@ -1029,8 +1060,8 @@ void dskGameInterface::run()
 
 void dskGameInterface::GI_StartRoadBuilding(const MapPoint startPt, bool waterRoad)
 {
-    // Im Replay keine Straßen bauen
-    if(GAMECLIENT.isReplayModeOn())
+    // Im Replay oder Nur-KI-Modus keine Straßen bauen
+    if(GAMECLIENT.isReplayModeOn() || worldViewer.getWorld().isAIOnlyGame())
         return;
 
     road.mode = waterRoad ? RoadBuildMode::Boat : RoadBuildMode::Normal;

@@ -12,4 +12,5 @@ class iwInventory : public iwWares
 {
 public:
     iwInventory(const GamePlayer& player);
+    iwInventory(unsigned id, const DrawPoint& pos, const GamePlayer& player);
 };
